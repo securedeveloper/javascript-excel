@@ -4,7 +4,8 @@
  */
 
 import { FormatError, LimitError } from "../../errors";
-import type { ExcelWarning, ExcelWarningCode } from "../../warnings";
+import type { ExcelPartKind, ExcelWarning, ExcelWarningCode } from "../../warnings";
+import { WarningCap } from "../warning-cap";
 import { throwIfAborted, type SignalLike } from "../zip/bytes";
 import type { ZipEntryInfo, ZipReader } from "../zip/read";
 import { XmlTokenizer, type XmlHandler } from "./xml-reader";
@@ -31,10 +32,10 @@ interface TextDecoderLike {
 type TextDecoderCtor = new (label?: string, options?: { fatal?: boolean }) => TextDecoderLike;
 
 export class ReadContext {
-  readonly warnings: ExcelWarning[] = [];
+  private readonly cap: WarningCap;
+  readonly warnings: ExcelWarning[];
   /** Names of the parts read so far (for keeping the others, see InternalReadOptions). */
   readonly consumed: Set<string> = new Set();
-  private dropped = 0;
   cells = 0;
 
   constructor(
@@ -45,27 +46,31 @@ export class ReadContext {
     onProgress: ((p: ProgressInfo) => void) | undefined,
   ) {
     this.onProgress = throttleProgress(onProgress);
+    this.cap = new WarningCap(limits.maxWarnings);
+    this.warnings = this.cap.warnings;
   }
 
   private readonly onProgress: ((p: ProgressInfo) => void) | undefined;
   /** Returns to the event loop about every 16 ms between chunks, so a big read does not freeze the page (JSE-24). */
   private readonly pause = createYielder();
 
-  warn(code: ExcelWarningCode, message: string, where?: { part?: string; sheet?: string; ref?: string }): void {
-    if (this.warnings.length >= this.limits.maxWarnings) {
-      if (this.dropped++ === 0) {
-        const w: ExcelWarning = { code: "WARNINGS_TRUNCATED", message: `More than maxWarnings (${this.limits.maxWarnings}) warnings; later ones were dropped.` };
-        this.warnings.push(w);
-        this.onWarning?.(w);
-      }
-      return;
-    }
+  /**
+   * Records a warning, subject to the cap (internal/warning-cap.ts). The first
+   * dropped warning adds WARNINGS_TRUNCATED at that point, as in 2.0.0; its
+   * `dropped` counts grow until the read ends.
+   */
+  warn(code: ExcelWarningCode, message: string, where?: { part?: string; sheet?: string; ref?: string; partKind?: ExcelPartKind }): void {
     const w: ExcelWarning = { code, message };
     if (where?.part !== undefined) w.part = where.part;
     if (where?.sheet !== undefined) w.sheet = where.sheet;
     if (where?.ref !== undefined) w.ref = where.ref;
-    this.warnings.push(w);
-    this.onWarning?.(w);
+    if (where?.partKind !== undefined) w.partKind = where.partKind;
+    const kept = this.cap.add(w, (dropped) => {
+      const t: ExcelWarning = { code: "WARNINGS_TRUNCATED", message: `More than maxWarnings (${this.limits.maxWarnings}) warnings; later ones were dropped.`, dropped };
+      this.cap.warnings.push(t);
+      this.onWarning?.(t);
+    });
+    if (kept) this.onWarning?.(w);
   }
 
   /** Counts one cell against maxCells. */

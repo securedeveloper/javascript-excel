@@ -211,6 +211,12 @@ export interface Cell {
    * Writer: optional. If set, it must match `value` (`INVALID_CELL` otherwise). It is a check, not a coercion.
    */
   type?: CellType | undefined;
+  /**
+   * Reader output with `ReadOptions.rawText` only: the `<v>` text of a number
+   * or ISO-date cell exactly as stored in the file, e.g. `'50.30'` for
+   * `value` 50.3. Ignored by the writer, which writes `value`.
+   */
+  rawText?: string | undefined;
   style?: Style | undefined;
   hyperlink?: Hyperlink | undefined;
 }

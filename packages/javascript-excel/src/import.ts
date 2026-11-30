@@ -16,5 +16,6 @@ export { applyMapping, mapColumns } from "./internal/import/mapping";
 export type { ColumnMapping, FieldSpec, ImportedColumn, ImportSchema, MappableDataset, MappedDataset, MappingResult } from "./internal/import/mapping";
 export type { BinaryInput, BlobLike, BlobType } from "./binary";
 export type { AbortSignalLike } from "./signal";
-export type { ExcelWarning, ExcelWarningCode } from "./warnings";
+export type { DroppedWarnings, ExcelPartKind, ExcelWarning, ExcelWarningCode } from "./warnings";
+export { isDataLossWarning } from "./warnings";
 export type { ReadLimits, SheetInfo } from "./read";

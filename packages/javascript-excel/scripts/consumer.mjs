@@ -175,7 +175,7 @@ void sameTypes;
  */
 const READ_FIXTURE = `
 import { read, readSheetNames, detectFormat, DEFAULT_READ_LIMITS, type ReadResult, type ReadOptions, type ReadLimits, type DetectedFormat } from ${JSON.stringify(`${pkg.name}/read`)};
-const ropts: ReadOptions = { sheets: ["Sheet1", 0], styles: true, dates: "date", dateZone: "utc", richText: undefined, limits: { maxCells: 10 }, signal: undefined, onWarning: (w) => void w.code };
+const ropts: ReadOptions = { sheets: ["Sheet1", 0], styles: true, dates: "date", dateZone: "utc", richText: undefined, rawText: true, limits: { maxCells: 10 }, signal: undefined, onWarning: (w) => void w.code };
 const pending: Promise<ReadResult> = read(new Uint8Array(0), ropts);
 const lim: number = (DEFAULT_READ_LIMITS satisfies Readonly<ReadLimits>).maxRatio;
 // A complete ReadLimits object written for 2.0 (before maxXmlTokenLength) still compiles.
@@ -184,7 +184,7 @@ const tokenMax: number = DEFAULT_READ_LIMITS.maxXmlTokenLength;
 void full20; void tokenMax;
 const fmt: Promise<DetectedFormat> = detectFormat(new ArrayBuffer(0));
 const names: Promise<Array<{ name: string; index: number; state: "visible" | "hidden" | "veryHidden" }>> = readSheetNames(new Uint8Array(0));
-pending.then((r) => { const v = r.workbook.sheets[0]?.rows[0]?.[0]?.value; const t: string | undefined = r.workbook.sheets[0]?.rows[0]?.[0]?.type; void v; void t; }, () => {});
+pending.then((r) => { const v = r.workbook.sheets[0]?.rows[0]?.[0]?.value; const t: string | undefined = r.workbook.sheets[0]?.rows[0]?.[0]?.type; const raw: string | undefined = r.workbook.sheets[0]?.rows[0]?.[0]?.rawText; void v; void t; void raw; }, () => {});
 void lim; void fmt; void names;
 `;
 
@@ -234,7 +234,7 @@ const first: string | number | boolean | Date | object | undefined = parsed.rows
 const opts: CsvWriteOptions = { delimiter: ";", bom: undefined, escapeFormulas: true, dates: (d: Date) => d.toISOString() };
 const text: string = toCsv([["x", 1, true, null, undefined, { value: 2, formula: "A1*2" }]], opts);
 const size: number = toCsvBlob([["x"]]).size;
-const later: Promise<CsvParseResult> = readCsv(text, { encoding: "utf-8", signal: undefined });
+const later: Promise<CsvParseResult> = readCsv(text, { encoding: "utf-8", signal: undefined, delimiterCandidates: [";", ",", "\\t"] as const });
 void first; void size; void later;
 `;
 

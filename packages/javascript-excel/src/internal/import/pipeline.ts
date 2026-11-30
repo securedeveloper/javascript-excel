@@ -12,6 +12,7 @@ import { detectFormat, read, readSheetNames, type ReadLimits, type SheetInfo } f
 import type { AbortSignalLike } from "../../signal";
 import type { ExcelWarning } from "../../warnings";
 import { toBytes } from "../input";
+import { checkMaxWarnings } from "../warning-cap";
 import { DEFAULT_MAX_SCAN, detectHeader, type ImportLocale } from "./header";
 import { applyMappingDetailed, mapColumns, type ColumnMapping, type ImportedColumn, type ImportSchema } from "./mapping";
 import { coerceColumns, inferDetailed, type ColumnType, type ImportIssue, type InferredColumn } from "./types";
@@ -31,6 +32,8 @@ export interface ImportDatasetOptions {
   types?: "infer" | "none" | Record<string, ColumnType> | undefined;
   locale?: ImportLocale | undefined;
   delimiter?: string | undefined;
+  /** CSV: the delimiters `'auto'` chooses from, in order of preference (see `CsvParseOptions`). */
+  delimiterCandidates?: readonly string[] | undefined;
   encoding?: string | undefined;
   skipTotals?: "auto" | boolean | undefined;
   errorCells?: "null" | "keep" | undefined;
@@ -40,6 +43,7 @@ export interface ImportDatasetOptions {
   mapping?: ColumnMapping | undefined;
   maxRows?: number | undefined;
   preview?: number | undefined;
+  /** Reader limits for xlsx; `maxWarnings` also caps the warnings of a CSV file. */
   limits?: Partial<ReadLimits> | undefined;
   signal?: AbortSignalLike | undefined;
   onProgress?: ((p: ImportProgress) => void) | undefined;
@@ -137,6 +141,8 @@ export async function importDataset(input: string | BinaryInput, options: Import
   checkEnum("dateZone", o.dateZone, ["local", "utc"]);
   checkEnum("locale.dateOrder", o.locale?.dateOrder, ["auto", "YMD", "DMY", "MDY"]);
   checkCount("maxRows", o.maxRows, 0);
+  // Checked here so both formats name the option the caller passed (readCsv's own message says maxWarnings).
+  if (o.limits?.maxWarnings !== undefined) checkMaxWarnings("limits.maxWarnings", o.limits.maxWarnings);
   checkCount("preview", o.preview, 0);
   if (typeof o.header === "object" && o.header !== null) {
     checkCount("header.rows", o.header.rows, 1);
@@ -187,8 +193,10 @@ export async function importDataset(input: string | BinaryInput, options: Import
   if (format === "csv") {
     const r = await readCsv(typeof input === "string" ? input : bytes!, {
       delimiter: o.delimiter ?? "auto",
+      delimiterCandidates: o.delimiterCandidates,
       encoding: o.encoding,
       maxRows: cap,
+      maxWarnings: o.limits?.maxWarnings,
       signal: o.signal,
       inferTypes: false,
     });

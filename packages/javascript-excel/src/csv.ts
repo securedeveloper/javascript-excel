@@ -13,14 +13,15 @@ import type { BinaryInput, BlobType } from "./binary";
 import { CsvError, EnvironmentError } from "./errors";
 import { decodeBytes } from "./internal/csv/decode";
 import { toBytes } from "./internal/input";
-import { CsvParser, DEFAULT_MAX_FIELD_BYTES, type ParseConfig } from "./internal/csv/parse";
+import { CsvParser, DEFAULT_MAX_FIELD_BYTES, MAX_WARNINGS, type ParseConfig } from "./internal/csv/parse";
 import { serialize, type WriteConfig } from "./internal/csv/write";
 import type { CellInput, CellValue, Sheet } from "./model";
 import type { AbortSignalLike } from "./signal";
 import type { ExcelWarning } from "./warnings";
 
 export type { BinaryInput, BlobLike, BlobType } from "./binary";
-export type { ExcelWarning, ExcelWarningCode } from "./warnings";
+export type { DroppedWarnings, ExcelPartKind, ExcelWarning, ExcelWarningCode } from "./warnings";
+export { isDataLossWarning } from "./warnings";
 export type { AbortSignalLike } from "./signal";
 export type {
   Cell,
@@ -37,8 +38,19 @@ export type {
 
 /** Options for `parseCsv` and `readCsv`. */
 export interface CsvParseOptions {
-  /** A single character, or `'auto'` (default): picks from `, ; TAB |` by field-count consistency over the first records. */
+  /** A single character, or `'auto'` (default): picks from `, ; TAB |` (or `delimiterCandidates`) by field-count consistency over the first records. */
   delimiter?: string | undefined;
+  /**
+   * The delimiters `'auto'` chooses from, in order of preference, e.g. `[';', ',', '\t']`. Default: `, ; TAB |`
+   * with the built-in detection. With a list, only those characters are considered: a candidate scores the
+   * number of the first 20 records that have as many fields as the first record (0 when it does not split the
+   * first record), and the highest score wins; an equal score, or no evidence at all, goes to the earlier candidate.
+   * The first record decides: a title line above the header is taken as the header, so later records cannot
+   * outvote it. Each entry is one character (one UTF-16 code unit, as for `delimiter`) other than CR, LF and
+   * the quote, with no duplicates. Ignored (but still
+   * validated) when `delimiter` is a character.
+   */
+  delimiterCandidates?: readonly string[] | undefined;
   /** Default `'"'`. A quote inside a quoted field is doubled (RFC 4180). */
   quote?: string | undefined;
   /**
@@ -57,6 +69,13 @@ export interface CsvParseOptions {
   maxRows?: number | undefined;
   /** Largest field, in UTF-8 bytes; a bigger one throws `LimitError` (`LIMIT_EXCEEDED`). Default 1,048,576 (1 MiB). */
   maxFieldBytes?: number | undefined;
+  /**
+   * Warnings kept before the cap applies (as `ReadLimits.maxWarnings` for `read`). Past it,
+   * informational warnings are dropped and counted in one `WARNINGS_TRUNCATED` at the end;
+   * data-loss warnings (`isDataLossWarning`) are still kept, up to the first 100 of each code.
+   * A positive number; default 1,000.
+   */
+  maxWarnings?: number | undefined;
 }
 
 /** Options for `readCsv`. */
@@ -77,7 +96,7 @@ export interface CsvParseResult {
   newline: "\r\n" | "\n" | "\r";
   /** The input started with a BOM (removed from the data). */
   bom: boolean;
-  /** `CSV_UNTERMINATED_QUOTE`, `CSV_STRAY_QUOTE`, `CSV_FIELD_COUNT`, `CSV_INVALID_ENCODING`, `CSV_ROWS_TRUNCATED`. */
+  /** `CSV_UNTERMINATED_QUOTE`, `CSV_STRAY_QUOTE`, `CSV_FIELD_COUNT`, `CSV_INVALID_ENCODING`, `CSV_ROWS_TRUNCATED`, then `WARNINGS_TRUNCATED` if the cap dropped any (see `maxWarnings`). */
   warnings: ExcelWarning[];
 }
 
@@ -114,6 +133,7 @@ function parseConfig(options: CsvParseOptions | undefined): ParseConfig {
   const o = options ?? {};
   return {
     delimiter: o.delimiter ?? "auto",
+    delimiterCandidates: o.delimiterCandidates,
     quote: o.quote ?? '"',
     inferTypes: o.inferTypes ?? false,
     skipEmptyLines: o.skipEmptyLines ?? false,
@@ -121,6 +141,7 @@ function parseConfig(options: CsvParseOptions | undefined): ParseConfig {
     maxRows: o.maxRows ?? Number.POSITIVE_INFINITY,
     maxFieldBytes: o.maxFieldBytes ?? DEFAULT_MAX_FIELD_BYTES,
     dateZone: o.dateZone ?? "local",
+    maxWarnings: o.maxWarnings === undefined ? MAX_WARNINGS : o.maxWarnings, // null is rejected, as read does
   };
 }
 
