@@ -230,7 +230,7 @@ const first: string | number | boolean | Date | object | undefined = parsed.rows
 const opts: CsvWriteOptions = { delimiter: ";", bom: undefined, escapeFormulas: true, dates: (d: Date) => d.toISOString() };
 const text: string = toCsv([["x", 1, true, null, undefined, { value: 2, formula: "A1*2" }]], opts);
 const size: number = toCsvBlob([["x"]]).size;
-const later: Promise<CsvParseResult> = readCsv(text, { encoding: "utf-8", signal: undefined });
+const later: Promise<CsvParseResult> = readCsv(text, { encoding: "utf-8", signal: undefined, delimiterCandidates: [";", ",", "\\t"] as const });
 void first; void size; void later;
 `;
 

@@ -31,6 +31,8 @@ export interface ImportDatasetOptions {
   types?: "infer" | "none" | Record<string, ColumnType> | undefined;
   locale?: ImportLocale | undefined;
   delimiter?: string | undefined;
+  /** CSV: the delimiters `'auto'` chooses from, in order of preference (see `CsvParseOptions`). */
+  delimiterCandidates?: readonly string[] | undefined;
   encoding?: string | undefined;
   skipTotals?: "auto" | boolean | undefined;
   errorCells?: "null" | "keep" | undefined;
@@ -187,6 +189,7 @@ export async function importDataset(input: string | BinaryInput, options: Import
   if (format === "csv") {
     const r = await readCsv(typeof input === "string" ? input : bytes!, {
       delimiter: o.delimiter ?? "auto",
+      delimiterCandidates: o.delimiterCandidates,
       encoding: o.encoding,
       maxRows: cap,
       signal: o.signal,

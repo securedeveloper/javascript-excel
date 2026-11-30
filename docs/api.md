@@ -878,8 +878,10 @@ export function toCsvBlob(source: Sheet | CellInput[][], options?: CsvWriteOptio
 export const CSV_MIME = 'text/csv;charset=utf-8';
 
 export interface CsvParseOptions {
-  /** A single character, or 'auto' (default): picks from , ; TAB | by field-count consistency over the first records. */
+  /** A single character, or 'auto' (default): picks from , ; TAB | (or delimiterCandidates) by field-count consistency over the first records. */
   delimiter?: string | 'auto';
+  /** The delimiters 'auto' chooses from, in order of preference, e.g. [';', ',', '\t']. Default: , ; TAB | (below). */
+  delimiterCandidates?: readonly string[];
   quote?: string;                      // default '"'; a quote inside a quoted field is doubled (RFC 4180)
   /**
    * Default false: every field is a string. true: unquoted fields that are numbers, TRUE/FALSE
@@ -929,10 +931,11 @@ export interface CsvWriteOptions {
 - **Parsing:** one pass, hand-written scanner, no recursion, linear time. RFC 4180 fields and quoting; CRLF, LF and CR are all record separators, and quoted fields may contain any of them. A trailing newline does not add a record. A blank line is an empty row (`[]`), which is never a `CSV_FIELD_COUNT` mismatch.
 - **Malformed input** (lenient): an unclosed quote runs to the end of the input (`CSV_UNTERMINATED_QUOTE`); a quote inside an unquoted field is kept, and text after a closing quote is appended to the field, as Python's `csv` module does (`CSV_STRAY_QUOTE`); a record whose field count differs from the first record's is kept (`CSV_FIELD_COUNT`). Warnings carry `ref`, the A1 cell of the record and field, and a message with the line number. At most 1,000 warnings are kept, then one `WARNINGS_TRUNCATED`. `mode: 'strict'` throws `CsvError` `CSV_MALFORMED` instead, with `details: { warning, ref, line }`. `CSV_ROWS_TRUNCATED` is not malformed input and is reported in both modes.
 - **Delimiter detection:** over the first 20 records (at most 64 KiB), quote-aware. The candidate whose most common field count (above 1) covers the most records wins; ties go to the earlier of `, ; TAB |`. A single-column file gives `,`.
+- **`delimiterCandidates`** replaces `, ; TAB |` with the caller's ordered list, and only those characters are considered. A candidate scores the number of sampled records that have as many fields as the first record, or 0 when it does not split the first record; the highest score wins, and an equal score (including no evidence at all, as in a single-column or empty file) goes to the earlier candidate. So with `[';', ',', '\t']`, `Betrag\n1,5\n2,5` stays one column with `;`, while `a,b,c\n1,2,3` still gives `,`. Each entry is one character other than CR, LF and the quote, with no duplicates; a list that breaks this, or an empty list, throws `TypeError`. With a character as `delimiter` the list is ignored, but still validated. Without the option, detection is as above.
 - **Type inference** (`inferTypes`): numbers in plain decimal or exponent form (`-1.5`, `.5`, `1e3`), but not `007`, `1.`, `0x10`, `Infinity` or integers beyond 2^53, which stay text; `TRUE`/`FALSE`/`true`/`false`; ISO 8601 `YYYY-MM-DD` and `YYYY-MM-DDTHH:mm[:ss[.sss]]` (`T` or space) with optional `Z` or `±HH:mm`, validated (no 2023-02-29). Quoted and empty fields stay strings.
 - **Decoding** (`readCsv`): a UTF-8, UTF-16LE or UTF-16BE BOM wins. Otherwise `encoding` applies (any label `TextDecoder` accepts; an unknown label is a `TypeError`), default `'utf-8'`. Invalid bytes become U+FFFD with warning `CSV_INVALID_ENCODING` (strict mode: `CSV_MALFORMED`).
 - **Async:** `readCsv` parses in chunks of about 1M characters, yields to the event loop between them and checks `signal`; an abort rejects with `signal.reason`, as `fetch` does. `parseCsv` is synchronous.
-- **Options** that are not valid (a delimiter that is not one character, or is CR, LF or the quote; an unknown enum value) throw `TypeError`.
+- **Options** that are not valid (a delimiter that is not one character, or is CR, LF or the quote; a bad `delimiterCandidates` list; an unknown enum value) throw `TypeError`.
 - **Serialising values:** numbers as `String(n)` (shortest round-trip, never locale-formatted; `NaN`/`±Infinity` throw `INVALID_NUMBER`), booleans as `TRUE`/`FALSE`, errors as their code, rich text as plain text, empty cells as empty fields, invalid `Date`s throw `INVALID_DATE`. A `Sheet` is serialised from `A1` to its last used cell as a rectangle (a cell is used when it has a value or a formula; style alone does not count); merges, styles and hyperlinks are dropped. A `CellInput[][]` is written as given, so ragged rows stay ragged.
 - **Formula-injection guard (on by default).** A **string** field that starts with `=`, `+`, `-`, `@`, TAB (`\t`) or CR (`\r`) is written with a leading `'`, so a spreadsheet app opening the CSV treats it as text. This covers plain strings, rich text, string cached values of formula cells, and formula text with `formulas: 'formula'`. Numbers, booleans and dates from the model are not strings and are never prefixed, so `-5` stays `-5`; the output of a custom `dates` function is not prefixed either. `escapeFormulas: false` turns the guard off. The guard is one-way: reading the file back gives the prefixed text. It applies to `toCsv` and `toCsvBlob` only; the xlsx writer does not need it, because xlsx cells have explicit types (§3.4).
 
@@ -1066,6 +1069,7 @@ export interface ImportDatasetOptions {
   types?: 'infer' | 'none' | Record<string, ColumnType>;  // by key or title; default 'infer'
   locale?: ImportLocale;
   delimiter?: string | 'auto';                 // CSV; default 'auto'
+  delimiterCandidates?: readonly string[];     // CSV: what 'auto' chooses from, in order (§5.3)
   encoding?: string;                           // CSV without a BOM; default 'utf-8'
   skipTotals?: 'auto' | boolean;               // default 'auto' (toDataset)
   errorCells?: 'null' | 'keep';                // default 'null'

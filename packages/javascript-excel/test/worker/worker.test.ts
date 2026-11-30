@@ -71,6 +71,13 @@ describe("worker client over a MessageChannel", () => {
     expect((await client.parseCsv(new TextEncoder().encode("x;y\n1;2\n"), { inferTypes: true })).rows).toEqual([["x", "y"], [1, 2]]);
   });
 
+  it("parseCsv: delimiterCandidates crosses the boundary", async () => {
+    const { client } = pair();
+    expect(await client.parseCsv("Betrag\n1,5\n2,5", { delimiterCandidates: [";", ",", "\t"] })).toMatchObject({ delimiter: ";", rows: [["Betrag"], ["1,5"], ["2,5"]] });
+    expect((await client.parseCsv(new TextEncoder().encode("a,b\n1,2\n"), { delimiterCandidates: [";", ","] })).delimiter).toBe(",");
+    await expect(client.parseCsv("a", { delimiterCandidates: [";", ";"] })).rejects.toBeInstanceOf(TypeError);
+  });
+
   it("importDataset: same result as on the main thread; schema options cross", async () => {
     const { importDataset } = await import("../../src/import");
     const { client } = pair();

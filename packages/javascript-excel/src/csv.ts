@@ -37,8 +37,17 @@ export type {
 
 /** Options for `parseCsv` and `readCsv`. */
 export interface CsvParseOptions {
-  /** A single character, or `'auto'` (default): picks from `, ; TAB |` by field-count consistency over the first records. */
+  /** A single character, or `'auto'` (default): picks from `, ; TAB |` (or `delimiterCandidates`) by field-count consistency over the first records. */
   delimiter?: string | undefined;
+  /**
+   * The delimiters `'auto'` chooses from, in order of preference, e.g. `[';', ',', '\t']`. Default: `, ; TAB |`
+   * with the built-in detection. With a list, only those characters are considered: a candidate scores the
+   * number of the first 20 records that have as many fields as the first record (0 when it does not split the
+   * first record), and the highest score wins; an equal score, or no evidence at all, goes to the earlier candidate.
+   * Each entry is one character other than CR, LF and the quote, with no duplicates. Ignored (but still
+   * validated) when `delimiter` is a character.
+   */
+  delimiterCandidates?: readonly string[] | undefined;
   /** Default `'"'`. A quote inside a quoted field is doubled (RFC 4180). */
   quote?: string | undefined;
   /**
@@ -114,6 +123,7 @@ function parseConfig(options: CsvParseOptions | undefined): ParseConfig {
   const o = options ?? {};
   return {
     delimiter: o.delimiter ?? "auto",
+    delimiterCandidates: o.delimiterCandidates,
     quote: o.quote ?? '"',
     inferTypes: o.inferTypes ?? false,
     skipEmptyLines: o.skipEmptyLines ?? false,
