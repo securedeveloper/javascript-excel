@@ -49,8 +49,8 @@ function unsupported(format: string, message: string): FormatError {
   return new FormatError("UNSUPPORTED_FORMAT", message, { details: { format } });
 }
 
-function limitsOf(options: { limits?: Partial<ReadLimits> | undefined } | undefined): ReadLimits {
-  const l: ReadLimits = { ...DEFAULT_LIMITS };
+function limitsOf(options: { limits?: Partial<ReadLimits> | undefined } | undefined): Required<ReadLimits> {
+  const l: Required<ReadLimits> = { ...DEFAULT_LIMITS };
   const given = options?.limits;
   if (given) {
     for (const k of Object.keys(DEFAULT_LIMITS) as Array<keyof ReadLimits>) {
@@ -75,7 +75,7 @@ function throwIfAborted(signal: AbortSignalLike | undefined): void {
 /** Opens the package and finds the workbook part, rejecting formats the reader has no decoder for. */
 async function openPackage(
   bytes: Uint8Array,
-  limits: ReadLimits,
+  limits: Required<ReadLimits>,
   ctxOf: (zip: ReturnType<typeof openZip>) => ReadContext,
 ): Promise<{ pkg: Package; workbookPart: string; format: WorkbookFormat }> {
   const container = sniffContainer(bytes);
@@ -96,7 +96,7 @@ async function openPackage(
   return { pkg, workbookPart: office.target, format };
 }
 
-function openZipChecked(bytes: Uint8Array, limits: ReadLimits): ReturnType<typeof openZip> {
+function openZipChecked(bytes: Uint8Array, limits: Required<ReadLimits>): ReturnType<typeof openZip> {
   return openZip(bytes, {
     limits: {
       maxInputBytes: limits.maxInputBytes,

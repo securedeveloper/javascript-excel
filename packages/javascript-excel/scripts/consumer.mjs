@@ -178,6 +178,10 @@ import { read, readSheetNames, detectFormat, DEFAULT_READ_LIMITS, type ReadResul
 const ropts: ReadOptions = { sheets: ["Sheet1", 0], styles: true, dates: "date", dateZone: "utc", richText: undefined, rawText: true, limits: { maxCells: 10 }, signal: undefined, onWarning: (w) => void w.code };
 const pending: Promise<ReadResult> = read(new Uint8Array(0), ropts);
 const lim: number = (DEFAULT_READ_LIMITS satisfies Readonly<ReadLimits>).maxRatio;
+// A complete ReadLimits object written for 2.0 (before maxXmlTokenLength) still compiles.
+const full20: ReadLimits = { maxInputBytes: 1, maxEntries: 1, maxEntryBytes: 1, maxTotalBytes: 1, maxRatio: 1, maxXmlDepth: 1, maxCells: 1, maxSharedStrings: 1, maxWarnings: 1 };
+const tokenMax: number = DEFAULT_READ_LIMITS.maxXmlTokenLength;
+void full20; void tokenMax;
 const fmt: Promise<DetectedFormat> = detectFormat(new ArrayBuffer(0));
 const names: Promise<Array<{ name: string; index: number; state: "visible" | "hidden" | "veryHidden" }>> = readSheetNames(new Uint8Array(0));
 pending.then((r) => { const v = r.workbook.sheets[0]?.rows[0]?.[0]?.value; const t: string | undefined = r.workbook.sheets[0]?.rows[0]?.[0]?.type; const raw: string | undefined = r.workbook.sheets[0]?.rows[0]?.[0]?.rawText; void v; void t; void raw; }, () => {});
