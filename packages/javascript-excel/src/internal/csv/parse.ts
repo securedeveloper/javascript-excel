@@ -9,6 +9,7 @@
 import { CsvError, LimitError } from "../../errors";
 import type { CellValue } from "../../model";
 import type { ExcelWarning, ExcelWarningCode } from "../../warnings";
+import { checkMaxWarnings, WarningCap } from "../warning-cap";
 import { cellRef } from "./ref";
 import { inferValue } from "./infer";
 
@@ -21,6 +22,7 @@ export interface ParseConfig {
   maxRows: number;
   maxFieldBytes: number;
   dateZone: "local" | "utc";
+  maxWarnings: number;
 }
 
 export interface ParseOutput {
@@ -33,7 +35,7 @@ export interface ParseOutput {
 
 /** Default `maxFieldBytes`: 1 MiB of UTF-8 per field. */
 export const DEFAULT_MAX_FIELD_BYTES = 1_048_576;
-/** Warnings kept per parse; the rest are summarised by one WARNINGS_TRUNCATED. */
+/** Default `maxWarnings`: warnings kept per parse before the cap (internal/warning-cap.ts) applies. */
 export const MAX_WARNINGS = 1000;
 
 const CANDIDATES = [",", ";", "\t", "|"] as const;
@@ -48,7 +50,7 @@ type Newline = "\r\n" | "\n" | "\r";
 /** The resumable state of one parse. */
 export class CsvParser {
   readonly rows: CellValue[][] = [];
-  readonly warnings: ExcelWarning[] = [];
+  readonly warnings: ExcelWarning[];
   readonly delimiter: string;
   readonly bom: boolean;
   newline: Newline | undefined;
@@ -61,7 +63,7 @@ export class CsvParser {
   private pos: number;
   private line = 1;
   private expectedFields = -1;
-  private dropped = 0;
+  private readonly cap: WarningCap;
 
   constructor(text: string, cfg: ParseConfig) {
     validateConfig(cfg);
@@ -69,6 +71,8 @@ export class CsvParser {
     this.text = text;
     this.pos = this.bom ? 1 : 0;
     this.cfg = cfg;
+    this.cap = new WarningCap(cfg.maxWarnings);
+    this.warnings = this.cap.warnings;
     this.delimiter = cfg.delimiter === "auto" ? detectDelimiter(text, this.pos, cfg.quote) : cfg.delimiter;
     this.delimCode = this.delimiter.charCodeAt(0);
     this.quoteCode = cfg.quote.charCodeAt(0);
@@ -112,10 +116,12 @@ export class CsvParser {
 
   private finish(): void {
     this.done = true;
-    if (this.dropped > 0) {
+    const dropped = this.cap.dropped;
+    if (dropped) {
       this.warnings.push({
         code: "WARNINGS_TRUNCATED",
-        message: `${this.dropped} more warning(s) were not recorded (limit ${MAX_WARNINGS}).`,
+        message: `${dropped.total} more warning(s) were not recorded (limit ${this.cfg.maxWarnings}).`,
+        dropped,
       });
     }
   }
@@ -274,11 +280,7 @@ export class CsvParser {
     if (this.cfg.strict && malformed) {
       throw new CsvError("CSV_MALFORMED", message, { details: { warning: code, ...(ref === undefined ? {} : { ref }), line: this.line } });
     }
-    if (this.warnings.length >= MAX_WARNINGS) {
-      this.dropped++;
-      return;
-    }
-    this.warnings.push(ref === undefined ? { code, message } : { code, message, ref });
+    this.cap.add(ref === undefined ? { code, message } : { code, message, ref });
   }
 }
 
@@ -303,6 +305,7 @@ function validateConfig(cfg: ParseConfig): void {
   if (cfg.delimiter === cfg.quote) throw new TypeError("delimiter and quote must differ");
   if (!(cfg.maxRows >= 0)) throw new TypeError("maxRows must be a non-negative number");
   if (!(cfg.maxFieldBytes > 0)) throw new TypeError("maxFieldBytes must be a positive number");
+  checkMaxWarnings("maxWarnings", cfg.maxWarnings);
 }
 
 /** A delimiter or quote: exactly one UTF-16 code unit, not CR or LF. */

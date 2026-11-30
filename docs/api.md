@@ -817,7 +817,7 @@ export interface ReadLimits {
   maxXmlDepth: number;
   maxCells: number;                    // all sheets together
   maxSharedStrings: number;
-  maxWarnings: number;                 // then a single WARNINGS_TRUNCATED
+  maxWarnings: number;                 // then informational warnings are dropped (WARNINGS_TRUNCATED); data-loss ones are kept (§7.3)
 }
 
 export const DEFAULT_READ_LIMITS: Readonly<ReadLimits>;
@@ -835,7 +835,7 @@ Defaults, measured in JSE-6 (method below):
 | `maxXmlDepth` | 64 | Deepest part in the corpus: 7 |
 | `maxCells` | 10,000,000 | The reader's model costs 94–275 bytes of heap per cell (108 for dense numbers, 275 with unique strings), so 10M cells is about 1–2.7 GB, the most a browser tab or a default Node heap holds |
 | `maxSharedStrings` | 5,000,000 | About 260 bytes of heap per short unique string with its cell (unique-strings file); stops a part of tiny `<si>` items (up to 44M in 512 MiB) before it exhausts memory |
-| `maxWarnings` | 1,000 | Then a single `WARNINGS_TRUNCATED` |
+| `maxWarnings` | 1,000 | Then informational warnings are dropped and counted in one `WARNINGS_TRUNCATED`; data-loss warnings are still kept, up to 100 per code (§7.3) |
 
 Method: `test/fixtures/read/generate_corpus.py` (openpyxl 3.1.5) writes dense, repetitive-number, repetitive-string, styled-empty, many-sheet, long-text and unique-string workbooks of 0.5–2M cells; `test/fixtures/read/measure_limits.mjs` reports entries, sizes, ratios, XML depth and read time for each, and heap per cell was measured with `--expose-gc` around `read()`. Reading 2M dense cells took 1.8 s on an Apple-silicon laptop (Node 24); performance proper is JSE-8.
 
@@ -893,6 +893,7 @@ export interface CsvParseOptions {
   mode?: 'lenient' | 'strict';
   maxRows?: number;                    // default unlimited; stops reading with warning CSV_ROWS_TRUNCATED
   maxFieldBytes?: number;              // default 1,048,576 (1 MiB of UTF-8); a bigger field throws LimitError
+  maxWarnings?: number;                // default 1,000; the warning cap, as ReadLimits.maxWarnings (§7.3)
 }
 
 export interface CsvReadOptions extends CsvParseOptions {
@@ -905,7 +906,7 @@ export interface CsvParseResult {
   delimiter: string;                   // the one used (detected or given)
   newline: '\r\n' | '\n' | '\r';       // the first one seen; '\r\n' when the input has none
   bom: boolean;                        // input started with a BOM (removed from the data)
-  warnings: ExcelWarning[];            // CSV_UNTERMINATED_QUOTE, CSV_STRAY_QUOTE, CSV_FIELD_COUNT, CSV_INVALID_ENCODING, CSV_ROWS_TRUNCATED
+  warnings: ExcelWarning[];            // CSV_UNTERMINATED_QUOTE, CSV_STRAY_QUOTE, CSV_FIELD_COUNT, CSV_INVALID_ENCODING, CSV_ROWS_TRUNCATED, WARNINGS_TRUNCATED
 }
 
 export interface CsvWriteOptions {
@@ -927,7 +928,7 @@ export interface CsvWriteOptions {
 **Shared types.** `BinaryInput`, `BlobType`, `BlobLike`, `AbortSignalLike` and `ExcelWarning` are one set of declarations (`src/binary.ts`, `src/signal.ts`, `src/warnings.ts`), exported from the core entry and from `/csv`, and later from `/read`. `BinaryInput` is `Uint8Array | ArrayBuffer | BlobType`. The package compiles without DOM types, so `BlobType` resolves to the platform `Blob` when the consumer's TypeScript setup declares one (lib `dom` or `@types/node`) and to a structural `BlobLike` (`size`, `type`, `arrayBuffer()`) otherwise. `AbortSignalLike` is the structural `{ aborted, reason }` part of `AbortSignal`.
 
 - **Parsing:** one pass, hand-written scanner, no recursion, linear time. RFC 4180 fields and quoting; CRLF, LF and CR are all record separators, and quoted fields may contain any of them. A trailing newline does not add a record. A blank line is an empty row (`[]`), which is never a `CSV_FIELD_COUNT` mismatch.
-- **Malformed input** (lenient): an unclosed quote runs to the end of the input (`CSV_UNTERMINATED_QUOTE`); a quote inside an unquoted field is kept, and text after a closing quote is appended to the field, as Python's `csv` module does (`CSV_STRAY_QUOTE`); a record whose field count differs from the first record's is kept (`CSV_FIELD_COUNT`). Warnings carry `ref`, the A1 cell of the record and field, and a message with the line number. At most 1,000 warnings are kept, then one `WARNINGS_TRUNCATED`. `mode: 'strict'` throws `CsvError` `CSV_MALFORMED` instead, with `details: { warning, ref, line }`. `CSV_ROWS_TRUNCATED` is not malformed input and is reported in both modes.
+- **Malformed input** (lenient): an unclosed quote runs to the end of the input (`CSV_UNTERMINATED_QUOTE`); a quote inside an unquoted field is kept, and text after a closing quote is appended to the field, as Python's `csv` module does (`CSV_STRAY_QUOTE`); a record whose field count differs from the first record's is kept (`CSV_FIELD_COUNT`). Warnings carry `ref`, the A1 cell of the record and field, and a message with the line number. After `maxWarnings` (default 1,000) warnings, informational ones are dropped and counted in one `WARNINGS_TRUNCATED` at the end, while data-loss ones (`CSV_UNTERMINATED_QUOTE`, `CSV_ROWS_TRUNCATED`) are still kept (§7.3). `CSV_INVALID_ENCODING` comes first and is never capped. `maxWarnings` must be a positive number, as for `read`; anything else is a `TypeError`. `mode: 'strict'` throws `CsvError` `CSV_MALFORMED` instead, with `details: { warning, ref, line }`. `CSV_ROWS_TRUNCATED` is not malformed input and is reported in both modes.
 - **Delimiter detection:** over the first 20 records (at most 64 KiB), quote-aware. The candidate whose most common field count (above 1) covers the most records wins; ties go to the earlier of `, ; TAB |`. A single-column file gives `,`.
 - **Type inference** (`inferTypes`): numbers in plain decimal or exponent form (`-1.5`, `.5`, `1e3`), but not `007`, `1.`, `0x10`, `Infinity` or integers beyond 2^53, which stay text; `TRUE`/`FALSE`/`true`/`false`; ISO 8601 `YYYY-MM-DD` and `YYYY-MM-DDTHH:mm[:ss[.sss]]` (`T` or space) with optional `Z` or `±HH:mm`, validated (no 2023-02-29). Quoted and empty fields stay strings.
 - **Decoding** (`readCsv`): a UTF-8, UTF-16LE or UTF-16BE BOM wins. Otherwise `encoding` applies (any label `TextDecoder` accepts; an unknown label is a `TypeError`), default `'utf-8'`. Invalid bytes become U+FFFD with warning `CSV_INVALID_ENCODING` (strict mode: `CSV_MALFORMED`).
@@ -1075,7 +1076,7 @@ export interface ImportDatasetOptions {
   mapping?: ColumnMapping;                     // overrides the automatic mapping, field by field
   maxRows?: number;                            // data rows; more is LIMIT_EXCEEDED
   preview?: number;                            // read only the first N data rows; no mapping
-  limits?: Partial<ReadLimits>;
+  limits?: Partial<ReadLimits>;                // xlsx limits; maxWarnings also caps CSV warnings (§7.3)
   signal?: AbortSignalLike;
   onProgress?: (p: ImportProgress) => void;
   onWarning?: (w: ExcelWarning) => void;
@@ -1623,35 +1624,77 @@ Aborts are not `ExcelError`s: they reject with `signal.reason`, as `fetch` does.
 
 - **Writer: throw.** Anything that cannot be written faithfully is a `ValidationError`, raised before any output. The writer has no warnings, so a file that comes out is the file that was asked for. Unknown fields are ignored (forward compatibility, §9).
 - **Builders** (`fromDataset`, `fromTable`) coerce where the input is data rather than structure, and report through `onWarning` (`COERCION_FAILED`, `NON_FINITE_NUMBER`). Structural mistakes (bad column definitions, bad sheet names) throw.
-- **Reader: throw** when the file cannot be read as a workbook (format, zip, required XML part malformed, DTD) or a limit is exceeded. **Collect** when one feature is damaged or unsupported and the rest of the workbook is still usable:
-
-  | Warning code | Situation and recovery |
-  |---|---|
-  | `UNSUPPORTED_PART` | Charts, drawings, pivots, comments, VBA, … dropped; one warning per kind |
-  | `INVALID_STYLE_INDEX` | Cell refers to a missing `xf`; default style used |
-  | `INVALID_SHARED_STRING` | Index out of range; cell left empty |
-  | `CELL_OUT_OF_BOUNDS` / `INVALID_CELL_REF` | Cell skipped |
-  | `DUPLICATE_CELL` | Same cell twice; the last one wins |
-  | `INVALID_DATE_SERIAL` | Date-formatted number that is not a valid date; returned as a number |
-  | `SHARED_FORMULA_UNRESOLVED` | Shared formula that could not be shifted; cached value only (§12 Q6) |
-  | `MISSING_PART` | A relationship points to a missing optional part (styles, theme, shared strings); defaults used |
-  | `BROKEN_OPTIONAL_PART` | Malformed XML in an optional part (docProps, theme); part skipped |
-  | `HYPERLINK_RANGE_REDUCED`, `SPLIT_PANE_IGNORED` | §3.6 |
-  | `ROWS_TRUNCATED` | `ReadOptions.maxRows` reached; later rows of that sheet not read (§5.2) |
-  | `HYPERLINK_DROPPED` | `fromTable`: a link whose scheme is not allowed; the cell keeps its text |
-  | `WARNINGS_TRUNCATED` | `maxWarnings` reached; later warnings dropped |
+- **Reader: throw** when the file cannot be read as a workbook (format, zip, required XML part malformed, DTD) or a limit is exceeded. **Collect** when one feature is damaged or unsupported and the rest of the workbook is still usable. Every code is listed under [Warning codes](#warning-codes) below.
+- **CSV:** lenient by default (warnings `CSV_UNTERMINATED_QUOTE`, `CSV_STRAY_QUOTE`, `CSV_FIELD_COUNT`, `CSV_INVALID_ENCODING`); `mode: 'strict'` throws `CSV_MALFORMED` instead. `CSV_ROWS_TRUNCATED` (`maxRows` reached) is reported in both modes (§5.3).
 
 ```ts
 export interface ExcelWarning {
-  code: string;                        // one of the codes above; the union is exported as ExcelWarningCode
+  code: ExcelWarningCode;              // one of the codes below
   message: string;
   part?: string;                       // zip part, e.g. 'xl/worksheets/sheet2.xml'
   sheet?: string;
   ref?: string;                        // cell or range
+  partKind?: ExcelPartKind;            // MISSING_PART, BROKEN_OPTIONAL_PART, UNSUPPORTED_PART only
+  dropped?: DroppedWarnings;           // WARNINGS_TRUNCATED only
 }
+
+export type ExcelPartKind =
+  | 'worksheet' | 'sharedStrings' | 'styles' | 'theme'
+  | 'coreProperties' | 'extendedProperties' | 'customProperties'
+  // UNSUPPORTED_PART: the relationship kind of the part the model does not represent
+  | 'drawing' | 'vmlDrawing' | 'comments' | 'threadedComment' | 'pivotTable' | 'pivotCacheDefinition'
+  | 'table' | 'oleObject' | 'ctrlProp' | 'image' | 'vbaProject' | 'externalLink' | 'connections'
+  | 'queryTable' | 'slicer' | 'slicerCache' | 'timeline' | 'chartsheet' | 'dialogsheet' | 'macrosheet';
+
+export interface DroppedWarnings {
+  total: number;                       // warnings not recorded
+  dataLoss: number;                    // of those, data-loss warnings (beyond the first 100 of their code)
+  byCode: Partial<Record<ExcelWarningCode, number>>;
+}
+
+/** True when the warning (or code) means data was lost; unknown codes give false. */
+export function isDataLossWarning(warning: ExcelWarning | ExcelWarningCode): boolean;
+// exported from javascript-excel, /read, /csv and /import
 ```
 
-- **CSV:** lenient by default (warnings `CSV_UNTERMINATED_QUOTE`, `CSV_STRAY_QUOTE`, `CSV_FIELD_COUNT`, `CSV_INVALID_ENCODING`); `mode: 'strict'` throws `CSV_MALFORMED` instead. `CSV_ROWS_TRUNCATED` (`maxRows` reached) is reported in both modes (§5.3).
+#### Warning codes
+
+**Data loss** means a value was dropped, replaced, cut or decoded wrongly, or rows or parts are missing. The other codes are informational: the data is all there, perhaps in another form. `isDataLossWarning` answers from this table, which `src/warnings.ts` holds as `WARNING_DATA_LOSS` (a test keeps the two equal).
+
+| Warning code | Data loss | Situation and recovery |
+|---|---|---|
+| `UNSUPPORTED_PART` | no | Charts, drawings, pivots, comments, VBA, … are outside the model and not read; one warning per kind, `partKind` names it. The cell data is complete |
+| `INVALID_STYLE_INDEX` | no | Cell refers to a missing `xf`; default style used. Declared for compatibility; 2.x leaves such a cell unstyled without a warning |
+| `INVALID_SHARED_STRING` | yes | Index out of range; cell left empty |
+| `CELL_OUT_OF_BOUNDS` / `INVALID_CELL_REF` | yes | Cell skipped |
+| `DUPLICATE_CELL` | yes | Same cell twice; the last one wins, the earlier value is lost |
+| `INVALID_DATE_SERIAL` | no | Date-formatted number that is not a valid date; returned as the stored number |
+| `SHARED_FORMULA_UNRESOLVED` | yes | Shared formula that could not be shifted; cached value only, the formula is lost (§12 Q6) |
+| `MISSING_PART` | yes | A relationship points to a missing part; `partKind` says which: `'styles'` and `'theme'` (defaults used), `'sharedStrings'` (cells that use it are empty), `'worksheet'` (the sheet is empty) |
+| `BROKEN_OPTIONAL_PART` | yes | Malformed XML in an optional part (`partKind`: `'theme'`, `'coreProperties'`, `'extendedProperties'`, `'customProperties'`); part skipped |
+| `HYPERLINK_RANGE_REDUCED`, `SPLIT_PANE_IGNORED` | no | §3.6; the link is kept on the range's top-left cell; the split is a view setting |
+| `ROWS_TRUNCATED` | yes | `ReadOptions.maxRows` reached; later rows of that sheet not read (§5.2) |
+| `COERCION_FAILED` | no | `fromDataset`, `fromTable`: a value that does not fit its type; kept as text |
+| `NON_FINITE_NUMBER` | yes | `fromDataset`: `NaN` or `±Infinity`; the cell is left empty |
+| `HYPERLINK_DROPPED` | yes | `fromTable`: a link whose scheme is not allowed is dropped; the cell keeps its text |
+| `CSV_UNTERMINATED_QUOTE` | yes | An unclosed quote; the rest of the input became one field |
+| `CSV_STRAY_QUOTE` | no | A quote in an unquoted field, or text after a closing quote; kept as text |
+| `CSV_FIELD_COUNT` | no | A record whose field count differs from the first record's; kept as it is |
+| `CSV_INVALID_ENCODING` | yes | Bytes not valid in the encoding; replaced with U+FFFD |
+| `CSV_ROWS_TRUNCATED` | yes | `maxRows` reached; the rest of the input was not read |
+| `WARNINGS_TRUNCATED` | no | The cap dropped warnings; `dropped` counts them. Never hides a kind of data loss (below) |
+
+**The cap** (`ReadLimits.maxWarnings` for `read`, `maxWarnings` for `parseCsv` and `readCsv`; default 1,000). Until `maxWarnings` warnings are kept, every warning is kept, in the order found, exactly as in 2.0.0. After that, informational warnings are dropped, and a data-loss warning is still kept while fewer than 100 warnings of its code have been kept since the start of the read; beyond that it is dropped too. The first dropped warning adds one `WARNINGS_TRUNCATED` with `dropped: { total, dataLoss, byCode }`: `read` adds it where the first drop happens (as 2.0.0 did; its counts are final when the read returns, and an `onWarning` callback gets it at that point), `parseCsv` and `readCsv` add it at the end. So the list is bounded (at most `maxWarnings`, plus one, plus 100 per data-loss code), and every kind of data loss that occurred is in it at least once: `dropped.dataLoss` only counts more of a kind already listed. `importDataset` reads with the same rule, with `limits.maxWarnings` for both formats. Builders (`fromDataset`, `fromTable`) report through `onWarning` and are not capped.
+
+To refuse a file that lost data:
+
+```ts
+import { isDataLossWarning, read } from 'javascript-excel/read';
+
+const { workbook, warnings } = await read(file);
+const lost = warnings.filter(isDataLossWarning);
+if (lost.length) throw new Error(`Refused: ${[...new Set(lost.map((w) => w.code))].join(', ')}`);
+```
 
 ---
 

@@ -40,6 +40,7 @@ export interface ImportDatasetOptions {
   mapping?: ColumnMapping | undefined;
   maxRows?: number | undefined;
   preview?: number | undefined;
+  /** Reader limits for xlsx; `maxWarnings` also caps the warnings of a CSV file. */
   limits?: Partial<ReadLimits> | undefined;
   signal?: AbortSignalLike | undefined;
   onProgress?: ((p: ImportProgress) => void) | undefined;
@@ -189,6 +190,7 @@ export async function importDataset(input: string | BinaryInput, options: Import
       delimiter: o.delimiter ?? "auto",
       encoding: o.encoding,
       maxRows: cap,
+      maxWarnings: o.limits?.maxWarnings,
       signal: o.signal,
       inferTypes: false,
     });

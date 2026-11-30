@@ -86,6 +86,8 @@ for (const sheet of workbook.sheets) {
 }
 ```
 
+Damage the reader can recover from comes back as `warnings`. `isDataLossWarning(w)` tells the ones where data was lost (a cell skipped, rows cut, a part missing) from informational ones; the warning cap (`limits.maxWarnings`, default 1,000) drops only informational warnings, so filtering `warnings` with it is enough to refuse a damaged file.
+
 ## CSV
 
 <!-- example: examples/snippets/src/csv.ts -->

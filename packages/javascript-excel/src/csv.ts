@@ -13,14 +13,15 @@ import type { BinaryInput, BlobType } from "./binary";
 import { CsvError, EnvironmentError } from "./errors";
 import { decodeBytes } from "./internal/csv/decode";
 import { toBytes } from "./internal/input";
-import { CsvParser, DEFAULT_MAX_FIELD_BYTES, type ParseConfig } from "./internal/csv/parse";
+import { CsvParser, DEFAULT_MAX_FIELD_BYTES, MAX_WARNINGS, type ParseConfig } from "./internal/csv/parse";
 import { serialize, type WriteConfig } from "./internal/csv/write";
 import type { CellInput, CellValue, Sheet } from "./model";
 import type { AbortSignalLike } from "./signal";
 import type { ExcelWarning } from "./warnings";
 
 export type { BinaryInput, BlobLike, BlobType } from "./binary";
-export type { ExcelWarning, ExcelWarningCode } from "./warnings";
+export type { DroppedWarnings, ExcelPartKind, ExcelWarning, ExcelWarningCode } from "./warnings";
+export { isDataLossWarning } from "./warnings";
 export type { AbortSignalLike } from "./signal";
 export type {
   Cell,
@@ -57,6 +58,13 @@ export interface CsvParseOptions {
   maxRows?: number | undefined;
   /** Largest field, in UTF-8 bytes; a bigger one throws `LimitError` (`LIMIT_EXCEEDED`). Default 1,048,576 (1 MiB). */
   maxFieldBytes?: number | undefined;
+  /**
+   * Warnings kept before the cap applies (as `ReadLimits.maxWarnings` for `read`). Past it,
+   * informational warnings are dropped and counted in one `WARNINGS_TRUNCATED` at the end;
+   * data-loss warnings (`isDataLossWarning`) are still kept, up to the first 100 of each code.
+   * A positive number; default 1,000.
+   */
+  maxWarnings?: number | undefined;
 }
 
 /** Options for `readCsv`. */
@@ -77,7 +85,7 @@ export interface CsvParseResult {
   newline: "\r\n" | "\n" | "\r";
   /** The input started with a BOM (removed from the data). */
   bom: boolean;
-  /** `CSV_UNTERMINATED_QUOTE`, `CSV_STRAY_QUOTE`, `CSV_FIELD_COUNT`, `CSV_INVALID_ENCODING`, `CSV_ROWS_TRUNCATED`. */
+  /** `CSV_UNTERMINATED_QUOTE`, `CSV_STRAY_QUOTE`, `CSV_FIELD_COUNT`, `CSV_INVALID_ENCODING`, `CSV_ROWS_TRUNCATED`, then `WARNINGS_TRUNCATED` if the cap dropped any (see `maxWarnings`). */
   warnings: ExcelWarning[];
 }
 
@@ -121,6 +129,7 @@ function parseConfig(options: CsvParseOptions | undefined): ParseConfig {
     maxRows: o.maxRows ?? Number.POSITIVE_INFINITY,
     maxFieldBytes: o.maxFieldBytes ?? DEFAULT_MAX_FIELD_BYTES,
     dateZone: o.dateZone ?? "local",
+    maxWarnings: o.maxWarnings === undefined ? MAX_WARNINGS : o.maxWarnings, // null is rejected, as read does
   };
 }
 

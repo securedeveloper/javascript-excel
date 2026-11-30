@@ -71,6 +71,14 @@ describe("worker client over a MessageChannel", () => {
     expect((await client.parseCsv(new TextEncoder().encode("x;y\n1;2\n"), { inferTypes: true })).rows).toEqual([["x", "y"], [1, 2]]);
   });
 
+  it("parseCsv: maxWarnings crosses; data-loss warnings and the dropped counts survive the cap", async () => {
+    const { client } = pair();
+    const r = await client.parseCsv("a,b\n" + "1\n".repeat(20) + '"open', { maxWarnings: 5 });
+    expect(r.warnings.map((w) => w.code)).toEqual([...Array(5).fill("CSV_FIELD_COUNT"), "CSV_UNTERMINATED_QUOTE", "WARNINGS_TRUNCATED"]);
+    expect(r.warnings.at(-1)!.dropped).toEqual({ total: 16, dataLoss: 0, byCode: { CSV_FIELD_COUNT: 16 } });
+    await expect(client.parseCsv("a", { maxWarnings: 0 })).rejects.toThrow(TypeError);
+  });
+
   it("importDataset: same result as on the main thread; schema options cross", async () => {
     const { importDataset } = await import("../../src/import");
     const { client } = pair();

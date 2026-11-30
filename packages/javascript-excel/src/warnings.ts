@@ -34,6 +34,57 @@ export type ExcelWarningCode =
   // any collector
   | "WARNINGS_TRUNCATED";
 
+/**
+ * The kind of package part a `MISSING_PART`, `BROKEN_OPTIONAL_PART` or
+ * `UNSUPPORTED_PART` warning is about. The names are the last segment of the
+ * OOXML relationship type (`.../relationships/worksheet` is `'worksheet'`),
+ * in camelCase for the document-property parts.
+ */
+export type ExcelPartKind =
+  // parts the reader reads
+  | "worksheet"
+  | "sharedStrings"
+  | "styles"
+  | "theme"
+  | "coreProperties"
+  | "extendedProperties"
+  | "customProperties"
+  // parts the model does not represent (UNSUPPORTED_PART)
+  | "drawing"
+  | "vmlDrawing"
+  | "comments"
+  | "threadedComment"
+  | "pivotTable"
+  | "pivotCacheDefinition"
+  | "table"
+  | "oleObject"
+  | "ctrlProp"
+  | "image"
+  | "vbaProject"
+  | "externalLink"
+  | "connections"
+  | "queryTable"
+  | "slicer"
+  | "slicerCache"
+  | "timeline"
+  | "chartsheet"
+  | "dialogsheet"
+  | "macrosheet";
+
+/** What the warning cap left out; on `WARNINGS_TRUNCATED` only. */
+export interface DroppedWarnings {
+  /** Warnings not recorded, in total. */
+  total: number;
+  /**
+   * Of those, data-loss warnings (see `isDataLossWarning`). They are dropped only
+   * after the first 100 of their code were kept, so every
+   * kind of data loss that occurred is still in the list at least once.
+   */
+  dataLoss: number;
+  /** Warnings not recorded, per code. */
+  byCode: Partial<Record<ExcelWarningCode, number>>;
+}
+
 /** A recoverable problem found while reading or building. */
 export interface ExcelWarning {
   code: ExcelWarningCode;
@@ -43,4 +94,57 @@ export interface ExcelWarning {
   sheet?: string | undefined;
   /** Cell or range, e.g. `'B3'`. For CSV, the cell the record and field map to. */
   ref?: string | undefined;
+  /** On `MISSING_PART`, `BROKEN_OPTIONAL_PART` and `UNSUPPORTED_PART`: the kind of part. */
+  partKind?: ExcelPartKind | undefined;
+  /**
+   * On `WARNINGS_TRUNCATED`: counts of the warnings that were not recorded. Final
+   * in the returned `warnings`; an `onWarning` callback receives the warning at
+   * the first drop, and its counts keep growing until the read ends.
+   */
+  dropped?: DroppedWarnings | undefined;
+}
+
+/**
+ * Which codes mean that data was lost: a value was dropped, replaced, cut or
+ * decoded wrongly, or rows or parts are missing (docs/api.md §7.3). The others
+ * are informational: the data is all there, perhaps in another form.
+ * Typed as a full record, so a new code cannot be added without classifying it.
+ */
+export const WARNING_DATA_LOSS: Readonly<Record<ExcelWarningCode, boolean>> = Object.freeze({
+  UNSUPPORTED_PART: false,
+  INVALID_STYLE_INDEX: false,
+  INVALID_SHARED_STRING: true,
+  CELL_OUT_OF_BOUNDS: true,
+  INVALID_CELL_REF: true,
+  DUPLICATE_CELL: true,
+  INVALID_DATE_SERIAL: false,
+  SHARED_FORMULA_UNRESOLVED: true,
+  MISSING_PART: true,
+  BROKEN_OPTIONAL_PART: true,
+  HYPERLINK_RANGE_REDUCED: false,
+  SPLIT_PANE_IGNORED: false,
+  ROWS_TRUNCATED: true,
+  COERCION_FAILED: false,
+  NON_FINITE_NUMBER: true,
+  HYPERLINK_DROPPED: true,
+  CSV_UNTERMINATED_QUOTE: true,
+  CSV_STRAY_QUOTE: false,
+  CSV_FIELD_COUNT: false,
+  CSV_INVALID_ENCODING: true,
+  CSV_ROWS_TRUNCATED: true,
+  WARNINGS_TRUNCATED: false,
+});
+
+/** Data-loss warnings of one code kept past `maxWarnings`, counted from the start of the read. */
+export const DATA_LOSS_PER_CODE = 100;
+
+/**
+ * True when the warning (or code) means data was lost: a value was dropped,
+ * replaced, cut or decoded wrongly, or rows or parts are missing. The warning
+ * cap never hides a kind of data loss, so checking every returned warning is
+ * enough to refuse a damaged file. Unknown codes give false.
+ */
+export function isDataLossWarning(warning: ExcelWarning | ExcelWarningCode): boolean {
+  const code = typeof warning === "string" ? warning : warning.code;
+  return Object.prototype.hasOwnProperty.call(WARNING_DATA_LOSS, code) && WARNING_DATA_LOSS[code];
 }

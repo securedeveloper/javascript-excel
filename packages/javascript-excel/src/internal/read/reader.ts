@@ -7,6 +7,7 @@ import { FormatError } from "../../errors";
 import type { Cell, DefinedName, DocProperties, RichText, Sheet, Workbook } from "../../model";
 import type { ReadLimits, ReadOptions, ReadResult, SheetInfo } from "../../read";
 import type { AbortSignalLike } from "../../signal";
+import type { ExcelPartKind } from "../../warnings";
 import { toBytes } from "../input";
 import { openZip } from "../zip/read";
 import { ReadContext } from "./context";
@@ -21,7 +22,7 @@ import type { XmlHandler } from "./xml-reader";
 
 
 /** Friendly names for parts the model does not represent, keyed by relationship kind. */
-const UNSUPPORTED: ReadonlyMap<string, string> = new Map([
+const UNSUPPORTED: ReadonlyMap<ExcelPartKind, string> = new Map<ExcelPartKind, string>([
   ["drawing", "drawings (charts, images, shapes)"],
   ["vmlDrawing", "legacy drawings (VML)"],
   ["comments", "comments"],
@@ -199,16 +200,17 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   const seen = new Set<string>();
   const warnUnsupported = (rels: Relationship[], part: string): void => {
     for (const r of rels) {
-      const what = UNSUPPORTED.get(r.kind);
+      const kind = r.kind as ExcelPartKind;
+      const what = UNSUPPORTED.get(kind);
       if (what && !seen.has(r.kind)) {
         seen.add(r.kind);
-        ctx.warn("UNSUPPORTED_PART", `The workbook contains ${what}, which are not read.`, { part: r.external ? part : r.target });
+        ctx.warn("UNSUPPORTED_PART", `The workbook contains ${what}, which are not read.`, { part: r.external ? part : r.target, partKind: kind });
       }
     }
   };
   if (format.macros) {
     seen.add("vbaProject");
-    ctx.warn("UNSUPPORTED_PART", `The workbook is a ${format.label}; its VBA macros are not read or run.`, { part: workbookPart });
+    ctx.warn("UNSUPPORTED_PART", `The workbook is a ${format.label}; its VBA macros are not read or run.`, { part: workbookPart, partKind: "vbaProject" });
   }
   warnUnsupported(wbRels, workbookPart);
 
@@ -218,7 +220,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   const stylesRel = relOf("styles");
   if (stylesRel) {
     const entry = pkg.part(stylesRel.target);
-    if (!entry) ctx.warn("MISSING_PART", `The styles part ${stylesRel.target} is missing; default styles were used.`, { part: stylesRel.target });
+    if (!entry) ctx.warn("MISSING_PART", `The styles part ${stylesRel.target} is missing; default styles were used.`, { part: stylesRel.target, partKind: "styles" });
     else {
       const sp = new StylesParser(o.styles !== false);
       await ctx.parse(entry, sp);
@@ -231,10 +233,10 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   const themeRel = relOf("theme");
   if (themeRel && o.styles !== false) {
     const entry = pkg.part(themeRel.target);
-    if (!entry) ctx.warn("MISSING_PART", `The theme part ${themeRel.target} is missing; the default theme applies.`, { part: themeRel.target });
+    if (!entry) ctx.warn("MISSING_PART", `The theme part ${themeRel.target} is missing; the default theme applies.`, { part: themeRel.target, partKind: "theme" });
     else {
       const tp = new ThemeParser();
-      if (await optional(ctx, entry.name, () => ctx.parse(entry, tp))) theme = tp.result();
+      if (await optional(ctx, entry.name, "theme", () => ctx.parse(entry, tp))) theme = tp.result();
     }
   }
 
@@ -246,7 +248,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   const sstRel = relOf("sharedStrings");
   if (sstRel) {
     const entry = pkg.part(sstRel.target);
-    if (!entry) ctx.warn("MISSING_PART", `The shared strings part ${sstRel.target} is missing; cells that use it are empty.`, { part: sstRel.target });
+    if (!entry) ctx.warn("MISSING_PART", `The shared strings part ${sstRel.target} is missing; cells that use it are empty.`, { part: sstRel.target, partKind: "sharedStrings" });
     else if (deferred) sstEntry = entry;
     else {
       const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings);
@@ -281,7 +283,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
     parser.deferred = deferred;
     const part = rel ? pkg.part(rel.target) : undefined;
     if (!part) {
-      ctx.warn("MISSING_PART", `The part for sheet "${entry.name}" is missing; the sheet is empty.`, { sheet: entry.name });
+      ctx.warn("MISSING_PART", `The part for sheet "${entry.name}" is missing; the sheet is empty.`, { sheet: entry.name, partKind: "worksheet" });
       sheets.push(parser.finish([]));
       continue;
     }
@@ -395,13 +397,13 @@ function refsOnly(ref: string): string {
 }
 
 /** Parses an optional part; on a format problem, warns BROKEN_OPTIONAL_PART and returns false. */
-async function optional(ctx: ReadContext, part: string, fn: () => Promise<void>): Promise<boolean> {
+async function optional(ctx: ReadContext, part: string, partKind: ExcelPartKind, fn: () => Promise<void>): Promise<boolean> {
   try {
     await fn();
     return true;
   } catch (err) {
     if (err instanceof FormatError && err.code === "XML_MALFORMED") {
-      ctx.warn("BROKEN_OPTIONAL_PART", `${part} is not well-formed XML and was skipped.`, { part });
+      ctx.warn("BROKEN_OPTIONAL_PART", `${part} is not well-formed XML and was skipped.`, { part, partKind });
       return false;
     }
     throw err;
@@ -411,18 +413,22 @@ async function optional(ctx: ReadContext, part: string, fn: () => Promise<void>)
 async function readProperties(pkg: Package, ctx: ReadContext): Promise<DocProperties | undefined> {
   const rels = await pkg.rels("");
   const props: DocProperties = {};
-  for (const kind of ["core-properties", "metadata/core-properties", "extended-properties"]) {
+  for (const [kind, partKind] of [
+    ["core-properties", "coreProperties"],
+    ["metadata/core-properties", "coreProperties"],
+    ["extended-properties", "extendedProperties"],
+  ] as const) {
     const rel = rels.find((r) => (r.kind === kind || r.type.endsWith(`/${kind}`)) && !r.external);
     const entry = rel ? pkg.part(rel.target) : undefined;
     if (!entry) continue;
     const handler: XmlHandler = new PropsParser(props);
-    await optional(ctx, entry.name, () => ctx.parse(entry, handler));
+    await optional(ctx, entry.name, partKind, () => ctx.parse(entry, handler));
   }
   const customRel = rels.find((r) => r.kind === "custom-properties" && !r.external);
   const custom = customRel ? pkg.part(customRel.target) : undefined;
   if (custom) {
     const cp = new CustomPropsParser();
-    if (await optional(ctx, custom.name, () => ctx.parse(custom, cp)) && cp.items.length) props.custom = cp.items;
+    if (await optional(ctx, custom.name, "customProperties", () => ctx.parse(custom, cp)) && cp.items.length) props.custom = cp.items;
   }
   return Object.keys(props).length ? props : undefined;
 }

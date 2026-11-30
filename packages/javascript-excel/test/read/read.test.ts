@@ -514,7 +514,8 @@ describe("hostile input (§8)", () => {
     expect(await errorOf(read(bytes, { limits: { maxEntries: 3 } }))).toMatchObject({ details: { limit: "maxEntries" } });
     expect(await errorOf(read(bytes, { limits: { maxCells: 2 } }))).toMatchObject({ details: { limit: "maxCells" } });
     expect(await errorOf(read(bytes, { limits: { maxSharedStrings: 2 } }))).toMatchObject({ details: { limit: "maxSharedStrings" } });
-    const noisy = await build({ sheets: [`<sheetData><row r="1">${'<c r="1A"/>'.repeat(50)}</row></sheetData>`] });
+    // An informational code: data-loss warnings are kept past the cap (test/warnings.test.ts).
+    const noisy = await build({ styles: numFmtStyles({}, [0, 14]), sheets: [`<sheetData><row r="1">${'<c s="1"><v>-3</v></c>'.repeat(50)}</row></sheetData>`] });
     const seen: string[] = [];
     const r = await read(noisy, { limits: { maxWarnings: 10 }, onWarning: (w) => seen.push(w.code) });
     expect(r.warnings).toHaveLength(11);
