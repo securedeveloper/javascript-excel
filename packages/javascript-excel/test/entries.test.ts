@@ -19,11 +19,11 @@ describe("entries", () => {
   });
 
   it("/read exports the documented API", () => {
-    expect(Object.keys(read).sort()).toEqual(["DEFAULT_READ_LIMITS", "detectFormat", "read", "readSheetNames"]);
+    expect(Object.keys(read).sort()).toEqual(["DEFAULT_READ_LIMITS", "detectFormat", "isDataLossWarning", "read", "readSheetNames"]);
   });
 
   it("/dom exports the documented API", () => {
-    expect(Object.keys(dom).sort()).toEqual(["DOWNLOAD_REVOKE_DELAY_MS", "download", "fromTable"]);
+    expect(Object.keys(dom).sort()).toEqual(["DOWNLOAD_REVOKE_DELAY_MS", "download", "fromTable", "isDataLossWarning"]);
   });
 
   it("/render exports the documented API", () => {
@@ -38,10 +38,10 @@ describe("entries", () => {
   });
 
   it("/import exports the documented API", () => {
-    expect(Object.keys(importEntry).sort()).toEqual(["applyMapping", "coerceColumns", "detectHeader", "importDataset", "inferColumnTypes", "mapColumns", "parseDate", "parseNumber"]);
+    expect(Object.keys(importEntry).sort()).toEqual(["applyMapping", "coerceColumns", "detectHeader", "importDataset", "inferColumnTypes", "isDataLossWarning", "mapColumns", "parseDate", "parseNumber"]);
   });
 
   it("/csv exports the documented API", () => {
-    expect(Object.keys(csv).sort()).toEqual(["CSV_MIME", "parseCsv", "readCsv", "toCsv", "toCsvBlob"]);
+    expect(Object.keys(csv).sort()).toEqual(["CSV_MIME", "isDataLossWarning", "parseCsv", "readCsv", "toCsv", "toCsvBlob"]);
   });
 });

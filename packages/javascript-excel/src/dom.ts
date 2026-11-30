@@ -22,7 +22,8 @@ import type { ExcelWarning } from "./warnings";
 
 export type { AutoWidthOptions } from "./auto-width";
 export type { CellInput, Sheet, Style } from "./model";
-export type { ExcelWarning, ExcelWarningCode } from "./warnings";
+export type { DroppedWarnings, ExcelPartKind, ExcelWarning, ExcelWarningCode } from "./warnings";
+export { isDataLossWarning } from "./warnings";
 export type { BlobType } from "./binary";
 
 /** `HTMLTableElement` when the consumer has DOM types, else `object`. */

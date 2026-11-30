@@ -23,7 +23,8 @@ import type { ExcelWarning } from "./warnings";
 export type { BinaryInput, BlobLike, BlobType } from "./binary";
 export type { AbortSignalLike } from "./signal";
 export type { Progress } from "./write";
-export type { ExcelWarning, ExcelWarningCode } from "./warnings";
+export type { DroppedWarnings, ExcelPartKind, ExcelWarning, ExcelWarningCode } from "./warnings";
+export { isDataLossWarning } from "./warnings";
 export type {
   Alignment,
   Border,
@@ -119,7 +120,11 @@ export interface ReadLimits {
   /** All sheets together. */
   maxCells: number;
   maxSharedStrings: number;
-  /** Then a single `WARNINGS_TRUNCATED`. */
+  /**
+   * Warnings kept before the cap applies. Past it, informational warnings are dropped and
+   * counted in one `WARNINGS_TRUNCATED` (added where the first one is dropped); data-loss
+   * warnings (`isDataLossWarning`) are still kept, up to the first 100 of each code.
+   */
   maxWarnings: number;
 }
 
