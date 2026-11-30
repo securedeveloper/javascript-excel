@@ -1,5 +1,15 @@
 # javascript-excel
 
+## 2.1.0
+
+### Minor Changes
+
+- a854e61: CSV: new `delimiterCandidates` read option (`parseCsv`, `readCsv`, the worker's `parseCsv` and `importDataset`) sets which delimiters `delimiter: 'auto'` chooses from and in which order; when the file does not separate them, the first listed one wins, so `[';', ',', '\t']` keeps a one-column file with decimal commas in one column.
+- f4f75e1: `read` has a new opt-in option, `rawText: true`, which adds `cell.rawText` to number and ISO-date cells: the `<v>` text exactly as stored in the file (for example `50.30`, `1E-7` or `1234567890123456789`), while `value` and `type` stay as before. Without the option the result is unchanged.
+- 2568125: Warnings: the warning cap no longer drops data-loss warnings (`isDataLossWarning`, new; for example `CSV_UNTERMINATED_QUOTE`, `CSV_ROWS_TRUNCATED`, `ROWS_TRUNCATED`, `INVALID_SHARED_STRING`, `MISSING_PART`, `UNSUPPORTED_PART`); past `maxWarnings` only informational warnings are dropped, the first 100 of each data-loss code are kept, and `WARNINGS_TRUNCATED` counts what was dropped in a new `dropped` field. `parseCsv`, `readCsv`, the worker's `parseCsv` and `importDataset` take `maxWarnings` (default 1,000). `MISSING_PART`, `BROKEN_OPTIONAL_PART` and `UNSUPPORTED_PART` carry a new `partKind` naming the kind of part.
+  Changed past the cap: for `read`, `WARNINGS_TRUNCATED` stays where the first warning was dropped, but data-loss warnings can now follow it, so it is not necessarily the last warning and `warnings.length` can exceed `maxWarnings + 1` (by up to 100 per data-loss code); 50 invalid cell references read with `maxWarnings: 10` gave 11 warnings and now give all 50. For CSV it stays last. Under the cap, results are unchanged apart from `partKind`.
+- c09d98b: `read` no longer takes minutes on a file with one very long XML tag or comment (a single attribute value of tens of megabytes took over 3 minutes of CPU): such tokens are now read in linear time, and a new limit, `maxXmlTokenLength` (default 16 Mi characters, far above any real workbook), refuses a longer tag, comment, CDATA section or processing instruction with `LimitError` while it is read.
+
 ## 2.0.0
 
 2.0 is a from-scratch rewrite. It reads and writes `.xlsx` and `.csv` in browsers, Web Workers and Node.js, in TypeScript, with no runtime dependencies.
