@@ -84,6 +84,11 @@ const { workbook, warnings } = await read(file);
 for (const sheet of workbook.sheets) {
   console.log(sheet.name, sheet.dimension, sheet.rows[0]?.map((cell) => cell?.value));
 }
+
+// Opt in to the text stored for number and ISO-date cells, e.g. to keep "50.30" as written.
+const exact = await read(file, { rawText: true });
+const cell = exact.workbook.sheets[0]?.rows[0]?.[0];
+console.log(cell?.type, cell?.value, cell?.rawText); // "number" 50.3 "50.30"
 ```
 
 Damage the reader can recover from comes back as `warnings`. `isDataLossWarning(w)` tells the ones where data was lost (a cell skipped, rows cut, a part missing, comments or charts not read; `partKind` names the part) from informational ones; the warning cap (`limits.maxWarnings`, default 1,000) drops only informational warnings, so filtering `warnings` with it is enough to refuse a damaged file.
@@ -98,6 +103,7 @@ const text = toCsv([["name", "amount"], ["Ada", 1250.5], ["=1+1", -5]]); // "=1+
 const blob = toCsvBlob([["name"], ["Ada"]]); // UTF-8 with a BOM, so Excel opens it correctly
 
 const { rows, delimiter } = parseCsv("name;amount\nAda;1250,50\n"); // detects ";"
+const amounts = parseCsv("Betrag\n1,5\n2,5\n", { delimiterCandidates: [";", ",", "\t"] }); // one column: ";" preferred, "|" never tried
 declare const upload: Blob;
 const typed = await readCsv(upload, { inferTypes: true }); // numbers, TRUE/FALSE and ISO dates typed
 ```

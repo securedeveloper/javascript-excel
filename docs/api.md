@@ -264,6 +264,8 @@ export interface Cell {
    * Writer: optional. If set, it must match `value` (INVALID_CELL otherwise). It is a check, not a coercion.
    */
   type?: CellType;
+  /** Reader output with ReadOptions.rawText only: the <v> text of a number or ISO-date cell as stored, e.g. '50.30'. Ignored on write. */
+  rawText?: string;
   style?: Style;
   hyperlink?: Hyperlink;
 }
@@ -800,6 +802,8 @@ export interface ReadOptions {
   dateZone?: 'local' | 'utc';          // default 'local'
   /** Rich text as runs (default) or flattened to a plain string. */
   richText?: 'runs' | 'plain';
+  /** Also return the stored <v> text of number and ISO-date cells as cell.rawText (default false; from 2.1.0). */
+  rawText?: boolean;
   /** Read only rows 0..maxRows-1 of each parsed sheet; later rows are skipped (ROWS_TRUNCATED). Default: all. */
   maxRows?: number;
   limits?: Partial<ReadLimits>;
@@ -852,6 +856,21 @@ How the reader works, as far as the API is concerned:
 - Unsupported content (drawings, charts, comments, pivot tables, tables, OLE objects, form controls, VBA, external links, chart sheets, …) gives one `UNSUPPORTED_PART` warning per kind. Chart, dialog and macro sheets are not worksheets: they are left out of `sheets` and `readSheetNames`, and defined names local to them are dropped.
 - Styles: each `cellXfs` entry is one frozen `Style` (§12 Q8). Pattern fills come back with `type: 'pattern'`, so `fill.type` tells pattern and gradient fills apart. A style records only what differs from the defaults: font 0 (the workbook default font), fills 0 and 1 (the required `none` and `gray125` placeholders) and border 0 are left out, and `numFmtId` 0 (General) gives no `numFmt`. `applyFont` and the other apply flags are ignored, as Excel does for cell formats.
 - Values: `t="s"`, `"inlineStr"` and `"str"` are strings (or rich text), with `_xHHHH_` escapes decoded; `"b"` booleans; `"e"` errors, including codes newer than the seven of ECMA-376 (`#SPILL!`, `#CALC!`, …), returned as written; `"d"` ISO dates; numbers otherwise, converted to `Date` when their number format is a date format (§3.4.1). A formula's cached value sets `value` and `type`; without one the cell is `type: 'empty'` with its `formula`. Shared formulas are expanded (§12 Q6); data-table formulas (`t="dataTable"`) give their cached values only.
+- **`rawText`** (from 2.1.0): converting `<v>` to a JavaScript number loses what the file says: `1234567890123456789` reads as `1234567890123456800`, `50.30` as `50.3`, `1E-7` as `1e-7`, `-0` as `0`, and a `t="d"` cell is always a `Date`. With `rawText: true`, such cells also get `cell.rawText`, the characters of `<v>` exactly as stored: XML entities and character references decoded and line ends normalised (as for any XML text), nothing trimmed, no `_xHHHH_` decoding. `value` and `type` are what they would be without the option, so the cell still says it was a number or a date. Default false: no `rawText` key is added and the model is the same as before 2.1.0. The worker's `read` passes the option through; `importDataset` (§5.6) returns coerced column values, not cells, and does not take it.
+
+  | Cell in the file | `value` / `type` | `rawText` |
+  |---|---|---|
+  | `<v>50.30</v>` (no `t`, or `t="n"`) | `50.3` / `'number'` | `'50.30'` |
+  | `<v> 42 </v>` | `42` / `'number'` | `' 42 '` |
+  | `<v>1&#46;50</v>` | `1.5` / `'number'` | `'1.50'` |
+  | `<v>abc</v>` (not a finite number) | `'abc'` / `'string'` | `'abc'` |
+  | date-formatted `<v>45306.50</v>`, `dates: 'date'` | `Date` / `'date'` | `'45306.50'` |
+  | the same, `dates: 'serial'` | `45306.5` / `'number'` | `'45306.50'` |
+  | `t="d"` `<v>2024-01-15</v>` (either `dates` value) | `Date` / `'date'` | `'2024-01-15'` |
+  | `t="d"` text that is not an ISO date | the text / `'string'` | the text |
+  | formula with a cached number (plain, shared, array; `formulas` on or off) | cached value | the cached `<v>` text |
+  | `t="b"`, `t="s"`, `t="inlineStr"`, `t="str"`, `t="e"` | unchanged | not set |
+  | empty or blank `<v>`, or no `<v>` | no value | not set |
 - **`maxRows`** (for previews and import limits, §5.6):
   - **Rows:** on the first row at or beyond `maxRows`, the sheet parser jumps to the end of `<sheetData>` with a plain text search, without tokenizing the skipped rows. The elements after it (merges, hyperlinks, views, autofilter, print setup) are still read, and one `ROWS_TRUNCATED` warning is reported per sheet. Rows are stored in ascending order (ECMA-376 §18.3.1.73 `[to verify]`), so nothing below the limit is lost.
   - **Shared strings:** the table is decoded after the sheets, and only up to the highest index the rows read use; the rest of the part is skipped the same way. So `maxSharedStrings` only applies to the entries decoded. A string index past the table gives `INVALID_SHARED_STRING`, as on the full path; the sheet's `dimension` was already computed by then and may still include that dropped cell.
@@ -878,8 +897,10 @@ export function toCsvBlob(source: Sheet | CellInput[][], options?: CsvWriteOptio
 export const CSV_MIME = 'text/csv;charset=utf-8';
 
 export interface CsvParseOptions {
-  /** A single character, or 'auto' (default): picks from , ; TAB | by field-count consistency over the first records. */
+  /** A single character, or 'auto' (default): picks from , ; TAB | (or delimiterCandidates) by field-count consistency over the first records. */
   delimiter?: string | 'auto';
+  /** The delimiters 'auto' chooses from, in order of preference, e.g. [';', ',', '\t']. Default: , ; TAB | (below). */
+  delimiterCandidates?: readonly string[];
   quote?: string;                      // default '"'; a quote inside a quoted field is doubled (RFC 4180)
   /**
    * Default false: every field is a string. true: unquoted fields that are numbers, TRUE/FALSE
@@ -930,10 +951,11 @@ export interface CsvWriteOptions {
 - **Parsing:** one pass, hand-written scanner, no recursion, linear time. RFC 4180 fields and quoting; CRLF, LF and CR are all record separators, and quoted fields may contain any of them. A trailing newline does not add a record. A blank line is an empty row (`[]`), which is never a `CSV_FIELD_COUNT` mismatch.
 - **Malformed input** (lenient): an unclosed quote runs to the end of the input (`CSV_UNTERMINATED_QUOTE`); a quote inside an unquoted field is kept, and text after a closing quote is appended to the field, as Python's `csv` module does (`CSV_STRAY_QUOTE`); a record whose field count differs from the first record's is kept (`CSV_FIELD_COUNT`). Warnings carry `ref`, the A1 cell of the record and field, and a message with the line number. After `maxWarnings` (default 1,000) warnings, informational ones are dropped and counted in one `WARNINGS_TRUNCATED` at the end, while data-loss ones (`CSV_UNTERMINATED_QUOTE`, `CSV_ROWS_TRUNCATED`) are still kept (§7.3). `CSV_INVALID_ENCODING` comes first and is never capped. `maxWarnings` must be a positive number, as for `read`; anything else is a `TypeError`. `mode: 'strict'` throws `CsvError` `CSV_MALFORMED` instead, with `details: { warning, ref, line }`. `CSV_ROWS_TRUNCATED` is not malformed input and is reported in both modes.
 - **Delimiter detection:** over the first 20 records (at most 64 KiB), quote-aware. The candidate whose most common field count (above 1) covers the most records wins; ties go to the earlier of `, ; TAB |`. A single-column file gives `,`.
+- **`delimiterCandidates`** (from 2.1.0) replaces `, ; TAB |` with the caller's ordered list, and only those characters are considered. A candidate scores the number of sampled records that have as many fields as the first record, or 0 when it does not split the first record; the highest score wins, and an equal score (including no evidence at all, as in a single-column or empty file) goes to the earlier candidate. So with `[';', ',', '\t']`, `Betrag\n1,5\n2,5` stays one column with `;`, while `a,b,c\n1,2,3` still gives `,`. The first record decides: when a title line stands above the header (`Report\na;b\n1;2`), the title is taken as the header and the later records cannot outvote it, so no candidate has evidence and the first one wins; the built-in detection, which looks at the most common field count, handles such files. Each entry is one character (one UTF-16 code unit, as for `delimiter`) other than CR, LF and the quote, with no duplicates; a list that breaks this, or an empty list, throws `TypeError`. With a character as `delimiter` the list is ignored, but still validated. Without the option, detection is as above.
 - **Type inference** (`inferTypes`): numbers in plain decimal or exponent form (`-1.5`, `.5`, `1e3`), but not `007`, `1.`, `0x10`, `Infinity` or integers beyond 2^53, which stay text; `TRUE`/`FALSE`/`true`/`false`; ISO 8601 `YYYY-MM-DD` and `YYYY-MM-DDTHH:mm[:ss[.sss]]` (`T` or space) with optional `Z` or `±HH:mm`, validated (no 2023-02-29). Quoted and empty fields stay strings.
 - **Decoding** (`readCsv`): a UTF-8, UTF-16LE or UTF-16BE BOM wins. Otherwise `encoding` applies (any label `TextDecoder` accepts; an unknown label is a `TypeError`), default `'utf-8'`. Invalid bytes become U+FFFD with warning `CSV_INVALID_ENCODING` (strict mode: `CSV_MALFORMED`).
 - **Async:** `readCsv` parses in chunks of about 1M characters, yields to the event loop between them and checks `signal`; an abort rejects with `signal.reason`, as `fetch` does. `parseCsv` is synchronous.
-- **Options** that are not valid (a delimiter that is not one character, or is CR, LF or the quote; an unknown enum value) throw `TypeError`.
+- **Options** that are not valid (a delimiter that is not one character, or is CR, LF or the quote; a bad `delimiterCandidates` list; an unknown enum value) throw `TypeError`.
 - **Serialising values:** numbers as `String(n)` (shortest round-trip, never locale-formatted; `NaN`/`±Infinity` throw `INVALID_NUMBER`), booleans as `TRUE`/`FALSE`, errors as their code, rich text as plain text, empty cells as empty fields, invalid `Date`s throw `INVALID_DATE`. A `Sheet` is serialised from `A1` to its last used cell as a rectangle (a cell is used when it has a value or a formula; style alone does not count); merges, styles and hyperlinks are dropped. A `CellInput[][]` is written as given, so ragged rows stay ragged.
 - **Formula-injection guard (on by default).** A **string** field that starts with `=`, `+`, `-`, `@`, TAB (`\t`) or CR (`\r`) is written with a leading `'`, so a spreadsheet app opening the CSV treats it as text. This covers plain strings, rich text, string cached values of formula cells, and formula text with `formulas: 'formula'`. Numbers, booleans and dates from the model are not strings and are never prefixed, so `-5` stays `-5`; the output of a custom `dates` function is not prefixed either. `escapeFormulas: false` turns the guard off. The guard is one-way: reading the file back gives the prefixed text. It applies to `toCsv` and `toCsvBlob` only; the xlsx writer does not need it, because xlsx cells have explicit types (§3.4).
 
@@ -1067,6 +1089,7 @@ export interface ImportDatasetOptions {
   types?: 'infer' | 'none' | Record<string, ColumnType>;  // by key or title; default 'infer'
   locale?: ImportLocale;
   delimiter?: string | 'auto';                 // CSV; default 'auto'
+  delimiterCandidates?: readonly string[];     // CSV: what 'auto' chooses from, in order (§5.3)
   encoding?: string;                           // CSV without a BOM; default 'utf-8'
   skipTotals?: 'auto' | boolean;               // default 'auto' (toDataset)
   errorCells?: 'null' | 'keep';                // default 'null'

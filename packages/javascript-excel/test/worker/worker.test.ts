@@ -63,12 +63,27 @@ describe("worker client over a MessageChannel", () => {
     expect(warnings).toEqual([]);
   });
 
+  it("read with rawText: the stored number text crosses the worker boundary", async () => {
+    const { client } = pair();
+    const bytes = await toUint8Array({ sheets: [{ name: "S", rows: [[0.1, 1 / 3]] }] }, { dateZone: "utc" });
+    const r = await client.read(bytes, { dateZone: "utc", rawText: true });
+    expect(r).toEqual(await read(bytes, { dateZone: "utc", rawText: true }));
+    expect(r.workbook.sheets[0]!.rows[0]!.map((c) => c?.rawText)).toEqual(["0.1", "0.3333333333333333"]);
+  });
+
   it("toCsv and parseCsv (string and bytes)", async () => {
     const { client } = pair();
     const csv = await client.toCsv([["a", 1], ["=x", true]]);
     expect(csv).toBe("a,1\r\n'=x,TRUE\r\n");
     expect((await client.parseCsv(csv)).rows).toEqual([["a", "1"], ["'=x", "TRUE"]]);
     expect((await client.parseCsv(new TextEncoder().encode("x;y\n1;2\n"), { inferTypes: true })).rows).toEqual([["x", "y"], [1, 2]]);
+  });
+
+  it("parseCsv: delimiterCandidates crosses the boundary", async () => {
+    const { client } = pair();
+    expect(await client.parseCsv("Betrag\n1,5\n2,5", { delimiterCandidates: [";", ",", "\t"] })).toMatchObject({ delimiter: ";", rows: [["Betrag"], ["1,5"], ["2,5"]] });
+    expect((await client.parseCsv(new TextEncoder().encode("a,b\n1,2\n"), { delimiterCandidates: [";", ","] })).delimiter).toBe(",");
+    await expect(client.parseCsv("a", { delimiterCandidates: [";", ";"] })).rejects.toBeInstanceOf(TypeError);
   });
 
   it("parseCsv: maxWarnings crosses; data-loss warnings and the dropped counts survive the cap", async () => {

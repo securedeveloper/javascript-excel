@@ -15,6 +15,8 @@ import { inferValue } from "./infer";
 
 export interface ParseConfig {
   delimiter: string | "auto";
+  /** Ordered candidates for `'auto'`; undefined: the built-in `, ; TAB |`. */
+  delimiterCandidates: readonly string[] | undefined;
   quote: string;
   inferTypes: boolean;
   skipEmptyLines: boolean;
@@ -73,7 +75,12 @@ export class CsvParser {
     this.cfg = cfg;
     this.cap = new WarningCap(cfg.maxWarnings);
     this.warnings = this.cap.warnings;
-    this.delimiter = cfg.delimiter === "auto" ? detectDelimiter(text, this.pos, cfg.quote) : cfg.delimiter;
+    this.delimiter =
+      cfg.delimiter !== "auto"
+        ? cfg.delimiter
+        : cfg.delimiterCandidates === undefined
+          ? detectDelimiter(text, this.pos, cfg.quote)
+          : detectFromCandidates(text, this.pos, cfg.quote, cfg.delimiterCandidates);
     this.delimCode = this.delimiter.charCodeAt(0);
     this.quoteCode = cfg.quote.charCodeAt(0);
   }
@@ -303,6 +310,7 @@ function validateConfig(cfg: ParseConfig): void {
   if (cfg.delimiter !== "auto") checkSeparator("delimiter", cfg.delimiter);
   checkSeparator("quote", cfg.quote);
   if (cfg.delimiter === cfg.quote) throw new TypeError("delimiter and quote must differ");
+  if (cfg.delimiterCandidates !== undefined) checkCandidates(cfg.delimiterCandidates, cfg.quote);
   if (!(cfg.maxRows >= 0)) throw new TypeError("maxRows must be a non-negative number");
   if (!(cfg.maxFieldBytes > 0)) throw new TypeError("maxFieldBytes must be a positive number");
   checkMaxWarnings("maxWarnings", cfg.maxWarnings);
@@ -313,6 +321,49 @@ export function checkSeparator(name: string, value: unknown): void {
   if (typeof value !== "string" || value.length !== 1 || value === "\r" || value === "\n") {
     throw new TypeError(`${name} must be a single character other than CR or LF, got ${JSON.stringify(value)}`);
   }
+}
+
+/**
+ * `delimiterCandidates`: a non-empty array of distinct single characters,
+ * none of them CR, LF or the quote.
+ */
+function checkCandidates(list: unknown, quote: string): void {
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new TypeError(`delimiterCandidates must be a non-empty array of single characters, got ${JSON.stringify(list)}`);
+  }
+  const seen = new Set<string>();
+  // An index loop, not forEach: a hole in a sparse array must be rejected too.
+  for (let i = 0; i < list.length; i++) {
+    const d: unknown = list[i];
+    checkSeparator(`delimiterCandidates[${i}]`, d);
+    const c = d as string;
+    if (c === quote) throw new TypeError(`delimiterCandidates[${i}] must differ from the quote character`);
+    if (seen.has(c)) throw new TypeError(`delimiterCandidates has a duplicate: ${JSON.stringify(c)}`);
+    seen.add(c);
+  }
+}
+
+/**
+ * Picks the delimiter from caller-given candidates. A candidate scores the
+ * number of sampled records that have as many fields as the first record,
+ * or 0 when it does not split the first record. The highest score wins;
+ * equal scores (including all 0, or no records) go to the earlier candidate.
+ */
+export function detectFromCandidates(text: string, start: number, quote: string, candidates: readonly string[]): string {
+  const sample = text.slice(start, start + SNIFF_CHARS);
+  let best = candidates[0]!;
+  let bestScore = 0;
+  for (const d of candidates) {
+    const counts = sniffCounts(sample, d, quote.charCodeAt(0));
+    const width = counts[0] ?? 0;
+    let score = 0;
+    if (width > 1) for (const n of counts) if (n === width) score++;
+    if (score > bestScore) {
+      best = d;
+      bestScore = score;
+    }
+  }
+  return best;
 }
 
 /**

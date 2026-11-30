@@ -80,6 +80,18 @@ export interface ReadOptions {
   /** Rich text as runs (default) or flattened to a plain string. */
   richText?: "runs" | "plain" | undefined;
   /**
+   * Also return the text stored in the file for number and ISO-date cells, as
+   * `cell.rawText`, exactly as written in `<v>` (entities decoded and line ends
+   * normalised as for any XML text, nothing trimmed): `50.30`, `1E-7`, `1234567890123456789`,
+   * `2024-01-15`. `value` and `type` are unchanged, so a cell still says
+   * whether it was a number or a date. Set on `t="n"` (the default) and
+   * `t="d"` cells that have a value, including formula cells (the cached
+   * `<v>`) and date-formatted serials (the serial as stored, with `dates`
+   * `'date'` or `'serial'`). Strings, booleans, errors and cells with an
+   * empty or blank `<v>` never get it. Default false: no `rawText` key at all.
+   */
+  rawText?: boolean | undefined;
+  /**
    * Read only the first `maxRows` rows of each parsed sheet (zero-based rows
    * 0..maxRows-1). Later rows are skipped without building cells, with one
    * `ROWS_TRUNCATED` warning per sheet; merges, views and the other sheet
