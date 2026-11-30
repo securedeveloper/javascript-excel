@@ -72,6 +72,6 @@ orders.csv: delimiter ",", 5 rows; row 2: [ 1001, 'Ada', 1250.5, 2024-01-15T00:0
 
 Next steps:
 
-- **Untrusted uploads:** `read` enforces limits on input size, zip entries, decompressed size, compression ratio, XML depth, cells and shared strings (`DEFAULT_READ_LIMITS`). Keep them on for files from users. Exceeding one throws a `LimitError`.
+- **Untrusted uploads:** `read` enforces limits on input size, zip entries, decompressed size, compression ratio, XML depth and token length, cells and shared strings (`DEFAULT_READ_LIMITS`). Keep them on for files from users. Exceeding one throws a `LimitError`.
 - **Errors:** check them with `isExcelError(err)` and `err.code`, not `instanceof`, because an app can end up with both the ESM and the CJS build.
 - **Big files:** see the Performance section of the README for measured times and memory at 10k, 100k and 1M cells.

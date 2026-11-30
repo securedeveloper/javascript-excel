@@ -104,6 +104,13 @@ export interface ReadLimits {
   /** Decompressed / compressed, per entry, checked once an entry has produced more than 1 MiB. */
   maxRatio: number;
   maxXmlDepth: number;
+  /**
+   * Characters (UTF-16 code units, as `string.length` counts them) in one XML
+   * tag with its attributes, comment, CDATA section or processing instruction.
+   * Checked while the token is read, so it is never buffered past this. Text
+   * between tags is streamed and not limited by it.
+   */
+  maxXmlTokenLength: number;
   /** All sheets together. */
   maxCells: number;
   maxSharedStrings: number;

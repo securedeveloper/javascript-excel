@@ -13,6 +13,7 @@ import { createYielder } from "../yield";
 
 export interface ReaderLimits {
   maxXmlDepth: number;
+  maxXmlTokenLength: number;
   maxCells: number;
   maxSharedStrings: number;
   maxWarnings: number;
@@ -97,7 +98,7 @@ export class ReadContext {
    */
   async parse(entry: ZipEntryInfo, handler: XmlHandler, onChunk?: (bytes: number) => void): Promise<void> {
     this.consumed.add(entry.name);
-    const tok = new XmlTokenizer(handler, this.limits.maxXmlDepth);
+    const tok = new XmlTokenizer(handler, this.limits.maxXmlDepth, this.limits.maxXmlTokenLength);
     let decoder: TextDecoderLike | undefined;
     try {
       for await (const chunk of this.zip.stream(entry, this.signal)) {
@@ -125,7 +126,8 @@ export function withPart(err: unknown, part: string): unknown {
   if (err instanceof FormatError && (err.code === "XML_MALFORMED" || err.code === "XML_DTD_FORBIDDEN") && !err.details?.["part"]) {
     return new FormatError(err.code, `${part}: ${err.message}`, { details: { ...err.details, part }, cause: err });
   }
-  if (err instanceof LimitError && err.details?.["limit"] === "maxXmlDepth" && !err.details["part"]) {
+  const limit = err instanceof LimitError ? err.details?.["limit"] : undefined;
+  if (err instanceof LimitError && (limit === "maxXmlDepth" || limit === "maxXmlTokenLength") && !err.details?.["part"]) {
     return new LimitError(err.code, `${part}: ${err.message}`, { details: { ...err.details, part }, cause: err });
   }
   return err;

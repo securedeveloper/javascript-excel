@@ -815,6 +815,7 @@ export interface ReadLimits {
   maxTotalBytes: number;               // decompressed bytes of all parts read
   maxRatio: number;                    // decompressed / compressed, per entry
   maxXmlDepth: number;
+  maxXmlTokenLength: number;           // characters in one tag, comment, CDATA section or PI
   maxCells: number;                    // all sheets together
   maxSharedStrings: number;
   maxWarnings: number;                 // then a single WARNINGS_TRUNCATED
@@ -833,6 +834,7 @@ Defaults, measured in JSE-6 (method below):
 | `maxTotalBytes` | 1 GiB | Twice `maxEntryBytes`; the largest corpus file inflates to 96 MB |
 | `maxRatio` | 1,000, per entry, checked once the entry has produced more than 1 MiB | Real files: 4–27 when cells carry `r` references (openpyxl); 412 for `<row><c><v>1</v></c></row>` repeated (JSE-2) and 686 for `<row/>` repeated, from writers that omit `r`. Raw DEFLATE peaks at about 1,028 (20 MB of zeros). So 1,000 accepts every legitimate shape and stops near-maximal bombs. The ratio is inflated bytes over the entry's whole compressed size, so no entry inflates to more than 1,000 times its stored size, whatever `maxEntryBytes` allows |
 | `maxXmlDepth` | 64 | Deepest part in the corpus: 7 |
+| `maxXmlTokenLength` | 16 Mi (16,777,216) characters | One XML tag with its attributes, comment, CDATA section or processing instruction, counted in UTF-16 code units (`string.length`) while it is read, so a longer one is refused before it is buffered whole (added in 2.1). Text between tags is streamed and not limited. Cell content is text, not a tag: a cell value (at most 32,767 characters), a formula in `<f>` (at most 8,192) and a defined name's formula never count. Tags hold references, ids, indices and namespace URIs; the longest token in the repository's fixtures is a 608-character root element with its namespace declarations. The one attribute that grows with the sheet is a range list (`sqref` of a selection, data validation, conditional format or protected range): even every other cell of a whole column as one-cell ranges is 524,288 × up to 11 characters, about 5.8 M, under half the default. Excel writes no CDATA, comments or processing instructions besides the XML declaration. The reader is linear in the token length, so the limit bounds memory, not time |
 | `maxCells` | 10,000,000 | The reader's model costs 94–275 bytes of heap per cell (108 for dense numbers, 275 with unique strings), so 10M cells is about 1–2.7 GB, the most a browser tab or a default Node heap holds |
 | `maxSharedStrings` | 5,000,000 | About 260 bytes of heap per short unique string with its cell (unique-strings file); stops a part of tiny `<si>` items (up to 44M in 512 MiB) before it exhausts memory |
 | `maxWarnings` | 1,000 | Then a single `WARNINGS_TRUNCATED` |
@@ -1665,6 +1667,7 @@ export interface ExcelWarning {
 | **Zip structure tricks** (overlapping entries, local and central headers disagreeing, duplicate names) | Central directory is authoritative, local headers must agree, duplicates throw `ZIP_INVALID`. Entry names are opaque `Map` keys and never touch a file system, so path traversal does not apply. |
 | **XXE and entity expansion** ("billion laughs") | The tokenizer rejects any `<!DOCTYPE` (`XML_DTD_FORBIDDEN`). Only the five predefined entities and numeric character references are decoded; references to invalid code points are errors. No external resource is ever fetched. |
 | **Deep nesting** | `maxXmlDepth`. The tokenizer is iterative, never recursive. |
+| **Huge tags** (one enormous attribute value, comment or CDATA section) | `maxXmlTokenLength`, checked while the token is read. An unfinished token is collected chunk by chunk and only each new chunk is searched for its end, so reading stays linear however the inflated chunks fall. |
 | **Memory exhaustion by content** | `maxCells`, `maxSharedStrings`, `maxWarnings`; sheets are streamed (§5.2). |
 | **Prototype pollution** | Nothing read from a file becomes an object key. Lookups (styles, shared strings, relationships, defined names, custom properties) use `Map` or arrays. The only API that builds objects keyed by file content, `toDataset`, returns null-prototype objects (§4.3). `fromDataset` path accessors reject `__proto__`, `prototype` and `constructor`. |
 | **Formula execution** | Formulas are never evaluated; they come back as text. |
