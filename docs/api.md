@@ -264,6 +264,8 @@ export interface Cell {
    * Writer: optional. If set, it must match `value` (INVALID_CELL otherwise). It is a check, not a coercion.
    */
   type?: CellType;
+  /** Reader output with ReadOptions.rawText only: the <v> text of a number or ISO-date cell as stored, e.g. '50.30'. Ignored on write. */
+  rawText?: string;
   style?: Style;
   hyperlink?: Hyperlink;
 }
@@ -800,6 +802,8 @@ export interface ReadOptions {
   dateZone?: 'local' | 'utc';          // default 'local'
   /** Rich text as runs (default) or flattened to a plain string. */
   richText?: 'runs' | 'plain';
+  /** Also return the stored <v> text of number and ISO-date cells as cell.rawText (default false; from 2.1.0). */
+  rawText?: boolean;
   /** Read only rows 0..maxRows-1 of each parsed sheet; later rows are skipped (ROWS_TRUNCATED). Default: all. */
   maxRows?: number;
   limits?: Partial<ReadLimits>;
@@ -852,6 +856,21 @@ How the reader works, as far as the API is concerned:
 - Unsupported content (drawings, charts, comments, pivot tables, tables, OLE objects, form controls, VBA, external links, chart sheets, …) gives one `UNSUPPORTED_PART` warning per kind. Chart, dialog and macro sheets are not worksheets: they are left out of `sheets` and `readSheetNames`, and defined names local to them are dropped.
 - Styles: each `cellXfs` entry is one frozen `Style` (§12 Q8). Pattern fills come back with `type: 'pattern'`, so `fill.type` tells pattern and gradient fills apart. A style records only what differs from the defaults: font 0 (the workbook default font), fills 0 and 1 (the required `none` and `gray125` placeholders) and border 0 are left out, and `numFmtId` 0 (General) gives no `numFmt`. `applyFont` and the other apply flags are ignored, as Excel does for cell formats.
 - Values: `t="s"`, `"inlineStr"` and `"str"` are strings (or rich text), with `_xHHHH_` escapes decoded; `"b"` booleans; `"e"` errors, including codes newer than the seven of ECMA-376 (`#SPILL!`, `#CALC!`, …), returned as written; `"d"` ISO dates; numbers otherwise, converted to `Date` when their number format is a date format (§3.4.1). A formula's cached value sets `value` and `type`; without one the cell is `type: 'empty'` with its `formula`. Shared formulas are expanded (§12 Q6); data-table formulas (`t="dataTable"`) give their cached values only.
+- **`rawText`** (from 2.1.0): converting `<v>` to a JavaScript number loses what the file says: `1234567890123456789` reads as `1234567890123456800`, `50.30` as `50.3`, `1E-7` as `1e-7`, `-0` as `0`, and a `t="d"` cell is always a `Date`. With `rawText: true`, such cells also get `cell.rawText`, the characters of `<v>` exactly as stored: XML entities and character references decoded and line ends normalised (as for any XML text), nothing trimmed, no `_xHHHH_` decoding. `value` and `type` are what they would be without the option, so the cell still says it was a number or a date. Default false: no `rawText` key is added and the model is the same as before 2.1.0. The worker's `read` passes the option through; `importDataset` (§5.6) returns coerced column values, not cells, and does not take it.
+
+  | Cell in the file | `value` / `type` | `rawText` |
+  |---|---|---|
+  | `<v>50.30</v>` (no `t`, or `t="n"`) | `50.3` / `'number'` | `'50.30'` |
+  | `<v> 42 </v>` | `42` / `'number'` | `' 42 '` |
+  | `<v>1&#46;50</v>` | `1.5` / `'number'` | `'1.50'` |
+  | `<v>abc</v>` (not a finite number) | `'abc'` / `'string'` | `'abc'` |
+  | date-formatted `<v>45306.50</v>`, `dates: 'date'` | `Date` / `'date'` | `'45306.50'` |
+  | the same, `dates: 'serial'` | `45306.5` / `'number'` | `'45306.50'` |
+  | `t="d"` `<v>2024-01-15</v>` (either `dates` value) | `Date` / `'date'` | `'2024-01-15'` |
+  | `t="d"` text that is not an ISO date | the text / `'string'` | the text |
+  | formula with a cached number (plain, shared, array; `formulas` on or off) | cached value | the cached `<v>` text |
+  | `t="b"`, `t="s"`, `t="inlineStr"`, `t="str"`, `t="e"` | unchanged | not set |
+  | empty or blank `<v>`, or no `<v>` | no value | not set |
 - **`maxRows`** (for previews and import limits, §5.6):
   - **Rows:** on the first row at or beyond `maxRows`, the sheet parser jumps to the end of `<sheetData>` with a plain text search, without tokenizing the skipped rows. The elements after it (merges, hyperlinks, views, autofilter, print setup) are still read, and one `ROWS_TRUNCATED` warning is reported per sheet. Rows are stored in ascending order (ECMA-376 §18.3.1.73 `[to verify]`), so nothing below the limit is lost.
   - **Shared strings:** the table is decoded after the sheets, and only up to the highest index the rows read use; the rest of the part is skipped the same way. So `maxSharedStrings` only applies to the entries decoded. A string index past the table gives `INVALID_SHARED_STRING`, as on the full path; the sheet's `dimension` was already computed by then and may still include that dropped cell.

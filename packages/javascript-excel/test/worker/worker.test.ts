@@ -63,6 +63,14 @@ describe("worker client over a MessageChannel", () => {
     expect(warnings).toEqual([]);
   });
 
+  it("read with rawText: the stored number text crosses the worker boundary", async () => {
+    const { client } = pair();
+    const bytes = await toUint8Array({ sheets: [{ name: "S", rows: [[0.1, 1 / 3]] }] }, { dateZone: "utc" });
+    const r = await client.read(bytes, { dateZone: "utc", rawText: true });
+    expect(r).toEqual(await read(bytes, { dateZone: "utc", rawText: true }));
+    expect(r.workbook.sheets[0]!.rows[0]!.map((c) => c?.rawText)).toEqual(["0.1", "0.3333333333333333"]);
+  });
+
   it("toCsv and parseCsv (string and bytes)", async () => {
     const { client } = pair();
     const csv = await client.toCsv([["a", 1], ["=x", true]]);
