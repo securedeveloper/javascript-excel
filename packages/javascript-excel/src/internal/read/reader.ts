@@ -183,6 +183,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   checkEnum("dates", o.dates, ["date", "serial"]);
   checkEnum("dateZone", o.dateZone, ["local", "utc"]);
   checkEnum("richText", o.richText, ["runs", "plain"]);
+  if (o.rawText !== undefined && typeof o.rawText !== "boolean") throw new TypeError(`rawText must be a boolean, got ${typeof o.rawText}`);
   if (o.maxRows !== undefined && (!Number.isInteger(o.maxRows) || o.maxRows < 0)) throw new TypeError(`maxRows must be a non-negative integer, got ${String(o.maxRows)}`);
   throwIfAborted(o.signal);
   const bytes = await toBytes(input, "read");
@@ -274,6 +275,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
       dates: o.dates ?? "date",
       dateZone: o.dateZone ?? "local",
       richText: o.richText ?? "runs",
+      rawText: o.rawText === true,
       date1904: wbp.date1904,
       maxRows: o.maxRows ?? MAX_ROWS,
     }, rel?.target ?? workbookPart);

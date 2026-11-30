@@ -62,6 +62,8 @@ export interface SheetOptions {
   dates: "date" | "serial";
   dateZone: "local" | "utc";
   richText: "runs" | "plain";
+  /** Keep the stored `<v>` text of number and ISO-date cells in `cell.rawText` (ReadOptions.rawText). */
+  rawText: boolean;
   date1904: boolean;
   /** Rows at or beyond this zero-based index are skipped (ReadOptions.maxRows). */
   maxRows: number;
@@ -522,6 +524,8 @@ export class SheetParser implements XmlHandler {
     let value: CellValue | undefined;
     let type: Cell["type"] = "empty";
     let deferredIndex = -1;
+    /** Set when the value came from a number or ISO-date `<v>`: the text for `cell.rawText`. */
+    let raw: string | undefined;
     const v = p.v;
     switch (p.t) {
       case "s": {
@@ -584,6 +588,7 @@ export class SheetParser implements XmlHandler {
         break;
       case "d":
         if (v !== undefined) {
+          raw = v;
           const d = parseIsoDate(v.trim().replace(/(\.\d{3})\d+/, "$1"), this.opts.dateZone);
           if (d) {
             value = d;
@@ -597,6 +602,7 @@ export class SheetParser implements XmlHandler {
       default: {
         // "n" and anything unknown: a number.
         if (v === undefined || v.trim() === "") break;
+        raw = v;
         const n = Number(v);
         if (!Number.isFinite(n)) {
           value = v;
@@ -625,6 +631,7 @@ export class SheetParser implements XmlHandler {
     if (value === undefined && formula === undefined && !style) return undefined;
     const cell: Cell = { type };
     if (value !== undefined) cell.value = value;
+    if (raw !== undefined && this.opts.rawText) cell.rawText = raw;
     if (formula !== undefined) {
       cell.formula = formula.text;
       if (formula.arrayRef) cell.arrayRef = formula.arrayRef;
