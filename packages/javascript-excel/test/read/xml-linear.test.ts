@@ -267,6 +267,33 @@ describe("XML tokenizer: skipping to an end tag is linear (JSE-43)", () => {
     expect(bad.error).toMatchObject({ code: "XML_MALFORMED", message: "Element <x:data> is not closed." });
     for (let n = 1; n <= unclosed.length; n++) expect(view(run(chunks(unclosed, n), undefined, "data"))).toEqual(view(bad));
   });
+
+  it("an unclosed skipped ancestor is the element the error names, in every chunking", () => {
+    // The skip is asked for from inside a child: the element skipped is not the innermost open one.
+    const doc = "<x:outer><a:inner>text<b/>";
+    const errorOf = (parts: readonly string[]): unknown => {
+      const tok = new XmlTokenizer(
+        {
+          open: (n: string) => {
+            if (n === "inner") tok.skipToEndOf(1);
+          },
+          close: () => {},
+          text: () => {},
+        },
+        64,
+      );
+      try {
+        for (const part of parts) tok.feed(part);
+        tok.end();
+      } catch (e) {
+        return { code: (e as { code?: string }).code, message: (e as Error).message };
+      }
+      return undefined;
+    };
+    const expected = { code: "XML_MALFORMED", message: "Element <x:outer> is not closed." };
+    expect(errorOf([doc])).toEqual(expected);
+    for (let n = 1; n <= doc.length; n++) expect({ n, error: errorOf(chunks(doc, n)) }).toEqual({ n, error: expected });
+  });
 });
 
 describe("maxXmlTokenLength (JSE-43)", () => {

@@ -178,6 +178,8 @@ export class XmlTokenizer implements XmlControl {
   end(): void {
     if (this.wait !== Wait.None) this.unsuspend();
     this.pump(true);
+    // Skip mode keeps nothing between chunks, so an end tag that never came is reported here.
+    if (this.skipTag !== undefined) throw malformed(`Element <${this.skipTag.slice(2)}> is not closed.`);
     if (this.buf.trim() !== "") throw malformed("Unexpected end of XML data.");
     if (this.stack.length > 0) throw malformed(`Element <${this.stack.at(-1)!}> is not closed.`);
     if (!this.rootSeen) throw malformed("XML part has no root element.");
