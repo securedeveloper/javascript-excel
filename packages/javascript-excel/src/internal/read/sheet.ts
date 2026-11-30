@@ -588,7 +588,7 @@ export class SheetParser implements XmlHandler {
         break;
       case "d":
         if (v !== undefined) {
-          raw = v;
+          if (v.trim() !== "") raw = v;
           const d = parseIsoDate(v.trim().replace(/(\.\d{3})\d+/, "$1"), this.opts.dateZone);
           if (d) {
             value = d;

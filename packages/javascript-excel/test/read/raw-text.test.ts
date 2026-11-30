@@ -110,6 +110,13 @@ describe("ReadOptions.rawText", () => {
     // An empty or blank number <v> has no value, so no text either.
     expect(at(on, "P1")).toEqual({ type: "empty", style: { numFmt: 2 } });
     expect(at(on, "T1")).toEqual({ type: "empty", style: { numFmt: 2 } });
+    // The same for an ISO-date cell: its value stays the (empty or blank) string.
+    for (const v of ["", "  "]) {
+      const blank = await read(await build({ sheets: [`<sheetData><row r="1"><c r="A1" t="d"><v>${v}</v></c></row></sheetData>`] }), { rawText: true });
+      const plain = await read(await build({ sheets: [`<sheetData><row r="1"><c r="A1" t="d"><v>${v}</v></c></row></sheetData>`] }));
+      expect(blank.workbook.sheets[0]!.rows[0]?.[0]).toEqual(plain.workbook.sheets[0]!.rows[0]?.[0]);
+      expect(JSON.stringify(blank.workbook)).not.toContain("rawText");
+    }
     // A <v> that is not a finite number was already returned as its text.
     expect(at(on, "S1")).toEqual({ type: "string", value: "abc", rawText: "abc" });
   });
