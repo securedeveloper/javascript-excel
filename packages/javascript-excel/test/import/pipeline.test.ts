@@ -21,6 +21,14 @@ describe("format detection", () => {
     expect(r.meta).toMatchObject({ format: "csv", fileName: "data.csv", delimiter: ";", encoding: "utf-8", bom: false });
   });
 
+  it("delimiterCandidates is passed to the CSV parser", async () => {
+    const r = await importDataset(enc("Betrag\n1,5\n2,5"), { format: "csv", delimiterCandidates: [";", ",", "\t"], types: "none" });
+    expect(r.meta.delimiter).toBe(";");
+    expect(r.data.map((d) => d["Betrag"])).toEqual(["1,5", "2,5"]);
+    expect((await importDataset("a,b\n1,2", { delimiterCandidates: [";", ","] })).meta.delimiter).toBe(",");
+    await expect(importDataset("a", { delimiterCandidates: [] })).rejects.toThrow(TypeError);
+  });
+
   it("reports the BOM's encoding", async () => {
     const r = await importDataset(new Uint8Array([0xef, 0xbb, 0xbf, ...enc("a\n1")]), { format: "csv" });
     expect(r.meta).toMatchObject({ encoding: "utf-8", bom: true });
