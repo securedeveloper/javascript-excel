@@ -66,6 +66,18 @@ describe("delimiterCandidates", () => {
     expect(parseCsv("a", { delimiterCandidates: undefined }).delimiter).toBe(",");
   });
 
+  it("the first record decides: a title line above the header is taken as the header", () => {
+    // No candidate splits "Report", so there is no evidence and the first candidate wins.
+    expect(parseCsv("Report\na;b\n1;2\n", { delimiterCandidates: [",", ";"] }).delimiter).toBe(",");
+    expect(parseCsv("Report\na;b\n1;2\n", { delimiterCandidates: [";", ","] }).delimiter).toBe(";");
+  });
+
+  it("rejects a sparse list with a clear TypeError", () => {
+    // eslint-disable-next-line no-sparse-arrays
+    const sparse = [, ";"] as unknown as string[];
+    expect(() => parseCsv("a", { delimiterCandidates: sparse })).toThrow(/delimiterCandidates\[0\]/);
+  });
+
   it("rejects invalid candidate lists with TypeError", () => {
     const bad: unknown[] = [[], [",,"], [""], ["\n"], ["\r"], ['"'], [";", ";"], [",", 1], ";", null];
     for (const c of bad) {

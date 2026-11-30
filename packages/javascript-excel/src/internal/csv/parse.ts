@@ -329,13 +329,15 @@ function checkCandidates(list: unknown, quote: string): void {
     throw new TypeError(`delimiterCandidates must be a non-empty array of single characters, got ${JSON.stringify(list)}`);
   }
   const seen = new Set<string>();
-  list.forEach((d: unknown, i) => {
+  // An index loop, not forEach: a hole in a sparse array must be rejected too.
+  for (let i = 0; i < list.length; i++) {
+    const d: unknown = list[i];
     checkSeparator(`delimiterCandidates[${i}]`, d);
     const c = d as string;
     if (c === quote) throw new TypeError(`delimiterCandidates[${i}] must differ from the quote character`);
     if (seen.has(c)) throw new TypeError(`delimiterCandidates has a duplicate: ${JSON.stringify(c)}`);
     seen.add(c);
-  });
+  }
 }
 
 /**

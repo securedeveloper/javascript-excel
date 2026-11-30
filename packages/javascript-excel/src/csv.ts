@@ -44,7 +44,9 @@ export interface CsvParseOptions {
    * with the built-in detection. With a list, only those characters are considered: a candidate scores the
    * number of the first 20 records that have as many fields as the first record (0 when it does not split the
    * first record), and the highest score wins; an equal score, or no evidence at all, goes to the earlier candidate.
-   * Each entry is one character other than CR, LF and the quote, with no duplicates. Ignored (but still
+   * The first record decides: a title line above the header is taken as the header, so later records cannot
+   * outvote it. Each entry is one character (one UTF-16 code unit, as for `delimiter`) other than CR, LF and
+   * the quote, with no duplicates. Ignored (but still
    * validated) when `delimiter` is a character.
    */
   delimiterCandidates?: readonly string[] | undefined;
