@@ -15,7 +15,7 @@ const count = (w: ExcelWarning[], code: ExcelWarningCode) => w.filter((x) => x.c
 // Every code, classified. A new code in ExcelWarningCode fails typecheck here
 // (and in src/warnings.ts) until it is classified.
 const EXPECTED: Record<ExcelWarningCode, boolean> = {
-  UNSUPPORTED_PART: false,
+  UNSUPPORTED_PART: true,
   INVALID_STYLE_INDEX: false,
   INVALID_SHARED_STRING: true,
   CELL_OUT_OF_BOUNDS: true,
@@ -25,7 +25,7 @@ const EXPECTED: Record<ExcelWarningCode, boolean> = {
   SHARED_FORMULA_UNRESOLVED: true,
   MISSING_PART: true,
   BROKEN_OPTIONAL_PART: true,
-  HYPERLINK_RANGE_REDUCED: false,
+  HYPERLINK_RANGE_REDUCED: true,
   SPLIT_PANE_IGNORED: false,
   ROWS_TRUNCATED: true,
   COERCION_FAILED: false,
@@ -130,6 +130,12 @@ describe("CSV maxWarnings", () => {
     await expect(read(xlsx, { limits: { maxWarnings: v as number } })).rejects.toThrow(TypeError);
   });
 
+  it("importDataset names limits.maxWarnings in the TypeError for both formats", async () => {
+    const xlsx = await build({ sheets: ["<sheetData/>"] });
+    await expect(importDataset("a,b\n1,2", { limits: { maxWarnings: 0 } })).rejects.toThrow("limits.maxWarnings must be a positive number");
+    await expect(importDataset(xlsx, { limits: { maxWarnings: 0 } })).rejects.toThrow("limits.maxWarnings must be a positive number");
+  });
+
   it("importDataset passes limits.maxWarnings to the CSV reader", async () => {
     const r = await importDataset(ragged, { limits: { maxWarnings: 5 } });
     expect(r.warnings).toHaveLength(6);
@@ -156,6 +162,29 @@ describe("xlsx: the cap never drops a data-loss warning", () => {
     expect(r.warnings[1000]!.message).toBe("More than maxWarnings (1000) warnings; later ones were dropped.");
     expect(r.warnings[1000]!.dropped).toEqual({ total: 500, dataLoss: 0, byCode: { INVALID_DATE_SERIAL: 500 } });
     expect(seen).toEqual(r.warnings);
+  });
+
+  it("an unsupported part found after the cap is still reported (comments on sheet 2)", async () => {
+    const bytes = await build({
+      styles,
+      sheets: [`<sheetData>${rowsOf(dates(1200))}</sheetData>`, "<sheetData/>"],
+      sheetRels: { 1: [["rC", "comments", "../comments1.xml"]] },
+    });
+    const r = await read(bytes);
+    expect(codes(r.warnings).slice(1000)).toEqual(["WARNINGS_TRUNCATED", "UNSUPPORTED_PART"]);
+    expect(r.warnings[1001]).toMatchObject({ partKind: "comments", part: "xl/comments1.xml" });
+    expect(r.warnings[1000]!.dropped).toEqual({ total: 200, dataLoss: 0, byCode: { INVALID_DATE_SERIAL: 200 } });
+  });
+
+  it("past the cap, WARNINGS_TRUNCATED stays at the first drop and data-loss warnings may follow it", async () => {
+    // 2.0.0 returned 11 warnings here (10, then WARNINGS_TRUNCATED); now all 50 cell warnings are kept.
+    const bytes = await build({ sheets: [`<sheetData><row r="1">${'<c r="1A"/>'.repeat(50)}</row></sheetData>`] });
+    const r = await read(bytes, { limits: { maxWarnings: 10 } });
+    expect(r.warnings).toHaveLength(50);
+    expect(count(r.warnings, "WARNINGS_TRUNCATED")).toBe(0);
+    const mixed = await build({ styles, sheets: [`<sheetData>${rowsOf(dates(20))}<row>${'<c r="1A"/>'.repeat(50)}</row></sheetData>`] });
+    const m = await read(mixed, { limits: { maxWarnings: 10 } });
+    expect(codes(m.warnings)).toEqual([...Array(10).fill("INVALID_DATE_SERIAL"), "WARNINGS_TRUNCATED", ...Array(50).fill("INVALID_CELL_REF")]);
   });
 
   it("maxWarnings still caps informational warnings", async () => {

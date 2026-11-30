@@ -38,7 +38,8 @@ export type ExcelWarningCode =
  * The kind of package part a `MISSING_PART`, `BROKEN_OPTIONAL_PART` or
  * `UNSUPPORTED_PART` warning is about. The names are the last segment of the
  * OOXML relationship type (`.../relationships/worksheet` is `'worksheet'`),
- * in camelCase for the document-property parts.
+ * in camelCase for the document-property parts. Kinds may be added in a minor
+ * release, so a `switch` over it needs a `default` branch.
  */
 export type ExcelPartKind =
   // parts the reader reads
@@ -97,9 +98,11 @@ export interface ExcelWarning {
   /** On `MISSING_PART`, `BROKEN_OPTIONAL_PART` and `UNSUPPORTED_PART`: the kind of part. */
   partKind?: ExcelPartKind | undefined;
   /**
-   * On `WARNINGS_TRUNCATED`: counts of the warnings that were not recorded. Final
-   * in the returned `warnings`; an `onWarning` callback receives the warning at
-   * the first drop, and its counts keep growing until the read ends.
+   * On `WARNINGS_TRUNCATED`: counts of the warnings that were not recorded. The
+   * counts are final in the returned `warnings` only. `read` calls `onWarning`
+   * with this warning at the first drop: on the main thread it is the same object,
+   * updated until the read ends; through the worker client it is a copy taken at
+   * that moment (`total: 1`).
    */
   dropped?: DroppedWarnings | undefined;
 }
@@ -111,7 +114,7 @@ export interface ExcelWarning {
  * Typed as a full record, so a new code cannot be added without classifying it.
  */
 export const WARNING_DATA_LOSS: Readonly<Record<ExcelWarningCode, boolean>> = Object.freeze({
-  UNSUPPORTED_PART: false,
+  UNSUPPORTED_PART: true,
   INVALID_STYLE_INDEX: false,
   INVALID_SHARED_STRING: true,
   CELL_OUT_OF_BOUNDS: true,
@@ -121,7 +124,7 @@ export const WARNING_DATA_LOSS: Readonly<Record<ExcelWarningCode, boolean>> = Ob
   SHARED_FORMULA_UNRESOLVED: true,
   MISSING_PART: true,
   BROKEN_OPTIONAL_PART: true,
-  HYPERLINK_RANGE_REDUCED: false,
+  HYPERLINK_RANGE_REDUCED: true,
   SPLIT_PANE_IGNORED: false,
   ROWS_TRUNCATED: true,
   COERCION_FAILED: false,

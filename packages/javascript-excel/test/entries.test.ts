@@ -23,7 +23,7 @@ describe("entries", () => {
   });
 
   it("/dom exports the documented API", () => {
-    expect(Object.keys(dom).sort()).toEqual(["DOWNLOAD_REVOKE_DELAY_MS", "download", "fromTable"]);
+    expect(Object.keys(dom).sort()).toEqual(["DOWNLOAD_REVOKE_DELAY_MS", "download", "fromTable", "isDataLossWarning"]);
   });
 
   it("/render exports the documented API", () => {

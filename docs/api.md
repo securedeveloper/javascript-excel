@@ -1638,6 +1638,7 @@ export interface ExcelWarning {
   dropped?: DroppedWarnings;           // WARNINGS_TRUNCATED only
 }
 
+// Kinds may be added in a minor release: a switch over ExcelPartKind needs a default branch.
 export type ExcelPartKind =
   | 'worksheet' | 'sharedStrings' | 'styles' | 'theme'
   | 'coreProperties' | 'extendedProperties' | 'customProperties'
@@ -1663,7 +1664,7 @@ export function isDataLossWarning(warning: ExcelWarning | ExcelWarningCode): boo
 
 | Warning code | Data loss | Situation and recovery |
 |---|---|---|
-| `UNSUPPORTED_PART` | no | Charts, drawings, pivots, comments, VBA, … are outside the model and not read; one warning per kind, `partKind` names it. The cell data is complete |
+| `UNSUPPORTED_PART` | yes | Charts, drawings, pivots, comments, VBA, … are outside the model and not in the result; one warning per kind (so it cannot flood the list), `partKind` names it. The cell values are complete; filter by `partKind` to accept the kinds you do not need |
 | `INVALID_STYLE_INDEX` | no | Cell refers to a missing `xf`; default style used. Declared for compatibility; 2.x leaves such a cell unstyled without a warning |
 | `INVALID_SHARED_STRING` | yes | Index out of range; cell left empty |
 | `CELL_OUT_OF_BOUNDS` / `INVALID_CELL_REF` | yes | Cell skipped |
@@ -1672,7 +1673,8 @@ export function isDataLossWarning(warning: ExcelWarning | ExcelWarningCode): boo
 | `SHARED_FORMULA_UNRESOLVED` | yes | Shared formula that could not be shifted; cached value only, the formula is lost (§12 Q6) |
 | `MISSING_PART` | yes | A relationship points to a missing part; `partKind` says which: `'styles'` and `'theme'` (defaults used), `'sharedStrings'` (cells that use it are empty), `'worksheet'` (the sheet is empty) |
 | `BROKEN_OPTIONAL_PART` | yes | Malformed XML in an optional part (`partKind`: `'theme'`, `'coreProperties'`, `'extendedProperties'`, `'customProperties'`); part skipped |
-| `HYPERLINK_RANGE_REDUCED`, `SPLIT_PANE_IGNORED` | no | §3.6; the link is kept on the range's top-left cell; the split is a view setting |
+| `HYPERLINK_RANGE_REDUCED` | yes | §3.6; the link is kept on the range's top-left cell only, so the other cells of the range lose it |
+| `SPLIT_PANE_IGNORED` | no | §3.6; the split is a view setting |
 | `ROWS_TRUNCATED` | yes | `ReadOptions.maxRows` reached; later rows of that sheet not read (§5.2) |
 | `COERCION_FAILED` | no | `fromDataset`, `fromTable`: a value that does not fit its type; kept as text |
 | `NON_FINITE_NUMBER` | yes | `fromDataset`: `NaN` or `±Infinity`; the cell is left empty |
@@ -1684,7 +1686,9 @@ export function isDataLossWarning(warning: ExcelWarning | ExcelWarningCode): boo
 | `CSV_ROWS_TRUNCATED` | yes | `maxRows` reached; the rest of the input was not read |
 | `WARNINGS_TRUNCATED` | no | The cap dropped warnings; `dropped` counts them. Never hides a kind of data loss (below) |
 
-**The cap** (`ReadLimits.maxWarnings` for `read`, `maxWarnings` for `parseCsv` and `readCsv`; default 1,000). Until `maxWarnings` warnings are kept, every warning is kept, in the order found, exactly as in 2.0.0. After that, informational warnings are dropped, and a data-loss warning is still kept while fewer than 100 warnings of its code have been kept since the start of the read; beyond that it is dropped too. The first dropped warning adds one `WARNINGS_TRUNCATED` with `dropped: { total, dataLoss, byCode }`: `read` adds it where the first drop happens (as 2.0.0 did; its counts are final when the read returns, and an `onWarning` callback gets it at that point), `parseCsv` and `readCsv` add it at the end. So the list is bounded (at most `maxWarnings`, plus one, plus 100 per data-loss code), and every kind of data loss that occurred is in it at least once: `dropped.dataLoss` only counts more of a kind already listed. `importDataset` reads with the same rule, with `limits.maxWarnings` for both formats. Builders (`fromDataset`, `fromTable`) report through `onWarning` and are not capped.
+**The cap** (`ReadLimits.maxWarnings` for `read`, `maxWarnings` for `parseCsv` and `readCsv`; default 1,000). Until `maxWarnings` warnings are kept, every warning is kept, in the order found, exactly as in 2.0.0. After that, informational warnings are dropped, and a data-loss warning is still kept while fewer than 100 warnings of its code have been kept since the start of the read; beyond that it is dropped too. The first dropped warning adds one `WARNINGS_TRUNCATED` with `dropped: { total, dataLoss, byCode }`: `read` adds it where the first drop happens, as 2.0.0 did, and `parseCsv` and `readCsv` add it at the end, as 2.0.0 did. The counts are final in the returned `warnings`. `read` calls `onWarning` with it at the first drop: on the main thread that is the same object, updated until the read ends; through the worker client it is a copy taken at that moment (`total: 1`). So the list is bounded (at most `maxWarnings`, plus one, plus 100 per data-loss code), and every kind of data loss that occurred is in it at least once: `dropped.dataLoss` only counts more of a kind already listed. `importDataset` reads with the same rule, with `limits.maxWarnings` for both formats. Builders (`fromDataset`, `fromTable`) report through `onWarning` and are not capped.
+
+**Past the cap, compared with 2.0.0.** For `read`, `WARNINGS_TRUNCATED` is no longer necessarily the last warning: data-loss warnings found after the first drop follow it, and `warnings.length` can exceed `maxWarnings + 1` by up to 100 per data-loss code. If nothing is actually dropped, there is no `WARNINGS_TRUNCATED` even when more than `maxWarnings` warnings come back. Example: a sheet with 50 invalid cell references read with `maxWarnings: 10` gave 11 warnings in 2.0.0 (10, then `WARNINGS_TRUNCATED`) and gives all 50 `INVALID_CELL_REF` now. For CSV, `WARNINGS_TRUNCATED` stays last; `CSV_UNTERMINATED_QUOTE` and `CSV_ROWS_TRUNCATED` past the cap now come before it instead of being dropped. `WARNINGS_TRUNCATED` stays at the first drop for `read`, rather than moving to the end, so that `onWarning` sees warnings in the same order as the returned list and a capped list keeps its 2.0.0 position; a consumer looks it up by `code`, not by position.
 
 To refuse a file that lost data:
 
@@ -1692,7 +1696,9 @@ To refuse a file that lost data:
 import { isDataLossWarning, read } from 'javascript-excel/read';
 
 const { workbook, warnings } = await read(file);
-const lost = warnings.filter(isDataLossWarning);
+// Accept parts you do not need (here VBA and drawings); refuse every other kind of data loss.
+const ignored = new Set(['vbaProject', 'drawing', 'vmlDrawing']);
+const lost = warnings.filter((w) => isDataLossWarning(w) && !(w.code === 'UNSUPPORTED_PART' && w.partKind && ignored.has(w.partKind)));
 if (lost.length) throw new Error(`Refused: ${[...new Set(lost.map((w) => w.code))].join(', ')}`);
 ```
 
