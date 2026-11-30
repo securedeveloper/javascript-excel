@@ -3,7 +3,7 @@
 import type { ReadLimits } from "../../read";
 
 /** Default limits (docs/api.md §5.2; the measurements behind each value are listed there). */
-export const DEFAULT_LIMITS: Readonly<ReadLimits> = Object.freeze({
+export const DEFAULT_LIMITS: Readonly<Required<ReadLimits>> = Object.freeze({
   maxInputBytes: 256 * 1024 * 1024,
   maxEntries: 10_000,
   maxEntryBytes: 512 * 1024 * 1024,

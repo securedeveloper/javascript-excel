@@ -9,12 +9,12 @@ import { build } from "./build";
 type Ev = ["open", string, Array<[string, string]>, boolean] | ["close", string] | ["text", string];
 interface Outcome {
   events: Ev[];
-  error?: { name: string; code: string | undefined; message: string; limit?: unknown; max?: unknown };
+  error?: { name: string; code: string | undefined; message: string; limit?: unknown; value?: unknown; max?: unknown };
   work: number;
 }
 
 /** Feeds `parts` one by one, then ends. Adjacent text pieces are merged (the handler contract allows any split). */
-function run(parts: readonly string[], maxToken?: number): Outcome {
+function run(parts: readonly string[], maxToken?: number, skipAt?: string): Outcome {
   const events: Ev[] = [];
   let text = "";
   const flush = () => {
@@ -26,6 +26,7 @@ function run(parts: readonly string[], maxToken?: number): Outcome {
       open: (n: string, a: XmlAttrs, e: boolean) => {
         flush();
         events.push(["open", n, [...a.entries()], e]);
+        if (n === skipAt && !e) tok.skipToEndOf(tok.depth());
       },
       close: (n: string) => {
         flush();
@@ -47,6 +48,7 @@ function run(parts: readonly string[], maxToken?: number): Outcome {
     const error: NonNullable<Outcome["error"]> = { name: x.name, code: x.code, message: x.message };
     if (x.details?.["limit"] !== undefined) {
       error.limit = x.details["limit"];
+      error.value = x.details["value"];
       error.max = x.details["max"];
     }
     return { events, error, work: tok.work };
@@ -56,12 +58,15 @@ function run(parts: readonly string[], maxToken?: number): Outcome {
 }
 
 /**
- * What must not depend on the chunking: the events of a successful parse, or
- * the error. (Text before an error may or may not have been passed on, as in
- * 2.0.0: text is streamed.)
+ * What must not depend on the chunking: the events and the error. Only text
+ * of the run that fails may or may not have been passed on before the error,
+ * as in 2.0.0 (text is streamed), so a trailing text event is left out when
+ * there is an error.
  */
-function view(o: Outcome): { events: Ev[] } | { error: NonNullable<Outcome["error"]> } {
-  return o.error ? { error: o.error } : { events: o.events };
+function view(o: Outcome): { events: Ev[]; error?: NonNullable<Outcome["error"]> } {
+  if (!o.error) return { events: o.events };
+  const events = o.events.at(-1)?.[0] === "text" ? o.events.slice(0, -1) : o.events;
+  return { events, error: o.error };
 }
 
 function chunks(s: string, size: number): string[] {
@@ -208,6 +213,62 @@ describe("XML tokenizer: every chunk boundary gives the same result (JSE-43)", (
   });
 });
 
+describe("XML tokenizer: text before an over-long reference tail is passed on first, as in 2.0.0", () => {
+  it("the minimal case from review", () => {
+    const r = run([" <t >", " \n\t\n&#x10FFFx41]]>", "</t>"]);
+    expect(r.events).toEqual([["open", "t", [], false], ["text", " \n\t\n"]]);
+    expect(r.error).toMatchObject({ code: "XML_MALFORMED", message: "Unterminated character or entity reference." });
+  });
+
+  it("split at every offset: the text before the '&' is passed on whenever the split falls after it", () => {
+    const xml = "<t>hello world &#x10FFFx41aaaa</t>";
+    const start = 3;
+    const amp = xml.indexOf("&");
+    const lt = xml.indexOf("</t>");
+    for (let k = 0; k <= xml.length; k++) {
+      const r = run([xml.slice(0, k), xml.slice(k)]);
+      expect(r.error, String(k)).toMatchObject({ code: "XML_MALFORMED" });
+      const text = r.events.find((e) => e[0] === "text")?.[1] ?? "";
+      // The first chunk passes on its text up to the '&' (or all of it); the second fails as a whole run.
+      // A first chunk that reaches the '<' after the run holds the whole run, which fails before any text.
+      expect(text, String(k)).toBe(k > lt ? "" : xml.slice(start, Math.max(start, Math.min(k, amp))));
+    }
+  });
+});
+
+describe("XML tokenizer: skipping to an end tag is linear (JSE-43)", () => {
+  // maxRows skipping: the end tag being searched for carries the element's prefix, which a file can make huge.
+  const prefix = "p".repeat(512 * 1024);
+  const body = `<${prefix}:row/></${prefix}:rowX><${prefix}:c>${"x</".repeat(1024 * 1024)}`;
+  const xml = `<${prefix}:root><${prefix}:data>${body}</${prefix}:data ><${prefix}:after/></${prefix}:root>`;
+
+  it("work stays within a small constant factor of the input, fed whole or in 16 KiB chunks", () => {
+    const whole = run([xml], undefined, "data");
+    expect(whole.error).toBeUndefined();
+    const split = run(chunks(xml, 16 * 1024), undefined, "data");
+    expect(split.events).toEqual(whole.events);
+    expect(whole.events.map((e) => e[0] + ":" + (e[0] === "text" ? "" : e[1]))).toEqual(["open:root", "open:data", "close:data", "open:after", "close:root"]);
+    expect(whole.work).toBeLessThanOrEqual(4 * xml.length);
+    expect(split.work).toBeLessThanOrEqual(4 * xml.length);
+  });
+
+  it("split at every offset gives the same events", () => {
+    const small = '<x:root><x:data a="1"><x:row/>t</x:dataX></x:dat <x:da</x:d></x:data\t><x:after>z</x:after></x:root>';
+    const ref = run([small], undefined, "data");
+    expect(ref.error).toBeUndefined();
+    for (let k = 0; k <= small.length; k++) {
+      expect({ k, ...view(run([small.slice(0, k), small.slice(k)], undefined, "data")) }).toEqual({ k, ...view(ref) });
+    }
+    for (let n = 1; n <= small.length; n++) {
+      expect({ n, ...view(run(chunks(small, n), undefined, "data")) }).toEqual({ n, ...view(ref) });
+    }
+    const unclosed = small.slice(0, small.indexOf("</x:data\t>"));
+    const bad = run([unclosed], undefined, "data");
+    expect(bad.error).toMatchObject({ code: "XML_MALFORMED", message: "Element <x:data> is not closed." });
+    for (let n = 1; n <= unclosed.length; n++) expect(view(run(chunks(unclosed, n), undefined, "data"))).toEqual(view(bad));
+  });
+});
+
 describe("maxXmlTokenLength (JSE-43)", () => {
   const LIMIT = { name: "LimitError", code: "LIMIT_EXCEEDED", limit: "maxXmlTokenLength" };
   // Builds a document whose one token is exactly `size` characters long.
@@ -226,7 +287,7 @@ describe("maxXmlTokenLength (JSE-43)", () => {
       for (const parts of [[xml], chunks(xml, 7), chunks(xml, 100)]) {
         const r = run(parts, max);
         if (size === max) expect(r.error).toBeUndefined();
-        else expect(r.error).toMatchObject({ ...LIMIT, max });
+        else expect(r.error).toMatchObject({ ...LIMIT, max, value: max + 1 });
       }
     }
   });
@@ -277,7 +338,11 @@ describe("maxXmlTokenLength through read() (JSE-43)", () => {
     await expect(read(under, { limits: { maxXmlTokenLength: tag(4000) - 1 } })).rejects.toMatchObject({
       name: "LimitError",
       code: "LIMIT_EXCEEDED",
-      details: { limit: "maxXmlTokenLength", max: tag(4000) - 1, part: "xl/worksheets/sheet1.xml" },
+      details: { limit: "maxXmlTokenLength", value: tag(4000), max: tag(4000) - 1, part: "xl/worksheets/sheet1.xml" },
+    });
+    // details.value is max + 1 whatever was buffered (here the first part read, [Content_Types].xml).
+    await expect(read(under, { limits: { maxXmlTokenLength: 100 } })).rejects.toMatchObject({
+      details: { limit: "maxXmlTokenLength", value: 101, max: 100, part: "[Content_Types].xml" },
     });
     // The default reads it.
     expect((await read(under)).workbook.sheets[0]!.rows[0]![0]!.value).toBe("v");

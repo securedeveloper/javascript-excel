@@ -107,11 +107,19 @@ const Wait = {
 /** The longest reference pump() may keep unfinished: `&` plus 11 characters (a `;` after that makes it invalid anyway). */
 const MAX_REF_TAIL = 12;
 
-function tokenLimit(value: number, max: number): LimitError {
+/**
+ * `details.value` is `max + 1`, meaning "more than max": the limit trips
+ * before the token's end is read, so its real length is not known, and how
+ * much of it was buffered depends on how the chunks fell.
+ */
+function tokenLimit(max: number): LimitError {
   return new LimitError("LIMIT_EXCEEDED", `An XML tag, comment, CDATA section or processing instruction is longer than maxXmlTokenLength (${max}).`, {
-    details: { limit: "maxXmlTokenLength", value, max },
+    details: { limit: "maxXmlTokenLength", value: max + 1, max },
   });
 }
+
+/** Unfinished-token chunks shorter than this are appended to the previous one, so 1-character chunks do not make a huge parts list. */
+const MIN_PART = 4096;
 
 export class XmlTokenizer implements XmlControl {
   private buf = "";
@@ -119,6 +127,8 @@ export class XmlTokenizer implements XmlControl {
   /** While skipping: the end tag being searched for ("</qname"), and the depth to keep. */
   private skipTag: string | undefined;
   private skipDepth = 0;
+  /** While skipping: how many characters of `skipTag` the input seen so far ends with. */
+  private skipMatched = 0;
   private rootSeen = false;
   private rootClosed = false;
   private pendingCR = false;
@@ -150,6 +160,7 @@ export class XmlTokenizer implements XmlControl {
     if (depth < 1 || depth > this.stack.length) throw new RangeError(`skipToEndOf: no open element at depth ${depth}`);
     this.skipTag = `</${this.stack[depth - 1]!}`;
     this.skipDepth = depth;
+    this.skipMatched = 0;
   }
 
   feed(chunk: string): void {
@@ -180,17 +191,23 @@ export class XmlTokenizer implements XmlControl {
    */
   private resume(chunk: string): boolean {
     this.work += chunk.length;
-    this.parts.push(chunk);
+    const last = this.parts.length - 1;
+    if (this.parts[last]!.length < MIN_PART) this.parts[last] += chunk;
+    else this.parts.push(chunk);
     this.partsLength += chunk.length;
     let found: boolean;
-    if (this.wait === Wait.Tag) found = this.scanTag(chunk, 0, chunk.length) !== -1;
+    if (this.wait === Wait.Tag) {
+      const e = scanTag(chunk, 0, chunk.length, this.quote);
+      found = e >= 0;
+      if (!found) this.quote = -1 - e;
+    }
     else {
       const s = this.carry + chunk;
       found = s.indexOf(this.delim) !== -1;
       if (!found) this.carry = s.slice(Math.max(0, s.length - (this.delim.length - 1)));
     }
     if (!found) {
-      if (this.partsLength > this.maxToken) throw tokenLimit(this.partsLength, this.maxToken);
+      if (this.partsLength > this.maxToken) throw tokenLimit(this.maxToken);
       return false;
     }
     this.unsuspend();
@@ -218,7 +235,7 @@ export class XmlTokenizer implements XmlControl {
 
   /** A token of `length` characters (from '<' to the end of its terminator) is complete. */
   private checkToken(length: number): void {
-    if (length > this.maxToken) throw tokenLimit(length, this.maxToken);
+    if (length > this.maxToken) throw tokenLimit(this.maxToken);
   }
 
   /**
@@ -226,31 +243,36 @@ export class XmlTokenizer implements XmlControl {
    * end of the input; otherwise parks it until more input arrives.
    */
   private unfinished(buf: string, i: number, final: boolean, message: string, wait: Wait, delim = "", searchFrom = 0): void {
-    if (buf.length - i > this.maxToken) throw tokenLimit(buf.length - i, this.maxToken);
+    if (buf.length - i > this.maxToken) throw tokenLimit(this.maxToken);
     if (final) throw malformed(message);
     this.suspend(buf, i, wait, delim, searchFrom);
   }
 
   private pump(final: boolean): void {
-    const buf = this.buf;
-    const len = buf.length;
+    let buf = this.buf;
+    let len = buf.length;
     this.work += len;
     let i = 0;
     while (i < len) {
       if (this.skipTag !== undefined) {
         const tag = this.skipTag;
-        let at = buf.indexOf(tag, i);
-        // The name must end there: "</sheetData>" or "</sheetData >", not "</sheetDataX>".
-        while (at !== -1 && at + tag.length < len && !isNameEnd(buf.charCodeAt(at + tag.length))) at = buf.indexOf(tag, at + 1);
-        if (at === -1 || at + tag.length >= len) {
+        const end = this.skipTo(buf, i);
+        if (end === -1) {
           if (final) throw malformed(`Element <${tag.slice(2)}> is not closed.`);
-          // Keep a tail that may hold the start of the end tag.
-          i = Math.max(i, len - tag.length);
+          // Nothing is kept: skipMatched says how much of the end tag the input ends with.
+          i = len;
           break;
         }
         this.stack.length = this.skipDepth;
         this.skipTag = undefined;
-        i = at;
+        if (end >= tag.length) i = end - tag.length;
+        else {
+          // The end tag began in an earlier chunk; it is exactly `tag`.
+          buf = tag + buf.slice(end);
+          len = buf.length;
+          this.work += len;
+          i = 0;
+        }
         continue;
       }
       if (buf.charCodeAt(i) !== 60 /* < */) {
@@ -258,11 +280,13 @@ export class XmlTokenizer implements XmlControl {
         if (j === -1) {
           if (!final) {
             // Keep a trailing, possibly incomplete reference for the next chunk.
-            // A longer tail cannot become a valid reference; decoding it now
-            // throws the same error a later `;` would.
+            // A tail longer than MAX_REF_TAIL cannot become a valid reference:
+            // it is decoded now (after the text before it, as when it is
+            // kept), which throws the error a later `;` would.
             const amp = buf.lastIndexOf("&");
-            j = amp >= i && len - amp <= MAX_REF_TAIL && buf.indexOf(";", amp) === -1 ? amp : len;
+            j = amp >= i && buf.indexOf(";", amp) === -1 ? amp : len;
             if (j > i) this.chars(buf.slice(i, j));
+            if (j < len && len - j > MAX_REF_TAIL) this.chars(buf.slice(j)); // throws
             i = j;
             break;
           }
@@ -321,9 +345,11 @@ export class XmlTokenizer implements XmlControl {
       // Start tag: find the closing '>' outside quoted attribute values,
       // within the first maxXmlTokenLength characters.
       if (len - i === 1 && !final) break; // a lone '<': not yet known to be a start tag
-      this.quote = 0;
-      const e = this.scanTag(buf, i + 1, Math.min(len, i + this.maxToken));
-      if (e === -1) return this.unfinished(buf, i, final, "Unterminated start tag.", Wait.Tag);
+      const e = scanTag(buf, i + 1, Math.min(len, i + this.maxToken), 0);
+      if (e < 0) {
+        this.quote = -1 - e;
+        return this.unfinished(buf, i, final, "Unterminated start tag.", Wait.Tag);
+      }
       if (buf.charCodeAt(e) === 60 /* < */) throw malformed("'<' inside a tag.");
       this.startTag(buf, i + 1, e);
       i = e + 1;
@@ -332,22 +358,36 @@ export class XmlTokenizer implements XmlControl {
   }
 
   /**
-   * Index of the first '>' or '<' outside quoted values in buf[from, to), or
-   * -1. Starts in, and leaves, the quote state in `this.quote`.
+   * Searches buf[from..] for the end tag being skipped (`skipTag` followed by
+   * '>' or a space), continuing a match the previous chunk ended in. Returns
+   * the index just after the matched `skipTag`, or -1 (then `skipMatched`
+   * holds the partial match). Linear: '<' occurs in `skipTag` only at its
+   * start, so after a mismatch the match can only restart at a later '<'.
    */
-  private scanTag(buf: string, from: number, to: number): number {
-    let quote = this.quote;
-    for (let i = from; i < to; i++) {
-      const c = buf.charCodeAt(i);
-      if (quote !== 0) {
-        if (c === quote) quote = 0;
-      } else if (c === 34 || c === 39) quote = c;
-      else if (c === 62 /* > */ || c === 60 /* < */) {
-        this.quote = quote;
-        return i;
+  private skipTo(buf: string, from: number): number {
+    const tag = this.skipTag!;
+    const len = buf.length;
+    let q = this.skipMatched;
+    let p = from;
+    while (p < len) {
+      if (q === 0) {
+        const lt = buf.indexOf("<", p);
+        if (lt === -1) break;
+        p = lt;
       }
+      while (q < tag.length && p < len && buf.charCodeAt(p) === tag.charCodeAt(q)) {
+        p++;
+        q++;
+      }
+      if (p === len) break;
+      if (q === tag.length && isNameEnd(buf.charCodeAt(p))) {
+        this.skipMatched = 0;
+        return p;
+      }
+      // Mismatch, or "</sheetDataX": restart at the next '<' (buf[p] may be one).
+      q = 0;
     }
-    this.quote = quote;
+    this.skipMatched = q;
     return -1;
   }
 
@@ -430,6 +470,22 @@ function isSpace(c: number): boolean {
 export function localName(qname: string): string {
   const colon = qname.indexOf(":");
   return colon === -1 ? qname : qname.slice(colon + 1);
+}
+
+/**
+ * Index of the first '>' or '<' outside quoted values in buf[from, to),
+ * starting inside the quote `quote` (34, 39 or 0). When there is none,
+ * returns `-1 - q`, where q is the quote open at `to`.
+ */
+function scanTag(buf: string, from: number, to: number, quote: number): number {
+  for (let i = from; i < to; i++) {
+    const c = buf.charCodeAt(i);
+    if (quote !== 0) {
+      if (c === quote) quote = 0;
+    } else if (c === 34 || c === 39) quote = c;
+    else if (c === 62 /* > */ || c === 60 /* < */) return i;
+  }
+  return -1 - quote;
 }
 
 function normaliseNewlines(s: string): string {

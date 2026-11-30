@@ -108,9 +108,14 @@ export interface ReadLimits {
    * Characters (UTF-16 code units, as `string.length` counts them) in one XML
    * tag with its attributes, comment, CDATA section or processing instruction.
    * Checked while the token is read, so it is never buffered past this. Text
-   * between tags is streamed and not limited by it.
+   * between tags is streamed and not limited by it. On a `LimitError`,
+   * `details.value` is `max + 1` ("more than max"): the token's full length is
+   * not read. Default 16 Mi (`DEFAULT_READ_LIMITS`).
+   *
+   * Optional only so that a complete `ReadLimits` object written for 2.0
+   * still compiles; when it is left out the default applies.
    */
-  maxXmlTokenLength: number;
+  maxXmlTokenLength?: number;
   /** All sheets together. */
   maxCells: number;
   maxSharedStrings: number;
@@ -119,7 +124,7 @@ export interface ReadLimits {
 }
 
 /** Default limits (docs/api.md §5.2; the measurements behind each value are listed there). */
-export const DEFAULT_READ_LIMITS: Readonly<ReadLimits> = DEFAULT_LIMITS;
+export const DEFAULT_READ_LIMITS: Readonly<Required<ReadLimits>> = DEFAULT_LIMITS;
 
 /** A sheet as listed by `readSheetNames`. */
 export interface SheetInfo {
