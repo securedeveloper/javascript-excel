@@ -6,6 +6,7 @@
  */
 
 import type { Cell, CellValue, ColumnProps, Hyperlink, PrintSetup, RichText, RowProps, Sheet, SheetView } from "../../model";
+import { LimitError } from "../../errors";
 import type { ReadContext } from "./context";
 import { colLetters, colNumber, shiftFormula } from "./formula";
 import { isDateFormat } from "../../numfmt";
@@ -606,6 +607,7 @@ export class SheetParser implements XmlHandler {
     if (p.row < 0) return; // skipped
     const cell = this.convert(p);
     if (!cell) return;
+    if (p.col >= this.ctx.limits.maxColumns) this.tooWide(p.col, p.ref);
     this.ctx.countCell();
     let row = this.rows[p.row];
     if (!row) row = this.rows[p.row] = [];
@@ -629,6 +631,17 @@ export class SheetParser implements XmlHandler {
     if (p.row > this.maxRow) this.maxRow = p.row;
     if (p.col < this.minCol) this.minCol = p.col;
     if (p.col > this.maxCol) this.maxCol = p.col;
+  }
+
+  /**
+   * A kept cell in a column past maxColumns (JSE-68). Counted on the cells the
+   * sheet actually has, as each is kept, never on `<dimension>`.
+   */
+  private tooWide(col: number, ref: string): never {
+    const max = this.ctx.limits.maxColumns;
+    throw new LimitError("LIMIT_EXCEEDED", `Sheet "${excerpt(this.sheet.name)}" has a cell in column ${colLetters(col + 1)} (${col + 1}); maxColumns is ${max}.`, {
+      details: { limit: "maxColumns", value: col + 1, max, part: this.part, ref },
+    });
   }
 
   private convert(p: PendingCell): Cell | undefined {
@@ -937,6 +950,7 @@ export class SheetParser implements XmlHandler {
     if (!link) return;
     const [r, c] = pos;
     if (r >= MAX_ROWS || c >= MAX_COLS) return;
+    if (c >= this.ctx.limits.maxColumns) this.tooWide(c, `${colLetters(c + 1)}${r + 1}`);
     let row = this.rows[r];
     if (!row) row = this.rows[r] = [];
     const cell = row[c] ?? (row[c] = { type: "empty" });

@@ -10,7 +10,7 @@ import { decodeCell, decodeRange, encodeCell, encodeCol, encodeRange, MAX_COLS, 
 import { type AutoWidthOptions } from "./auto-width";
 import { cellText } from "./cells";
 import { dateToSerial } from "./dates";
-import { ValidationError } from "./errors";
+import { LimitError, ValidationError } from "./errors";
 import { isoDate, parseIsoDate } from "./internal/iso-date";
 import { AUTO_WIDTH, textWidth } from "./internal/write/sheet-features";
 import type { Cell, CellInput, CellValue, ColumnProps, ColumnWidth, NumFmt, RichText, Sheet, Style } from "./model";
@@ -664,8 +664,55 @@ export interface DetailedDataset {
   range: string | undefined;
 }
 
+/** @internal What javascript-excel/import bounds while it builds the dataset (JSE-68). */
+export interface DatasetBudget {
+  /** Empty fields the rows may be padded with: a column a data row has no cell in. */
+  maxCells: number;
+}
+
+/**
+ * Every data row gets a key for every column, null where the row has no cell
+ * (the contract of toDataset). A wide header over short rows therefore costs
+ * rows × columns, far beyond the cells the sheet holds: 16,384 titles over
+ * 10,000 three-cell rows are 164 million fields. This counts those empty
+ * fields, row by row in the order they would be built, and refuses at the
+ * first row that passes `max`, before any row is built (JSE-68). Work is
+ * bounded by the cells visited plus `max`: a row costs at most its stored
+ * cells plus its empty fields.
+ */
+function checkPadding(s: Sheet<CellInput>, rng: { start: { col: number }; end: { row: number; col: number } }, firstData: number, max: number): void {
+  const width = rng.end.col - rng.start.col + 1;
+  const height = rng.end.row - firstData + 1;
+  if (height <= 0 || width * height <= max) return; // cannot pass it
+  let padding = 0;
+  let rows = 0;
+  for (let r = firstData; r <= rng.end.row; r++) {
+    const row = s.rows[r];
+    if (!row) continue;
+    const end = Math.min(rng.end.col, row.length - 1);
+    let any = false;
+    let present = 0;
+    for (let c = rng.start.col; c <= end; c++) {
+      const v = row[c];
+      if (v === undefined || v === null) continue;
+      present++;
+      if (!any && !(isCellObject(v) && (v.value === undefined || v.value === null) && !v.formula)) any = true;
+    }
+    if (!any) continue; // an empty row is skipped, not built
+    rows++;
+    padding += width - present;
+    if (padding > max) {
+      throw new LimitError(
+        "LIMIT_EXCEEDED",
+        `The dataset needs more than maxCells (${max}) empty fields: ${rows} data rows × ${width} columns hold few cells. Read a narrower range or set maxColumns.`,
+        { details: { limit: "maxCells", value: padding, max, rows, columns: width } },
+      );
+    }
+  }
+}
+
 /** @internal */
-export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDatasetOptions = {}): DetailedDataset {
+export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDatasetOptions = {}, budget?: DatasetBudget): DetailedDataset {
   const s = sheet as Sheet<CellInput>;
   const rng = options.range ? decodeRange(options.range) : s.dimension ? decodeRange(s.dimension) : usedRange(s);
   if (!rng) return { columns: [], data: [], rowNumbers: [], totalsSkipped: false, range: undefined };
@@ -693,6 +740,7 @@ export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDataset
   const rowNumbers: number[] = [];
   let lastRaw: ReadonlyArray<CellInput> | undefined;
   const firstData = headerRow === false ? rng.start.row : Math.max(rng.start.row, headerRow + headerRows);
+  if (budget) checkPadding(s, rng, firstData, budget.maxCells);
   for (let r = firstData; r <= rng.end.row; r++) {
     const row = s.rows[r];
     if (!row) continue;

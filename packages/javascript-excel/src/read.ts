@@ -185,6 +185,26 @@ export interface ReadLimits {
    */
   maxCellTextLength?: number;
   /**
+   * Columns a sheet may use: the highest column of any cell a read keeps, on
+   * each sheet read (added in 2.4). Checked as each cell is kept, while the
+   * sheet streams in, so a wider sheet is refused at its first cell past the
+   * limit; `<dimension>` is not trusted. Cells beyond Excel's own width (XFD,
+   * 16,384) are skipped with `CELL_OUT_OF_BOUNDS` as before. Default 16,384
+   * (`DEFAULT_READ_LIMITS`), so no sheet Excel can write is refused; a server
+   * or browser reading untrusted files should set it to the widest sheet it
+   * accepts (for example 256). A wide header over short rows costs little to
+   * read but a value per column in every row of a dataset (`importDataset`
+   * also bounds that, against `maxCells`). On a `LimitError`, `details.value`
+   * is the offending cell's column number (1-based), `details.part` names the
+   * sheet part and `details.ref` the cell. `readSheetNames` reads no cells; it
+   * accepts and checks the member like any other. For CSV the same name
+   * limits the fields of one record (`CsvParseOptions.maxColumns`).
+   *
+   * Optional only so that a complete `ReadLimits` object written for 2.0 to
+   * 2.3 still compiles; when it is left out the default applies.
+   */
+  maxColumns?: number;
+  /**
    * Warnings kept before the cap applies. Past it, informational warnings are dropped and
    * counted in one `WARNINGS_TRUNCATED` (added where the first one is dropped); data-loss
    * warnings (`isDataLossWarning`) are still kept, up to the first 100 of each code.

@@ -1,0 +1,7 @@
+---
+"javascript-excel": minor
+---
+
+A wide sheet can no longer make an import run out of memory. A new read limit, `maxColumns`, bounds the highest column any kept cell uses on each sheet read, checked as each cell is kept (not from `<dimension>`), and refuses a wider sheet with `LimitError` (`details: { limit: 'maxColumns', value, max, part, ref }`) at its first cell past the limit. Its default is Excel's own width, 16,384 (`XFD`), so no valid sheet is refused; servers and browsers reading untrusted files should set it low, for example 256. It applies to `read`, `importDataset` (`limits.maxColumns`, for xlsx and CSV) and the worker client, and `parseCsv`/`readCsv` take `maxColumns` as a CSV option for the fields of one record (default 1,048,576, wider than any spreadsheet).
+
+`importDataset` now counts the empty fields its dataset pads short rows with (a `null` for every column a row has no cell in) against `limits.maxCells`, for xlsx and CSV, before any row is built, and rejects past it with `LimitError` (`details: { limit: 'maxCells', value, max, rows, columns }`). Before, a 614 KB file with a title in each of 16,384 columns over 10,000 three-cell rows held only about 46,000 cells, so `maxCells` never tripped, and `importDataset` built 164 million fields and exhausted a 4 GB heap; under the default limits it is now refused in about 0.6 s. Cells the rows have are not counted, so dense data within the limits imports exactly as before.

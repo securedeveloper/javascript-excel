@@ -13,6 +13,7 @@ import type { AbortSignalLike } from "../../signal";
 import type { ExcelWarning } from "../../warnings";
 import { DEFAULT_MAX_FIELD_BYTES } from "../csv/parse";
 import { excerpt } from "../excerpt";
+import { DEFAULT_LIMITS } from "../read/limits";
 import { toBytes } from "../input";
 import { checkMaxWarnings } from "../warning-cap";
 import { DEFAULT_MAX_SCAN, detectHeader, type ImportLocale } from "./header";
@@ -203,6 +204,9 @@ export async function importDataset(input: string | BinaryInput, options: Import
   if (o.maxIssues !== Number.POSITIVE_INFINITY) checkCount("maxIssues", o.maxIssues, 1);
   const maxText = o.limits?.maxCellTextLength;
   if (maxText !== undefined && (typeof maxText !== "number" || !(maxText > 0))) throw new TypeError("limits.maxCellTextLength must be a positive number");
+  // JSE-68: maxColumns also limits CSV records (read checks it for xlsx).
+  const maxColumns = o.limits?.maxColumns;
+  if (maxColumns !== undefined && (typeof maxColumns !== "number" || !(maxColumns > 0))) throw new TypeError("limits.maxColumns must be a positive number");
   if (typeof o.header === "object" && o.header !== null) {
     checkCount("header.rows", o.header.rows, 1);
     checkCount("header.row", o.header.row, 0);
@@ -257,6 +261,8 @@ export async function importDataset(input: string | BinaryInput, options: Import
       maxRows: cap,
       maxWarnings: o.limits?.maxWarnings,
       maxCellTextLength: maxText,
+      // Only when given: otherwise CSV's own default (1,048,576 fields), not the xlsx one.
+      maxColumns,
       // The CSV byte limit stays at its 1 MiB default unless maxCellTextLength asks for more
       // characters than 1 MiB can ever hold; then it follows (at most 3 UTF-8 bytes per code
       // unit), so a field the caller allowed is not refused for its bytes. A byte cap is never
@@ -330,13 +336,17 @@ export async function importDataset(input: string | BinaryInput, options: Import
     headerRows = Array.from({ length: header.rows }, (_, i) => start! + i);
     join = header.join;
   }
+  // JSE-68: maxCells also bounds the empty fields the dataset pads rows with, for both formats.
+  // Checked here, after read has checked it for xlsx, so the order of errors is as in 2.3.
+  const maxCells = o.limits?.maxCells;
+  if (maxCells !== undefined && (typeof maxCells !== "number" || !(maxCells > 0))) throw new TypeError("limits.maxCells must be a positive number");
   const ds: DetailedDataset = toDatasetDetailed(sheet, {
     headerRow: headerRows.length ? headerRows[0]! : false,
     headerRows: Math.max(1, headerRows.length),
     join,
     range: o.range,
     skipTotals: o.skipTotals ?? "auto",
-  });
+  }, { maxCells: maxCells ?? DEFAULT_LIMITS.maxCells });
   const issueCap = new IssueCap(o.maxIssues ?? DEFAULT_MAX_ISSUES);
   const issues = issueCap.issues;
   const base = { header: { rows: headerRows, detected, ...(confidence ? { confidence } : {}) }, range: ds.range ?? "", totalsRowSkipped: ds.totalsSkipped };
