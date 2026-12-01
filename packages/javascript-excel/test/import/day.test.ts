@@ -67,11 +67,11 @@ describe("coerceColumns with 'day'", () => {
     expect(coerce(["31.10.2026 08:15"], "day", { locale: { dateOrder: "MDY" } }).issues.map((i) => i.code)).toEqual(["TYPE"]);
   });
 
-  it("ISO date-time text without an offset reads in dateZone; with an offset, the instant is placed in dateZone first", () => {
+  it("ISO date-time text without an offset reads in dateZone; with an offset, the day is the one written (JSE-69)", () => {
     expect(coerce(["2026-10-31T08:15:00"], "day").data[0]!["d"]).toEqual(local(2026, 10, 31));
     expect(coerce(["2026-10-31T23:30:00"], "day", { dateZone: "utc" }).data[0]!["d"]).toEqual(utc(2026, 10, 31));
-    // 23:30 at UTC-05:00 is 04:30 UTC the next day.
-    expect(coerce(["2026-10-31T23:30:00-05:00"], "day", { dateZone: "utc" }).data[0]!["d"]).toEqual(utc(2026, 11, 1));
+    // 23:30 at UTC-05:00 is 04:30 UTC the next day, but the day written is the 31st (2.3.0 gave 2026-11-01).
+    expect(coerce(["2026-10-31T23:30:00-05:00"], "day", { dateZone: "utc" }).data[0]!["d"]).toEqual(utc(2026, 10, 31));
   });
 
   it("values around midnight keep their own day, in both zones", () => {
@@ -268,4 +268,200 @@ describe("round trip through toCsv", () => {
       });
     });
   }
+});
+
+// JSE-69: for ISO text with an explicit offset (or Z), 'day' takes the date part
+// as written; the offset does not move it. 2.3.0 placed the instant in dateZone
+// first, so local midnight at +01:00 read with dateZone 'utc' became the day
+// before. 'date' and 'datetime' keep the instant.
+describe("ISO text with an offset: 'day' is the day as written (JSE-69)", () => {
+  /** 00:00 of y-m-d in `zone`, with years 0–99 kept (as the parser does). */
+  const midnight = (zone: "local" | "utc", y: number, m: number, d: number) => {
+    const out = zone === "utc" ? new Date(Date.UTC(2000, m - 1, d)) : new Date(2000, m - 1, d);
+    if (zone === "utc") out.setUTCFullYear(y);
+    else out.setFullYear(y);
+    return out;
+  };
+
+  // The four inputs measured on 2.3.0 with dateZone 'utc', and what 2.3.0 gave.
+  const measured: Array<[string, string]> = [
+    ["2026-10-31T00:00:00+01:00", "2026-10-30"],
+    ["2026-10-31T00:30:00+02:00", "2026-10-30"],
+    ["2026-10-31 00:00:00+01:00", "2026-10-30"],
+    ["2026-10-31T23:30:00-05:00", "2026-11-01"],
+  ];
+
+  // Every offset form the ISO parser accepts (§5.3): T or space between date
+  // and time; HH:mm with optional :ss and .f, .ff or .fff; Z, ±hh:mm or ±hhmm.
+  const forms = [
+    "2026-10-31T00:00:00Z",
+    "2026-10-31T23:59:59Z",
+    "2026-10-31 00:00:00Z",
+    "2026-10-31T00:00Z",
+    "2026-10-31T00:00:00+01:00",
+    "2026-10-31T00:00:00+0100",
+    "2026-10-31 00:00:00+0100",
+    "2026-10-31T00:00+01:00",
+    "2026-10-31 00:30+0200",
+    "2026-10-31T23:30:00-05:00",
+    "2026-10-31T23:30:00-0500",
+    "2026-10-31T00:00:00.5+01:00",
+    "2026-10-31T00:00:00.12+05:30",
+    "2026-10-31T00:00:00.123+14:00",
+    "2026-10-31T23:59:59.999-11:00",
+    "2026-10-31T12:00:00+00:00",
+    "2026-10-31T00:00:00-00:00",
+    "2026-10-31T00:59:59+23:59",
+    "2026-10-31T23:00:00-23:59",
+    "  2026-10-31T00:00:00+01:00  ",
+  ];
+
+  const dsText = (i: number) => [...measured.map(([t]) => t), ...forms][i];
+
+  it("the four measured inputs give the day written with dateZone 'utc' (2.3.0 gave another day)", () => {
+    for (const [text, was] of measured) {
+      const r = coerce([text], "day", { dateZone: "utc" });
+      expect(r.issues, text).toEqual([]);
+      expect(r.data[0]!["d"], text).toEqual(utc(2026, 10, 31));
+      expect((r.data[0]!["d"] as Date).toISOString().slice(0, 10), text).not.toBe(was);
+    }
+  });
+
+  for (const tz of ["UTC", "Pacific/Kiritimati", "Pacific/Pago_Pago", "Europe/Berlin", "America/New_York"]) {
+    it(`every accepted offset form gives 00:00 of the written day in dateZone, process zone ${tz}`, () => {
+      inZone(tz, () => {
+        for (const zone of ["local", "utc"] as const) {
+          const r = coerce([...measured.map(([t]) => t), ...forms], "day", { dateZone: zone });
+          expect(r.issues, `${tz} ${zone}`).toEqual([]);
+          for (const [i, row] of r.data.entries()) {
+            expect(row["d"], `${tz} ${zone} ${String(dsText(i))}`).toEqual(midnight(zone, 2026, 10, 31));
+          }
+        }
+      });
+    });
+  }
+
+  it("the written day holds with a forced dateOrder, as a schema field and in a mixed column", async () => {
+    for (const dateOrder of ["DMY", "MDY", "YMD", "auto"] as const) {
+      const r = coerce(["2026-10-31T00:00:00+01:00", "2026-10-31T23:30:00-05:00"], "day", { dateZone: "utc", locale: { dateOrder } });
+      expect(r.data.map((row) => row["d"]), dateOrder).toEqual([utc(2026, 10, 31), utc(2026, 10, 31)]);
+    }
+    // Text with and without an offset, and numeric text, in one column.
+    const mixed = coerce(["2026-10-31T00:00:00+01:00", "2026-10-31T23:30:00", "31.10.2026 23:30", "2026-11-01T23:30:00-05:00"], "day", {
+      dateZone: "utc",
+      locale: { dateOrder: "DMY" },
+    });
+    expect(mixed.data.map((row) => row["d"])).toEqual([utc(2026, 10, 31), utc(2026, 10, 31), utc(2026, 10, 31), utc(2026, 11, 1)]);
+    const schema = { fields: { readingDate: { aliases: ["reading"], type: "day" as const } } };
+    const viaSchema = await importDataset("reading\n2026-10-31T00:00:00+01:00\n", { schema, dateZone: "utc" });
+    expect(viaSchema.data[0]!["readingDate"]).toEqual(utc(2026, 10, 31));
+  });
+
+  it("leap days, month and year ends, and years 0–99 keep their written day", () => {
+    for (const zone of ["local", "utc"] as const) {
+      const r = coerce(["2028-02-29T00:00:00+05:00", "2026-12-31T23:30:00-05:00", "2027-01-01T00:00:00+01:00", "0099-12-31T23:00:00-05:00", "0050-01-01T00:00:00+14:00"], "day", {
+        dateZone: zone,
+      });
+      expect(r.issues, zone).toEqual([]);
+      expect(r.data.map((row) => row["d"]), zone).toEqual([
+        midnight(zone, 2028, 2, 29),
+        midnight(zone, 2026, 12, 31),
+        midnight(zone, 2027, 1, 1),
+        midnight(zone, 99, 12, 31),
+        midnight(zone, 50, 1, 1),
+      ]);
+    }
+  });
+
+  it("an invalid date part, time or offset is still refused with a TYPE issue, as for 'date'", () => {
+    const bad = [
+      "2026-02-30T00:00:00+01:00",
+      "2027-02-29T00:00:00Z",
+      "2026-13-01T00:00:00+01:00",
+      "2026-10-31T24:00:00+01:00",
+      "2026-10-31T00:60:00Z",
+      "2026-10-31T00:00:00+24:00",
+      "2026-10-31T00:00:00+01:60",
+    ];
+    for (const type of ["day", "date", "datetime"] as const) {
+      for (const zone of ["local", "utc"] as const) {
+        const r = coerce(bad, type, { dateZone: zone });
+        expect(r.data.map((row) => row["d"]), `${type} ${zone}`).toEqual(bad.map(() => null));
+        expect(r.issues.map((i) => i.code), `${type} ${zone}`).toEqual(bad.map(() => "TYPE"));
+      }
+    }
+  });
+
+  it("forms the parser does not accept stay refused, for 'day' as for 'date' (unchanged)", () => {
+    // ±hh alone, lower-case t or z, four fraction digits, a space before the offset, an offset without a time.
+    const notAccepted = ["2026-10-31T00:00:00+01", "2026-10-31t00:00:00+01:00", "2026-10-31T00:00:00z", "2026-10-31T00:00:00.1234+01:00", "2026-10-31T00:00:00 +01:00", "2026-10-31+01:00", "2026-10-31T00Z"];
+    for (const type of ["day", "date"] as const) {
+      const r = coerce(notAccepted, type, { dateZone: "utc" });
+      expect(r.data.map((row) => row["d"]), type).toEqual(notAccepted.map(() => null));
+      expect(r.issues.map((i) => i.code), type).toEqual(notAccepted.map(() => "TYPE"));
+    }
+  });
+
+  it("'date' and 'datetime' keep the instant for the same inputs (pinned)", () => {
+    const instants = [utc(2026, 10, 30, 23, 0), utc(2026, 10, 30, 22, 30), utc(2026, 10, 30, 23, 0), utc(2026, 11, 1, 4, 30)];
+    for (const type of ["date", "datetime"] as const) {
+      for (const zone of ["local", "utc"] as const) {
+        const r = coerce(measured.map(([t]) => t), type, { dateZone: zone });
+        expect(r.issues, `${type} ${zone}`).toEqual([]);
+        expect(r.data.map((row) => row["d"]), `${type} ${zone}`).toEqual(instants);
+      }
+    }
+    expect(coerce(["2026-10-31T00:00:00.123+14:00"], "date").data[0]!["d"]).toEqual(new Date(Date.UTC(2026, 9, 30, 10, 0, 0, 123)));
+  });
+
+  it("text without an offset still reads in dateZone (unchanged)", () => {
+    inZone("Pacific/Kiritimati", () => {
+      expect(coerce(["2026-10-31T23:30:00", "2026-10-31 00:00"], "day").data.map((row) => row["d"])).toEqual([local(2026, 10, 31), local(2026, 10, 31)]);
+      expect(coerce(["2026-10-31T23:30:00"], "day", { dateZone: "utc" }).data[0]!["d"]).toEqual(utc(2026, 10, 31));
+    });
+  });
+
+  it("a Date object has no written day: it keeps 2.3.0's rule, its day in dateZone", () => {
+    // The instant of 2026-10-31T00:00:00+01:00, handed over as a Date.
+    const instant = new Date(Date.UTC(2026, 9, 30, 23, 0));
+    expect(coerce([instant], "day", { dateZone: "utc" }).data[0]!["d"]).toEqual(utc(2026, 10, 30));
+    inZone("Europe/Berlin", () => {
+      expect(coerce([instant], "day").data[0]!["d"]).toEqual(local(2026, 10, 31));
+    });
+  });
+
+  for (const tz of ["Pacific/Kiritimati", "Pacific/Pago_Pago", "Europe/Berlin", "America/New_York"]) {
+    it(`CSV fields and xlsx text cells with offsets, both dateZone settings, process zone ${tz}`, async () => {
+      await inZone(tz, async () => {
+        const texts = [...measured.map(([t]) => t), "2026-10-31T00:00:00Z", "2026-10-31T00:00:00.123+0530"];
+        const csv = `reading\n${texts.join("\n")}\n`;
+        const xlsxText = await xlsx(texts);
+        for (const zone of ["local", "utc"] as const) {
+          for (const [source, input] of [["csv", csv], ["xlsx", xlsxText]] as const) {
+            const r = await importDataset(input, { types: { reading: "day" }, dateZone: zone });
+            expect(r.issues, `${source} ${zone}`).toEqual([]);
+            expect(r.columns[0]!.type).toBe("day");
+            expect(r.data.map((row) => row["reading"]), `${source} ${zone}`).toEqual(texts.map(() => midnight(zone, 2026, 10, 31)));
+            // Round trip: toCsv with the same dateZone writes the written day.
+            expect(csvOf(r.data.map((row) => row["reading"]), zone), `${source} ${zone}`).toBe(texts.map(() => "2026-10-31").join("\n"));
+            // 'date' and 'datetime' keep the instants.
+            for (const type of ["date", "datetime"] as const) {
+              const d = await importDataset(input, { types: { reading: type }, dateZone: zone });
+              expect(
+                d.data.map((row) => (row["reading"] as Date).toISOString()),
+                `${source} ${zone} ${type}`,
+              ).toEqual(["2026-10-30T23:00:00.000Z", "2026-10-30T22:30:00.000Z", "2026-10-30T23:00:00.000Z", "2026-11-01T04:30:00.000Z", "2026-10-31T00:00:00.000Z", "2026-10-30T18:30:00.123Z"]);
+            }
+          }
+        }
+      });
+    });
+  }
+
+  it("dates: 'serial' and the time-only refusal are unchanged", async () => {
+    const r = await importDataset(await xlsx([utc(2026, 10, 31, 8, 15)], "utc"), { dates: "serial", types: { reading: "day" }, dateZone: "utc" });
+    expect(r.data[0]!["reading"]).toBeNull();
+    expect(r.issues.map((i) => i.code)).toEqual(["TYPE"]);
+    expect(coerce([utc(1899, 12, 31, 8, 15)], "day", { dateZone: "utc" }).issues.map((i) => i.code)).toEqual(["TYPE"]);
+  });
 });
