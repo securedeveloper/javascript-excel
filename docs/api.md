@@ -1137,7 +1137,7 @@ export interface ImportDatasetResult {
   meta: ImportMeta;
 }
 
-export type ColumnType = 'string' | 'number' | 'boolean' | 'date' | 'datetime' | 'mixed' | 'empty';
+export type ColumnType = 'string' | 'number' | 'boolean' | 'date' | 'datetime' | 'day' | 'mixed' | 'empty';  // 'day': forced only, never inferred
 export interface ImportedColumn { key: string; title: string; letter: string; type: ColumnType; field?: string }
 
 export interface ImportMeta {
@@ -1249,6 +1249,16 @@ export interface MappedDataset { columns: ImportedColumn[]; data: Array<Record<s
   - With no evidence, or evidence both ways, the column stays text with one `DATE_ORDER_AMBIGUOUS` issue (row 0, severity `warning`) naming the column. The browser's locale is never consulted.
 
 `coerceColumns(dataset, types, options)` converts the values and returns `{ data, issues }`. With an inferred type every value converts by construction. With a forced type (`types`, or a schema field's `type`), a value that doesn't convert becomes `null` with a `TYPE` issue (severity `error`), whose `field` and `column` are the column key. `'string'` writes `String(v)`, with dates as ISO 8601. `'mixed'` and `'empty'` leave values alone.
+
+**Calendar days (`'day'`).** A field whose values are days, not points in time (a reading date, a booking date), is forced to `'day'`, by `types` or a schema field's `type`. Inference never returns it. It converts exactly like `'date'`, then drops the time of day:
+
+- **The value** is a `Date` at 00:00 of the calendar day in `dateZone`: `new Date(y, m, d)` with `'local'` (the default), `Date.UTC(y, m, d)` with `'utc'`. A pure date gives the same value as `'date'`.
+- **Which day:** the day the value has in `dateZone`, which is the import's reading zone, so it is the day as written in the file. An xlsx date-time cell `2026-10-31 23:59:59` is 2026-10-31 and `2026-11-01 00:00:00` is 2026-11-01, in any process time zone, with either `dateZone`. Text follows the column's date order exactly as `'date'` does (`31.10.2026 08:15` with `dateOrder: 'DMY'`, `10/31/2026 08:15` with `'MDY'`, ISO 8601 always). ISO text with an explicit offset (`2026-10-31T23:30:00-05:00`) is an instant: it is placed in `dateZone` first, then its day is taken (2026-11-01 with `'utc'`). Both date systems (1900 and 1904) are handled by the reader before this step. It is the day of the instant the reader builds (milliseconds, rounded), not of Excel's display: Excel rounds to whole seconds when it shows a cell, so from half a second before midnight it shows the next day (serial `46326 + 86399.5/86400` is 2026-10-31 here, while `formatValue(serial, 'yyyy-mm-dd')` gives `2026-11-01`).
+- **Time-only cells have no day.** The 1900 system stores a time-only value (`08:15`, serial 0.34375) on Excel's day 0, 1899-12-31, a day no stored date has. A `Date` on 1899-12-31 in `dateZone` is therefore not a day: `null` with a `TYPE` issue, like the text `08:15` in a CSV. Text that spells 1899-12-31 is a day. The 1904 system stores time-only values on 1904-01-01, a real date, so there they can't be told apart and give 1904-01-01. `'date'` keeps 1899-12-31 and the time, as before.
+- **Writing it back:** `toCsv` with `dates: 'iso'` writes a date at 00:00 as `YYYY-MM-DD` with no time (§5.3), so a `'day'` value is written as `2026-10-31` when `toCsv` gets the same `dateZone` as the import (both default to `'local'`). The value carries no separate marker; the 00:00 is what `toCsv` reads. With a different `dateZone` in `toCsv` than in the import, 00:00 in one zone is another time in the other: the value is written as a date-time, and can be on the previous or next day. In a zone whose clocks skip midnight on some date (a daylight-saving change at 00:00), local 00:00 does not exist on that date and `new Date` gives 01:00; use `dateZone: 'utc'` on both sides when that matters.
+- **No issue is reported** for the dropped time: it is the conversion the field asked for, as `'string'` turning a date into text is. A value that is not a date (text that doesn't parse, a number, which is what `dates: 'serial'` gives) becomes `null` with a `TYPE` issue (`"…" is not a day.`), as for `'date'`.
+- `'date'` and `'datetime'` are unchanged: forced, they keep the time of day.
+- **`ImportedColumn.type` can now be `'day'`** (for a column forced to it). Code with an exhaustive `switch` or a `Record<ColumnType, …>` over `ColumnType` needs a case for it.
 
 **`parseNumber(text, { decimal, group })`**
 
