@@ -666,6 +666,9 @@ export class SheetParser implements XmlHandler {
         const sst = this.sharedStrings;
         const str = Number.isInteger(idx) && idx >= 0 ? sst[idx] : undefined;
         if (str === undefined) {
+          // The file places a cell here: counted toward maxColumns as on the deferred path
+          // (ReadOptions.maxRows), where it is kept before its string resolves (JSE-68 review).
+          if (p.col >= this.ctx.limits.maxColumns) this.tooWide(p.col, p.ref);
           this.ctx.warn("INVALID_SHARED_STRING", `Cell ${p.ref} refers to shared string ${excerpt(v)}, which does not exist; the cell was left empty.`, {
             part: this.part,
             sheet: this.sheet.name,

@@ -666,7 +666,7 @@ export interface DetailedDataset {
 
 /** @internal What javascript-excel/import bounds while it builds the dataset (JSE-68). */
 export interface DatasetBudget {
-  /** Empty fields the rows may be padded with: a column a data row has no cell in. */
+  /** Empty fields the rows may be padded with: a column where a data row has no cell, or a cell with neither value nor formula. */
   maxCells: number;
 }
 
@@ -676,7 +676,9 @@ export interface DatasetBudget {
  * rows × columns, far beyond the cells the sheet holds: 16,384 titles over
  * 10,000 three-cell rows are 164 million fields. This counts those empty
  * fields, row by row in the order they would be built, and refuses at the
- * first row that passes `max`, before any row is built (JSE-68). Work is
+ * first row that passes `max`, before any row is built (JSE-68). A cell with
+ * neither value nor formula (only a hyperlink, which the reader charges to
+ * maxItems, or a style) is an empty field too. Work is
  * bounded by the cells visited plus `max`: a row costs at most its stored
  * cells plus its empty fields.
  */
@@ -695,8 +697,11 @@ function checkPadding(s: Sheet<CellInput>, rng: { start: { col: number }; end: {
     for (let c = rng.start.col; c <= end; c++) {
       const v = row[c];
       if (v === undefined || v === null) continue;
+      // A cell with neither value nor formula (one that only carries a hyperlink or a style)
+      // still becomes a null field: it is counted as empty, as the empty-row test treats it.
+      if (isCellObject(v) && (v.value === undefined || v.value === null) && !v.formula) continue;
       present++;
-      if (!any && !(isCellObject(v) && (v.value === undefined || v.value === null) && !v.formula)) any = true;
+      any = true;
     }
     if (!any) continue; // an empty row is skipped, not built
     rows++;

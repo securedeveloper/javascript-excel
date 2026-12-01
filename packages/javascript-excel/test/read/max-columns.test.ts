@@ -150,3 +150,55 @@ describe("maxColumns: at and over the limit", () => {
     await expect(importDataset(bytes, { limits: { maxColumns: 0 } })).rejects.toThrow(TypeError);
   });
 });
+
+describe("review fixes (JSE-68 review)", () => {
+  /** Row 1: `cols` titles; then `rows` rows with a value in A and a hyperlink in every other column. */
+  function linkRows(cols: number, rows: number, valuesInLinks = false): Promise<Uint8Array> {
+    const titles: string[] = [];
+    let header = "";
+    for (let c = 0; c < cols; c++) {
+      titles.push(`t${c}`);
+      header += `<c r="${encodeCol(c)}1" t="s"><v>${c}</v></c>`;
+    }
+    const parts = [`<sheetData><row r="1">${header}</row>`];
+    const links: string[] = [];
+    for (let r = 2; r <= rows + 1; r++) {
+      let cells = `<c r="A${r}"><v>${r}</v></c>`;
+      if (valuesInLinks) for (let c = 1; c < cols; c++) cells += `<c r="${encodeCol(c)}${r}"><v>${c}</v></c>`;
+      parts.push(`<row r="${r}">${cells}</row>`);
+      for (let c = 1; c < cols; c++) links.push(`<hyperlink ref="${encodeCol(c)}${r}" location="a"/>`);
+    }
+    parts.push(`</sheetData><hyperlinks>${links.join("")}</hyperlinks>`);
+    return build({ sheets: [parts.join("")], sharedStrings: titles });
+  }
+
+  it("M1: cells that only carry a hyperlink count as empty fields (16,384 titles, 100 rows of links, maxCells 100,000)", { timeout: 60_000 }, async () => {
+    const bytes = await linkRows(16_384, 100);
+    const expected = { name: "LimitError", details: { limit: "maxCells", value: 7 * 16_383, max: 100_000, rows: 7, columns: 16_384 } };
+    await expect(importDataset(bytes, { limits: { maxCells: 100_000 } })).rejects.toMatchObject(expected);
+    await expect(importDataset(bytes, { limits: { maxCells: 100_000 }, schema: { fields: { a: { aliases: ["t0"] } } } })).rejects.toMatchObject(expected);
+  });
+
+  it("M1: a consumer's settings (maxColumns 256, maxCells 1,000,000): 256 titles over rows of 1 cell and 255 hyperlinks", { timeout: 60_000 }, async () => {
+    const bytes = await linkRows(256, 20_000);
+    await expect(importDataset(bytes, { limits: { maxColumns: 256, maxCells: 1_000_000, maxCellTextLength: 1000 } })).rejects.toMatchObject({
+      details: { limit: "maxCells", value: 3922 * 255, max: 1_000_000, rows: 3922, columns: 256 },
+    });
+  });
+
+  it("M1: hyperlink cells that also hold values are unchanged", async () => {
+    const bytes = await linkRows(50, 20, true);
+    // The reader holds 1,050 cells; the dataset adds no empty field.
+    const r = await importDataset(bytes, { limits: { maxCells: 1100 } });
+    expect(r.data).toHaveLength(20);
+    expect(r.data[0]!["t49"]).toBe(49);
+  });
+
+  it("Low 1: a shared-string cell with an invalid index counts toward maxColumns with and without maxRows", async () => {
+    const bytes = await build({ sheets: [oneRow('<c r="A1"><v>1</v></c><c r="IX1" t="s"><v>0</v></c>')] });
+    const refused = { details: { limit: "maxColumns", value: 258, max: 256, ref: "IX1" } };
+    await expect(read(bytes, { maxRows: 5, limits: { maxColumns: 256 } })).rejects.toMatchObject(refused);
+    await expect(read(bytes, { limits: { maxColumns: 256 } })).rejects.toMatchObject(refused);
+    await expect(read(bytes, { limits: { maxColumns: 258 } })).resolves.toMatchObject({ warnings: [{ code: "INVALID_SHARED_STRING" }] });
+  });
+});
