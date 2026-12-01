@@ -171,6 +171,18 @@ describe("the compiled shifter equals the 2.3.0 shifter", () => {
     expect(resolved).toBeGreaterThan(5_000);
   });
 
+  it("for hand-picked edge tokens", () => {
+    const tokens = ["$1:$2", "1:2", "A1:B", "A:B1", "ABCD:E", "A:BCDE", "AB:CD", "$A:$B", "A12345678", "A1234567", "$$A1", "A$$1", "$A", "A$", "1:", ":1", "A:", "XFE1", "XFD:XFE", "A1(", "A1!", "A1$", "A1.", "A1_", "a:b", "0:0", "9999999:1", "12345678:1", "1:12345678", "$", ":", "A1:B2:C3", "A:B:C", "1:2:3", "R1C1", "Q1:Q", "AAA1", "AAAA1"];
+    for (const t of tokens) {
+      for (const pre of ["", "+", "x", "$", "1"]) {
+        for (const [dr, dc] of [[1, 1], [-1, 0], [0, -1], [5, 3]] as const) {
+          const f = `${pre}${t}+${t}`;
+          expect(shiftFormula(f, dr, dc), `${f} by (${dr}, ${dc})`).toBe(referenceShift(f, dr, dc));
+        }
+      }
+    }
+  });
+
   it.each([
     ["a1+$a$01+A$01", 1, 1, "B2+$A$1+B$1"],
     ["$A$1+A1+A1+$B$2:$C$3", 2, 0, "$A$1+A3+A3+$B$2:$C$3"],

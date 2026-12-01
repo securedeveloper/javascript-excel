@@ -773,37 +773,45 @@ export class SheetParser implements XmlHandler {
         return { text: p.f };
       }
       const master = this.shared.get(p.fSi);
-      if (master && master.formula.length > MAX_SHARED_FORMULA_LENGTH) {
+      // importDataset ("master"): the cell carries the master's text, so no copy is built and the
+      // result is the same as 2.3.0's for every master; only whether it resolves is decided.
+      const masterText = this.opts.sharedFormulaText === "master";
+      if (master && !masterText && master.formula.length > MAX_SHARED_FORMULA_LENGTH) {
         // Longer than Excel allows: not expanded into every cell that shares it (JSE-62).
-        this.ctx.warn(
-          "SHARED_FORMULA_UNRESOLVED",
-          `The shared formula of cell ${p.ref} could not be resolved: its master formula in cell ${master.ref} has ${master.formula.length} characters, more than Excel's limit of ${MAX_SHARED_FORMULA_LENGTH}; only its cached value was read.`,
-          { part: this.part, sheet: this.sheet.name, ref: p.ref },
-        );
+        this.unresolved(p, `: its master formula in cell ${master.ref} has ${master.formula.length} characters, more than Excel's limit of ${MAX_SHARED_FORMULA_LENGTH}`);
         return undefined;
       }
       const dRow = master ? p.row - master.row : 0;
       const dCol = master ? p.col - master.col : 0;
-      const compiled = master && (dRow !== 0 || dCol !== 0) ? (master.compiled ??= compileFormula(master.formula)) : undefined;
+      // In "master" mode only the bounds are scanned (no copy is ever built from them).
+      const compiled = master && (dRow !== 0 || dCol !== 0) ? (master.compiled ??= compileFormula(master.formula, masterText)) : undefined;
       if (!master || (compiled && !canShift(compiled, dRow, dCol))) {
-        this.ctx.warn("SHARED_FORMULA_UNRESOLVED", `The shared formula of cell ${p.ref} could not be resolved; only its cached value was read.`, {
-          part: this.part,
-          sheet: this.sheet.name,
-          ref: p.ref,
-        });
+        this.unresolved(p, "");
         return undefined;
       }
-      if (!compiled || this.opts.sharedFormulaText === "master") return { text: master.formula };
-      // Each shifted formula is cell text: it counts against maxCellTextLength before it is built.
+      if (!compiled || masterText) return { text: master.formula };
+      // Each shifted copy is cell text: one longer than maxCellTextLength is not built, and the
+      // cell keeps its cached value, as for an over-long master (the read goes on, as in 2.3.0).
       const max = this.ctx.limits.maxCellTextLength;
       const text = shiftCompiled(compiled, dRow, dCol, max);
-      if (typeof text === "number") throw cellTextTooLong(max, { ref: p.ref });
+      if (typeof text === "number") {
+        this.unresolved(p, `: shifted, it would have ${text} characters, more than maxCellTextLength (${max})`);
+        return undefined;
+      }
       return { text };
     }
     if (p.fType === "dataTable") return undefined; // what-if data tables: the cached values are the content
     if (p.f === "") return undefined;
     if (p.fType === "array" && p.fRef) return { text: p.f, arrayRef: cleanRange(p.fRef) };
     return { text: p.f };
+  }
+
+  private unresolved(p: PendingCell, why: string): void {
+    this.ctx.warn("SHARED_FORMULA_UNRESOLVED", `The shared formula of cell ${p.ref} could not be resolved${why}; only its cached value was read.`, {
+      part: this.part,
+      sheet: this.sheet.name,
+      ref: p.ref,
+    });
   }
 
   /** Set before parsing; the shared strings table. */

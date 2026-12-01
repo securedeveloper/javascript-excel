@@ -20,10 +20,6 @@
 const MAX_ROW = 1_048_576;
 const MAX_COL = 16_384;
 
-const CELL = /\$?([A-Za-z]{1,3})\$?(\d{1,7})/y;
-const CELL_PARTS = /^(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})$/;
-const COLS = /(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})/y;
-const ROWS = /(\$?)(\d{1,7}):(\$?)(\d{1,7})/y;
 
 export function colNumber(letters: string): number {
   let n = 0;
@@ -41,8 +37,14 @@ export function colLetters(n: number): string {
   return s;
 }
 
-function isWordChar(c: string | undefined): boolean {
-  return c !== undefined && /[A-Za-z0-9_.\\]/.test(c);
+/** A letter or digit, by character code (JSE-62: a regex test per character made long masters slow). */
+function isAlnumCode(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+/** Part of a word: a letter, digit, `_`, `.` or `\\`. */
+function isWordCode(c: number): boolean {
+  return isAlnumCode(c) || c === 95 || c === 46 || c === 92;
 }
 
 /**
@@ -93,8 +95,12 @@ export interface CompiledFormula {
   readonly colMax: number;
 }
 
-/** Scans `formula` once, in time proportional to its length. */
-export function compileFormula(formula: string): CompiledFormula {
+/**
+ * Scans `formula` once, in time proportional to its length. With `boundsOnly`
+ * only the relative bounds are kept (for `canShift`; no text can be built from
+ * the result): what importDataset needs.
+ */
+export function compileFormula(formula: string, boundsOnly: boolean = false): CompiledFormula {
   shiftWork.compiles++;
   shiftWork.compiledChars += formula.length;
   const segs: string[] = [];
@@ -117,25 +123,13 @@ export function compileFormula(formula: string): CompiledFormula {
   let i = 0;
   const n = formula.length;
   while (i < n) {
-    const ch = formula[i]!;
-    // String literal "..." with "" escapes: copied.
-    if (ch === '"') {
+    const code = formula.charCodeAt(i);
+    // String literal "..." with "" escapes, or quoted sheet name 'It''s': copied.
+    if (code === 34 || code === 39) {
       let j = i + 1;
       for (; j < n; j++) {
-        if (formula[j] === '"') {
-          if (formula[j + 1] === '"') j++;
-          else break;
-        }
-      }
-      i = j + 1;
-      continue;
-    }
-    // Quoted sheet name 'It''s': copied.
-    if (ch === "'") {
-      let j = i + 1;
-      for (; j < n; j++) {
-        if (formula[j] === "'") {
-          if (formula[j + 1] === "'") j++;
+        if (formula.charCodeAt(j) === code) {
+          if (formula.charCodeAt(j + 1) === code) j++;
           else break;
         }
       }
@@ -143,23 +137,26 @@ export function compileFormula(formula: string): CompiledFormula {
       continue;
     }
     // Brackets: structured references and external workbook indexes; nesting allowed. Copied.
-    if (ch === "[") {
+    if (code === 91) {
       let depth = 0;
       let j = i;
       for (; j < n; j++) {
-        if (formula[j] === "[") depth++;
-        else if (formula[j] === "]" && --depth === 0) break;
+        const c = formula.charCodeAt(j);
+        if (c === 91) depth++;
+        else if (c === 93 && --depth === 0) break;
       }
       i = j + 1;
       continue;
     }
-    const prev = i > 0 ? formula[i - 1] : undefined;
-    if ((ch === "$" || /[A-Za-z0-9]/.test(ch)) && !isWordChar(prev) && prev !== "$") {
+    const prev = i > 0 ? formula.charCodeAt(i - 1) : -1;
+    if ((code === 36 || isAlnumCode(code)) && !isWordCode(prev) && prev !== 36) {
       const ref = parseRef(formula, i);
       if (ref) {
-        segs.push(formula.slice(segStart, i));
-        refs.push(ref.ref);
         const r = ref.ref;
+        if (!boundsOnly) {
+          segs.push(formula.slice(segStart, i));
+          refs.push(r);
+        }
         if (r.kind === COLS_REF) {
           relCol(r.aAnchor, r.a);
           relCol(r.bAnchor, r.b);
@@ -175,12 +172,13 @@ export function compileFormula(formula: string): CompiledFormula {
       }
       // Not a reference: the whole word is copied.
       let j = i + 1;
-      while (j < n && isWordChar(formula[j])) j++;
+      while (j < n && isWordCode(formula.charCodeAt(j))) j++;
       i = j;
       continue;
     }
     i++;
   }
+  if (boundsOnly) return { source: formula, segs: [], slots: [], uniq: [], literalLength: 0, rowMin, rowMax, colMin, colMax };
   segs.push(formula.slice(segStart));
   // Fold the references without a relative part into the text around them, and share equal ones.
   const outSegs: string[] = [segs[0]!];
@@ -259,34 +257,70 @@ export function shiftFormula(formula: string, dRow: number, dCol: number): strin
   return canShift(c, dRow, dCol) ? (shiftCompiled(c, dRow, dCol) as string) : undefined;
 }
 
+/** Whether a reference may end before `end`: no word character, `(`, `!` or `$` follows. */
+function isEnd(f: string, end: number): boolean {
+  if (end >= f.length) return true;
+  const c = f.charCodeAt(end);
+  return !(isWordCode(c) || c === 40 || c === 33 || c === 36);
+}
+
 /** A reference at `i`, or undefined if there is none. Does not depend on the offset. */
 function parseRef(f: string, i: number): { ref: Ref; end: number } | undefined {
-  const isEnd = (end: number): boolean => {
-    const c = f[end];
-    return c === undefined || !(isWordChar(c) || c === "(" || c === "!" || c === "$");
-  };
-  COLS.lastIndex = i;
-  let m = COLS.exec(f);
-  if (m && isEnd(COLS.lastIndex)) {
-    const a = colNumber(m[2]!);
-    const b = colNumber(m[4]!);
-    if (a > MAX_COL || b > MAX_COL) return undefined;
-    return { ref: { kind: COLS_REF, aAnchor: m[1]!, a, bAnchor: m[3]!, b }, end: COLS.lastIndex };
+  // Hand-written scanners for the three sticky patterns below, tried in this order (JSE-62; a regex
+  // per word made long masters slow). Each matches exactly what its regex matches:
+  //   column range /(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})/y
+  //   row range    /(\$?)(\d{1,7}):(\$?)(\d{1,7})/y
+  //   cell         /\$?([A-Za-z]{1,3})\$?(\d{1,7})/y
+  // Backtracking never helps them: a shorter run of letters or digits is followed by another
+  // letter or digit, which no pattern accepts there, so the longest run (capped) decides.
+  const n = f.length;
+  const aAnchor = f.charCodeAt(i) === 36 ? "$" : "";
+  const p = i + aAnchor.length;
+  const la = run(f, p, isLetterCode, 3);
+  const da = la === 0 ? run(f, p, isDigitCode, 7) : 0;
+  const first = la || da;
+  if (first > 0 && f.charCodeAt(p + first) === 58) {
+    const q = p + first + 1;
+    const bAnchor = q < n && f.charCodeAt(q) === 36 ? "$" : "";
+    const r = q + bAnchor.length;
+    const second = run(f, r, la ? isLetterCode : isDigitCode, la ? 3 : 7);
+    if (second > 0 && isEnd(f, r + second)) {
+      if (la) {
+        const a = colNumber(f.slice(p, p + la));
+        const b = colNumber(f.slice(r, r + second));
+        if (a > MAX_COL || b > MAX_COL) return undefined;
+        return { ref: { kind: COLS_REF, aAnchor, a, bAnchor, b }, end: r + second };
+      }
+      return { ref: { kind: ROWS_REF, aAnchor, a: Number(f.slice(p, p + da)), bAnchor, b: Number(f.slice(r, r + second)) }, end: r + second };
+    }
   }
-  ROWS.lastIndex = i;
-  m = ROWS.exec(f);
-  if (m && isEnd(ROWS.lastIndex)) {
-    return { ref: { kind: ROWS_REF, aAnchor: m[1]!, a: Number(m[2]), bAnchor: m[3]!, b: Number(m[4]) }, end: ROWS.lastIndex };
-  }
-  CELL.lastIndex = i;
-  m = CELL.exec(f);
-  if (m && isEnd(CELL.lastIndex)) {
-    const parts = CELL_PARTS.exec(m[0])!;
-    const col = colNumber(parts[2]!);
-    if (col > MAX_COL) return undefined; // a name such as ABCD1, not a reference
-    return { ref: { kind: CELL_REF, aAnchor: parts[1]!, a: col, bAnchor: parts[3]!, b: Number(parts[4]) }, end: CELL.lastIndex };
+  if (la > 0) {
+    const q = p + la;
+    const bAnchor = f.charCodeAt(q) === 36 ? "$" : "";
+    const r = q + bAnchor.length;
+    const digits = run(f, r, isDigitCode, 7);
+    if (digits > 0 && isEnd(f, r + digits)) {
+      const col = colNumber(f.slice(p, p + la));
+      if (col > MAX_COL) return undefined; // a name such as ABCD1, not a reference
+      return { ref: { kind: CELL_REF, aAnchor, a: col, bAnchor, b: Number(f.slice(r, r + digits)) }, end: r + digits };
+    }
   }
   return undefined;
+}
+
+function isLetterCode(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+function isDigitCode(c: number): boolean {
+  return c >= 48 && c <= 57;
+}
+
+/** Length of the run of `test` characters at `i`, at most `max` (a longer run then fails on the character after: no pattern accepts it there). */
+function run(f: string, i: number, test: (c: number) => boolean, max: number): number {
+  let k = 0;
+  while (k < max && i + k < f.length && test(f.charCodeAt(i + k))) k++;
+  return k;
 }
 
 function shiftPart(anchor: string, value: number, delta: number, max: number): number | undefined {

@@ -2,7 +2,7 @@
 // produce, a master longer than Excel's formula limit is not expanded, and each
 // shifted formula counts against maxCellTextLength.
 import { beforeEach, describe, expect, it } from "vitest";
-import { MAX_SHARED_FORMULA_LENGTH, shiftWork } from "../../src/internal/read/formula";
+import { MAX_SHARED_FORMULA_LENGTH, shiftFormula, shiftWork } from "../../src/internal/read/formula";
 import type { Cell, Sheet } from "../../src/model";
 import { read } from "../../src/read";
 import { build } from "./build";
@@ -86,13 +86,27 @@ describe("each shifted formula counts against maxCellTextLength", () => {
     expect(at(workbook.sheets[0]!, "A10000")!.formula).toBe("A10000+B10000");
   });
 
-  it("one character over is refused as other cell text is, before the text is built", async () => {
-    await expect(read(await file("A10000"), { limits: { maxCellTextLength: 12 } })).rejects.toMatchObject({
-      name: "LimitError",
-      code: "LIMIT_EXCEEDED",
-      details: { limit: "maxCellTextLength", value: 13, max: 12, ref: "A10000" },
-    });
+  it("one character over: the cell keeps its cached value with a warning, nothing is built and the read goes on (2.3.0 read the file)", async () => {
+    const { workbook, warnings } = await read(await file("A10000"), { limits: { maxCellTextLength: 12 } });
+    expect(at(workbook.sheets[0]!, "A10000")).toEqual({ type: "number", value: 2 });
+    expect(at(workbook.sheets[0]!, "A1")!.formula).toBe("A1+B1");
+    expect(warnings).toEqual([
+      {
+        code: "SHARED_FORMULA_UNRESOLVED",
+        message: "The shared formula of cell A10000 could not be resolved: shifted, it would have 13 characters, more than maxCellTextLength (12); only its cached value was read.",
+        part: "xl/worksheets/sheet1.xml",
+        sheet: "Sheet1",
+        ref: "A10000",
+      },
+    ]);
     expect(shiftWork.shiftedChars).toBe(0);
+  });
+
+  it("the master's own text is still refused by the limit, as any cell text", async () => {
+    await expect(read(await file("A10000"), { limits: { maxCellTextLength: 4 } })).rejects.toMatchObject({
+      name: "LimitError",
+      details: { limit: "maxCellTextLength", max: 4, ref: "A1" },
+    });
   });
 
   it("with formulas: false the limit does not apply to text that is not built", async () => {
@@ -134,12 +148,21 @@ describe("the measured slow file: many cells sharing one 999-character formula",
     expect(shiftWork).toEqual({ compiles: 0, compiledChars: 0, shifts: 0, shiftedChars: 0 });
   });
 
-  it("10,000 × 90 cells whose shifted copies grow past maxCellTextLength 1000 are refused at the first one", { timeout: 120_000 }, async () => {
-    // A1+A1+… (999 characters) at A2: the copies in B2…Z2 read B1+B1+… to Z1+Z1+… (999), the one in AA2 AA1+AA1+… (1,332).
+  it("10,000 × 90 cells whose shifted copies grow past maxCellTextLength 1000: those cells keep their cached values", { timeout: 120_000 }, async () => {
+    // A1+A1+… (999 characters) at A2: the copies in rows 2…10, columns A…Z keep 999 characters
+    // (B1+B1+…, A9+A9+…); every other copy gains a digit or a letter per reference (AA1+…, A10+…).
     const bytes = await gridFile(10_000, 90, masterText(999));
-    await expect(read(bytes, { limits: { maxCellTextLength: 1000 } })).rejects.toMatchObject({ details: { limit: "maxCellTextLength", value: 1001, max: 1000, ref: "AA2" } });
-    expect(shiftWork.shifts).toBe(25);
-    expect(shiftWork.shiftedChars).toBe(25 * 999);
+    const { workbook, warnings } = await read(bytes, { limits: { maxCellTextLength: 1000 } });
+    const s = workbook.sheets[0]!;
+    expect(shiftWork.shifts).toBe(9 * 26 - 1);
+    expect(shiftWork.shiftedChars).toBe((9 * 26 - 1) * 999);
+    expect(at(s, "Z10")!.formula).toBe(shiftFormula(masterText(999), 8, 25));
+    expect(at(s, "Z10")!.formula!.length).toBe(999);
+    expect(at(s, "AA2")).toEqual({ type: "number", value: 2 + 27 });
+    expect(at(s, "A11")).toEqual({ type: "number", value: 11 + 1 });
+    const kept = warnings.filter((w) => w.code === "SHARED_FORMULA_UNRESOLVED").length;
+    const dropped = warnings.find((w) => w.code === "WARNINGS_TRUNCATED")?.dropped?.byCode.SHARED_FORMULA_UNRESOLVED ?? 0;
+    expect(kept + dropped).toBe(900_000 - 1 - (9 * 26 - 1));
   });
 });
 

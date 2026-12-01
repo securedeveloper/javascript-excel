@@ -39,12 +39,52 @@ describe("the measured slow files (2.3.0: 1,000 × 100 took 5.4 s and 1.9 GB per
     });
   }
 
-  it("a 1,048,576-character master with 1,000 children imports with the children's cached values", { timeout: 30_000 }, async () => {
+  it("a 1,048,576-character master with 1,000 children imports as in 2.3.0: the children keep the master's formula, no warning", { timeout: 30_000 }, async () => {
     const r = await importDataset(await bigSharedMaster(1_048_576, 1000), { header: false });
     expect(r.data).toHaveLength(1001);
     expect(r.data[1]).toEqual({ A: 2 });
-    expect(r.warnings.filter((w) => w.code === "SHARED_FORMULA_UNRESOLVED")).toHaveLength(1000);
-    expect(shiftWork).toEqual({ compiles: 0, compiledChars: 0, shifts: 0, shiftedChars: 0 });
+    expect(r.warnings).toEqual([]);
+    // The master is scanned once (to know which children's references would leave the sheet); nothing is shifted.
+    expect(shiftWork).toEqual({ compiles: 1, compiledChars: 1_048_576, shifts: 0, shiftedChars: 0 });
+  });
+});
+
+describe("a master longer than 8,192 characters: importDataset gives what 2.3.0 gives", () => {
+  const header = '<row r="1"><c r="A1" t="inlineStr"><is><t>Amount</t></is></c><c r="B1" t="inlineStr"><is><t>T</t></is></c></row>';
+  const long = (prefix: string): string => `${prefix}${"A1+".repeat(2731)}1)`;
+
+  it("a SUBTOTAL totals row whose only formula is a child of the long master is still skipped", async () => {
+    expect(long("SUBTOTAL(109,").length).toBe(8208);
+    const bytes = await build({
+      sheets: [
+        `<sheetData>${header}<row r="2"><c r="A2"><v>1</v></c><c r="B2"><f t="shared" ref="B2:B4" si="0">${long("SUBTOTAL(109,")}</f><v>1</v></c></row>` +
+          '<row r="3"><c r="A3"><v>2</v></c><c r="B3"><v>2</v></c></row><row r="4"><c r="B4"><f t="shared" si="0"/><v>3</v></c></row></sheetData>',
+      ],
+    });
+    const r = await importDataset(bytes);
+    // 2.3.0: totalsRowSkipped true, 2 data rows, range A1:B4, no warning.
+    expect(r.meta.totalsRowSkipped).toBe(true);
+    expect(r.data.map((d) => ({ ...d }))).toEqual([
+      { Amount: 1, T: 1 },
+      { Amount: 2, T: 2 },
+    ]);
+    expect(r.meta.range).toBe("A1:B4");
+    expect(r.warnings).toEqual([]);
+  });
+
+  it("a child without a cached value still counts its row", async () => {
+    const bytes = await build({
+      sheets: [`<sheetData>${header}<row r="2"><c r="A2"><v>1</v></c><c r="B2"><f t="shared" ref="B2:B3" si="0">${long("SUM(")}</f><v>1</v></c></row><row r="3"><c r="B3"><f t="shared" si="0"/></c></row></sheetData>`],
+    });
+    const r = await importDataset(bytes);
+    // 2.3.0: range A1:B3, 2 data rows (the second all null), not a totals row, no warning.
+    expect(r.meta.range).toBe("A1:B3");
+    expect(r.data.map((d) => ({ ...d }))).toEqual([
+      { Amount: 1, T: 1 },
+      { Amount: null, T: null },
+    ]);
+    expect(r.meta.totalsRowSkipped).toBe(false);
+    expect(r.warnings).toEqual([]);
   });
 });
 
