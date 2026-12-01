@@ -8,7 +8,8 @@ import { readCsv } from "../../csv";
 import { toDatasetDetailed, type DetailedDataset } from "../../dataset";
 import { FormatError, LimitError, ValidationError } from "../../errors";
 import type { CellInput, Sheet } from "../../model";
-import { detectFormat, read, readSheetNames, type ReadLimits, type SheetInfo } from "../../read";
+import { detectFormat, readSheetNames, type ReadLimits, type SheetInfo } from "../../read";
+import { readImpl } from "../read/reader";
 import type { AbortSignalLike } from "../../signal";
 import type { ExcelWarning } from "../../warnings";
 import { DEFAULT_MAX_FIELD_BYTES } from "../csv/parse";
@@ -283,7 +284,10 @@ export async function importDataset(input: string | BinaryInput, options: Import
         details: { sheet: want, sheets: sheets.map((s) => s.name) },
       });
     }
-    const { workbook } = await read(bytes!, {
+    // The dataset uses cell values. Formulas matter only as "this cell has one" and, in the
+    // last row, as SUBTOTAL(...) for skipTotals: 'auto'; both are the same for a shared
+    // formula's master text as for its shifted copy, so shared formulas are not shifted (JSE-62).
+    const { workbook } = await readImpl(bytes!, {
       sheets: [info.index],
       styles: false,
       richText: "plain",
@@ -298,7 +302,7 @@ export async function importDataset(input: string | BinaryInput, options: Import
         if (w.code === "ROWS_TRUNCATED") truncatedRead = true;
         warn(w);
       },
-    });
+    }, { sharedFormulaText: "master" });
     sheet = workbook.sheets[info.index] as Sheet<CellInput>;
     meta.sheet = { name: info.name, index: info.index };
     meta.sheets = sheets;
