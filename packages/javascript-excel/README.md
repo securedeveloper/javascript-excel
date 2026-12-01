@@ -153,6 +153,8 @@ const { columns, data, issues, meta } = await importDataset(file, {
 console.log(meta.header, columns.map((c) => `${c.key}: ${c.type}`), data.length, issues);
 ```
 
+A field typed `'day'` (in `types` or the schema) holds a calendar day: a date-time such as `31.10.2026 08:15` becomes 00:00 of 2026-10-31 in `dateZone`, and `toCsv` writes it as `2026-10-31`. `'date'` keeps the time of day.
+
 ## In a Web Worker
 
 <!-- example: examples/snippets/src/worker.ts -->

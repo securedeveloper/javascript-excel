@@ -8,7 +8,12 @@ import type { ImportLocale } from "./header";
 import { dateFromParts, dateParts, parseBoolean, parseDate, parseNumber, type DateOrder } from "./parse";
 import { parseIsoDate } from "../csv/infer";
 
-export type ColumnType = "string" | "number" | "boolean" | "date" | "datetime" | "mixed" | "empty";
+/**
+ * A column's type. `'day'` is never inferred: forced (by `types` or a schema
+ * field), it converts like `'date'` and then drops the time of day, giving
+ * 00:00 of the calendar day in `dateZone` (docs/api.md §5.6, "Type rules").
+ */
+export type ColumnType = "string" | "number" | "boolean" | "date" | "datetime" | "day" | "mixed" | "empty";
 
 export interface DatasetLike {
   columns: ReadonlyArray<{ key: string; title: string; letter?: string | undefined }>;
@@ -62,6 +67,14 @@ function hasTime(d: Date, zone: "local" | "utc"): boolean {
   return zone === "utc"
     ? d.getUTCHours() !== 0 || d.getUTCMinutes() !== 0 || d.getUTCSeconds() !== 0 || d.getUTCMilliseconds() !== 0
     : d.getHours() !== 0 || d.getMinutes() !== 0 || d.getSeconds() !== 0 || d.getMilliseconds() !== 0;
+}
+
+/** 00:00 of `d`'s calendar day in `zone`. Setters, not the Date constructor, so years 0–99 stay themselves. */
+function startOfDay(d: Date, zone: "local" | "utc"): Date {
+  const out = new Date(d.getTime());
+  if (zone === "utc") out.setUTCHours(0, 0, 0, 0);
+  else out.setHours(0, 0, 0, 0);
+  return out;
 }
 
 function textOf(v: unknown): string | undefined {
@@ -195,11 +208,16 @@ function convert(v: unknown, col: InferredColumn, locale: ImportLocale, zone: "l
       return b === undefined ? { ok: false } : { ok: true, value: b };
     }
     case "date":
-    case "datetime": {
-      if (v instanceof Date) return { ok: true, value: v };
-      const order = col.dateOrder ?? (locale.dateOrder && locale.dateOrder !== "auto" ? locale.dateOrder : undefined);
-      const d = t === undefined ? undefined : order ? textToDate(t, order, zone) : parseDate(t, { zone });
-      return d === undefined ? { ok: false } : { ok: true, value: d };
+    case "datetime":
+    case "day": {
+      let d: Date | undefined;
+      if (v instanceof Date) d = v;
+      else if (t !== undefined) {
+        const order = col.dateOrder ?? (locale.dateOrder && locale.dateOrder !== "auto" ? locale.dateOrder : undefined);
+        d = order ? textToDate(t, order, zone) : parseDate(t, { zone });
+      }
+      if (d === undefined) return { ok: false };
+      return { ok: true, value: col.type === "day" ? startOfDay(d, zone) : d };
     }
     default:
       return { ok: true, value: v };
