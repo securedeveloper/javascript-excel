@@ -12,7 +12,8 @@ import { parseIsoDate } from "../csv/infer";
 /**
  * A column's type. `'day'` is never inferred: forced (by `types` or a schema
  * field), it converts like `'date'` and then drops the time of day, giving
- * 00:00 of the calendar day in `dateZone` (docs/api.md §5.6, "Type rules").
+ * 00:00 of the calendar day in `dateZone`; for ISO text with an offset, the
+ * day written (docs/api.md §5.6, "Type rules").
  */
 export type ColumnType = "string" | "number" | "boolean" | "date" | "datetime" | "day" | "mixed" | "empty";
 
@@ -88,6 +89,24 @@ function isExcelDayZero(d: Date, zone: "local" | "utc"): boolean {
   return zone === "utc"
     ? d.getUTCFullYear() === 1899 && d.getUTCMonth() === 11 && d.getUTCDate() === 31
     : d.getFullYear() === 1899 && d.getMonth() === 11 && d.getDate() === 31;
+}
+
+/**
+ * For 'day' (JSE-69): ISO text with an explicit offset or `Z` names its day in
+ * its date part, so that day, at 00:00 in `zone`; the offset does not move it.
+ * Undefined for anything else, including text the ISO parser refuses (an
+ * invalid date, time or offset), which then goes the usual way.
+ */
+function isoDayAsWritten(text: string, zone: "local" | "utc"): Date | undefined {
+  const s = text.trim();
+  if (s.length <= 16 || s.charCodeAt(4) !== 45 || parseIsoDate(s, zone) === undefined) return undefined;
+  // The parser accepted it, so after the date and the separator there is a time
+  // (digits, ':' and '.') and then, at most, an offset: Z, + or - starts it.
+  for (let i = 11; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 90 || c === 43 || c === 45) return parseIsoDate(s.slice(0, 10), zone); // Z + -
+  }
+  return undefined;
 }
 
 function textOf(v: unknown): string | undefined {
@@ -232,8 +251,12 @@ function convert(v: unknown, col: InferredColumn, locale: ImportLocale, zone: "l
       let d: Date | undefined;
       if (v instanceof Date) d = v;
       else if (t !== undefined) {
-        const order = col.dateOrder ?? (locale.dateOrder && locale.dateOrder !== "auto" ? locale.dateOrder : undefined);
-        d = order ? textToDate(t, order, zone, locale.twoDigitYearPivot) : parseDate(t, { zone });
+        // 'day': ISO text with an offset is the day as written, not the day of the instant in dateZone (JSE-69).
+        if (col.type === "day") d = isoDayAsWritten(t, zone);
+        if (d === undefined) {
+          const order = col.dateOrder ?? (locale.dateOrder && locale.dateOrder !== "auto" ? locale.dateOrder : undefined);
+          d = order ? textToDate(t, order, zone, locale.twoDigitYearPivot) : parseDate(t, { zone });
+        }
       }
       if (d === undefined) return { ok: false };
       if (col.type !== "day") return { ok: true, value: d };
