@@ -5,6 +5,7 @@
 
 import { FormatError, LimitError } from "../../errors";
 import type { ExcelPartKind, ExcelWarning, ExcelWarningCode } from "../../warnings";
+import { excerpt } from "../excerpt";
 import { WarningCap } from "../warning-cap";
 import { throwIfAborted, type SignalLike } from "../zip/bytes";
 import type { ZipEntryInfo, ZipReader } from "../zip/read";
@@ -19,6 +20,7 @@ export interface ReaderLimits {
   maxItems: number;
   maxCells: number;
   maxSharedStrings: number;
+  maxCellTextLength: number;
   maxWarnings: number;
 }
 
@@ -185,11 +187,11 @@ export class ReadContext {
 
 export function withPart(err: unknown, part: string): unknown {
   if (err instanceof FormatError && (err.code === "XML_MALFORMED" || err.code === "XML_DTD_FORBIDDEN") && !err.details?.["part"]) {
-    return new FormatError(err.code, `${part}: ${err.message}`, { details: { ...err.details, part }, cause: err });
+    return new FormatError(err.code, `${excerpt(part)}: ${err.message}`, { details: { ...err.details, part }, cause: err });
   }
   const limit = err instanceof LimitError ? err.details?.["limit"] : undefined;
-  if (err instanceof LimitError && (limit === "maxXmlDepth" || limit === "maxXmlTokenLength") && !err.details?.["part"]) {
-    return new LimitError(err.code, `${part}: ${err.message}`, { details: { ...err.details, part }, cause: err });
+  if (err instanceof LimitError && (limit === "maxXmlDepth" || limit === "maxXmlTokenLength" || limit === "maxCellTextLength") && !err.details?.["part"]) {
+    return new LimitError(err.code, `${excerpt(part)}: ${err.message}`, { details: { ...err.details, part }, cause: err });
   }
   return err;
 }

@@ -121,6 +121,18 @@ describe("worker client over a MessageChannel", () => {
     await expect(client.importDataset(bytes, { sheet: "nope" })).rejects.toMatchObject({ code: "SHEET_NOT_FOUND" });
   });
 
+  it("maxCellTextLength and maxIssues cross the boundary (JSE-58)", async () => {
+    const { build } = await import("../read/build");
+    const { client } = pair();
+    const bytes = await build({ sheets: ['<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="A2" t="s"><v>1</v></c></row></sheetData>'], sharedStrings: ["n", "abcdef"] });
+    await expect(client.read(bytes, { limits: { maxCellTextLength: 5 } })).rejects.toMatchObject({ name: "LimitError", code: "LIMIT_EXCEEDED", details: { limit: "maxCellTextLength", max: 5 } });
+    await expect(client.parseCsv("abcdef", { maxCellTextLength: 5 })).rejects.toMatchObject({ details: { limit: "maxCellTextLength", max: 5 } });
+    await expect(client.importDataset(bytes, { limits: { maxCellTextLength: 5 } })).rejects.toMatchObject({ details: { limit: "maxCellTextLength" } });
+    const r = await client.importDataset("n\nx\ny\nz", { types: { n: "number" }, maxIssues: 1 });
+    expect(r.issues).toHaveLength(1);
+    expect(r.meta.droppedIssues).toEqual({ total: 2, byCode: { TYPE: 2 } });
+  });
+
   it("progress crosses the boundary, monotonic and ending at 1", { timeout: 60_000 }, async () => {
     const { client } = pair();
     const ratios: number[] = [];

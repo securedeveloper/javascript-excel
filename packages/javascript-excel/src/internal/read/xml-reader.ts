@@ -22,6 +22,7 @@
  */
 
 import { FormatError, LimitError } from "../../errors";
+import { excerpt } from "../excerpt";
 import { DEFAULT_LIMITS } from "./limits";
 
 /** Attributes of one start tag. Names are never used as object keys. */
@@ -179,9 +180,9 @@ export class XmlTokenizer implements XmlControl {
     if (this.wait !== Wait.None) this.unsuspend();
     this.pump(true);
     // Skip mode keeps nothing between chunks, so an end tag that never came is reported here.
-    if (this.skipTag !== undefined) throw malformed(`Element <${this.skipTag.slice(2)}> is not closed.`);
+    if (this.skipTag !== undefined) throw malformed(`Element <${excerpt(this.skipTag.slice(2))}> is not closed.`);
     if (this.buf.trim() !== "") throw malformed("Unexpected end of XML data.");
-    if (this.stack.length > 0) throw malformed(`Element <${this.stack.at(-1)!}> is not closed.`);
+    if (this.stack.length > 0) throw malformed(`Element <${excerpt(this.stack.at(-1)!)}> is not closed.`);
     if (!this.rootSeen) throw malformed("XML part has no root element.");
   }
 
@@ -260,7 +261,7 @@ export class XmlTokenizer implements XmlControl {
         const tag = this.skipTag;
         const end = this.skipTo(buf, i);
         if (end === -1) {
-          if (final) throw malformed(`Element <${tag.slice(2)}> is not closed.`);
+          if (final) throw malformed(`Element <${excerpt(tag.slice(2))}> is not closed.`);
           // Nothing is kept: skipMatched says how much of the end tag the input ends with.
           i = len;
           break;
@@ -337,7 +338,7 @@ export class XmlTokenizer implements XmlControl {
         const qname = buf.slice(i + 2, e).trim();
         const open = this.stack.pop();
         if (open === undefined || open !== qname) {
-          throw malformed(open === undefined ? `Unexpected end tag </${qname}>.` : `End tag </${qname}> does not match <${open}>.`);
+          throw malformed(open === undefined ? `Unexpected end tag </${excerpt(qname)}>.` : `End tag </${excerpt(qname)}> does not match <${excerpt(open)}>.`);
         }
         if (this.stack.length === 0) this.rootClosed = true;
         this.handler.close(localName(qname));
@@ -433,15 +434,15 @@ export class XmlTokenizer implements XmlControl {
       while (p < stop && buf.charCodeAt(p) !== 61 /* = */ && !isSpace(buf.charCodeAt(p))) p++;
       const aname = buf.slice(nameStart, p);
       while (p < stop && isSpace(buf.charCodeAt(p))) p++;
-      if (buf.charCodeAt(p) !== 61 || aname.length === 0) throw malformed(`Malformed attribute in <${qname}>.`);
+      if (buf.charCodeAt(p) !== 61 || aname.length === 0) throw malformed(`Malformed attribute in <${excerpt(qname)}>.`);
       p++;
       while (p < stop && isSpace(buf.charCodeAt(p))) p++;
       const q = buf.charCodeAt(p);
-      if (q !== 34 && q !== 39) throw malformed(`Unquoted attribute value in <${qname}>.`);
+      if (q !== 34 && q !== 39) throw malformed(`Unquoted attribute value in <${excerpt(qname)}>.`);
       const close = buf.indexOf(q === 34 ? '"' : "'", p + 1);
-      if (close === -1 || close >= stop) throw malformed(`Unterminated attribute value in <${qname}>.`);
+      if (close === -1 || close >= stop) throw malformed(`Unterminated attribute value in <${excerpt(qname)}>.`);
       const raw = buf.slice(p + 1, close);
-      if (raw.indexOf("<") !== -1) throw malformed(`'<' in an attribute value of <${qname}>.`);
+      if (raw.indexOf("<") !== -1) throw malformed(`'<' in an attribute value of <${excerpt(qname)}>.`);
       items.push(aname, normaliseAttr(raw));
       p = close + 1;
     }

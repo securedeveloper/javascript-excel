@@ -3,6 +3,7 @@
  * (docs/api.md §5.6, "Type rules"). All-or-nothing per column.
  */
 
+import { quoted } from "../excerpt";
 import { isoDate } from "../iso-date";
 import type { ImportLocale } from "./header";
 import { dateFromParts, dateParts, parseBoolean, parseDate, parseNumber, type DateOrder } from "./parse";
@@ -207,9 +208,24 @@ function convert(v: unknown, col: InferredColumn, locale: ImportLocale, zone: "l
 }
 
 export function coerceColumns(dataset: DatasetLike, types: Record<string, ColumnType | InferredColumn>, options: TypeOptions = {}): CoerceResult {
+  const issues: ImportIssue[] = [];
+  const data = coerceInto(dataset, types, options, (issue) => issues.push(issue));
+  return { data, issues };
+}
+
+/**
+ * @internal coerceColumns, handing each issue to `onIssue` with the index of
+ * its data row instead of collecting them, so importDataset can bound the
+ * list while it is built (JSE-58).
+ */
+export function coerceInto(
+  dataset: DatasetLike,
+  types: Record<string, ColumnType | InferredColumn>,
+  options: TypeOptions,
+  onIssue: (issue: ImportIssue, index: number) => void,
+): Array<Record<string, unknown>> {
   const locale = options.locale ?? {};
   const zone = options.dateZone ?? "local";
-  const issues: ImportIssue[] = [];
   const plan = dataset.columns
     .map((c) => {
       const t = Object.hasOwn(types, c.key) ? types[c.key] : undefined;
@@ -217,7 +233,7 @@ export function coerceColumns(dataset: DatasetLike, types: Record<string, Column
       return { column: c, spec: typeof t === "string" ? { key: c.key, type: t } : t };
     })
     .filter((x): x is { column: DatasetLike["columns"][number]; spec: InferredColumn } => x !== undefined);
-  const data = dataset.data.map((row, i) => {
+  return dataset.data.map((row, i) => {
     const out = Object.create(null) as Record<string, unknown>;
     for (const k of Object.keys(row)) out[k] = row[k];
     for (const { column, spec } of plan) {
@@ -226,18 +242,21 @@ export function coerceColumns(dataset: DatasetLike, types: Record<string, Column
       else {
         const rowNumber = dataset.rowNumbers?.[i] ?? i + 2;
         out[column.key] = null;
-        issues.push({
-          row: rowNumber,
-          field: column.key,
-          column: column.key,
-          ...(column.letter ? { ref: `${column.letter}${rowNumber}` } : {}),
-          code: "TYPE",
-          message: `${column.letter ? `${column.letter}${rowNumber}` : `Row ${rowNumber}`}: ${JSON.stringify(String(textOf(row[column.key]) ?? row[column.key]))} is not a ${spec.type}.`,
-          severity: "error",
-        });
+        onIssue(
+          {
+            row: rowNumber,
+            field: column.key,
+            column: column.key,
+            ...(column.letter ? { ref: `${column.letter}${rowNumber}` } : {}),
+            code: "TYPE",
+            // An excerpt of the value, never all of it (JSE-58).
+            message: `${column.letter ? `${column.letter}${rowNumber}` : `Row ${rowNumber}`}: ${quoted(String(textOf(row[column.key]) ?? row[column.key]))} is not a ${spec.type}.`,
+            severity: "error",
+          },
+          i,
+        );
       }
     }
     return out;
   });
-  return { data, issues };
 }

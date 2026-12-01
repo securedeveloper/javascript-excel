@@ -5,7 +5,7 @@
  */
 
 export { importDataset } from "./internal/import/pipeline";
-export type { ImportDatasetOptions, ImportDatasetResult, ImportMeta, ImportProgress } from "./internal/import/pipeline";
+export type { DroppedIssues, ImportDatasetOptions, ImportDatasetResult, ImportMeta, ImportProgress } from "./internal/import/pipeline";
 export { detectHeader } from "./internal/import/header";
 export type { DetectHeaderOptions, HeaderDetection, ImportLocale } from "./internal/import/header";
 export { coerceColumns, inferColumnTypes } from "./internal/import/types";
