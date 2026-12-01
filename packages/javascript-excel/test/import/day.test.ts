@@ -327,7 +327,7 @@ describe("ISO text with an offset: 'day' is the day as written (JSE-69)", () => 
     }
   });
 
-  for (const tz of ["UTC", "Pacific/Kiritimati", "Pacific/Pago_Pago", "Europe/Berlin", "America/New_York"]) {
+  for (const tz of ["UTC", "Pacific/Kiritimati", "Pacific/Pago_Pago", "Europe/Berlin", "America/New_York", "America/Santiago", "Europe/Vienna"]) {
     it(`every accepted offset form gives 00:00 of the written day in dateZone, process zone ${tz}`, () => {
       inZone(tz, () => {
         for (const zone of ["local", "utc"] as const) {
@@ -430,7 +430,7 @@ describe("ISO text with an offset: 'day' is the day as written (JSE-69)", () => 
     });
   });
 
-  for (const tz of ["Pacific/Kiritimati", "Pacific/Pago_Pago", "Europe/Berlin", "America/New_York"]) {
+  for (const tz of ["Pacific/Kiritimati", "Pacific/Pago_Pago", "Europe/Berlin", "America/New_York", "America/Santiago", "Europe/Vienna"]) {
     it(`CSV fields and xlsx text cells with offsets, both dateZone settings, process zone ${tz}`, async () => {
       await inZone(tz, async () => {
         const texts = [...measured.map(([t]) => t), "2026-10-31T00:00:00Z", "2026-10-31T00:00:00.123+0530"];
