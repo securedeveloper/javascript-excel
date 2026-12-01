@@ -166,7 +166,8 @@ export class StylesParser {
 
   /**
    * @param charge Counts each record kept (number format, xf, font, fill, border,
-   *   gradient stop, indexed colour) against the read's maxCells budget (JSE-52).
+   *   gradient stop, indexed colour) against the read's maxItems budget (JSE-52). With `styles: false`
+   *   fonts, fills, gradient stops and borders are not kept and not counted.
    */
   constructor(
     private readonly full: boolean,
@@ -349,7 +350,7 @@ export class StylesParser {
     let out: Fill | undefined;
     if (f?.gradient) out = f.gradient;
     else if (f?.pattern && f.pattern.pattern !== "none") out = f.pattern;
-    this.charge(1);
+    if (this.full) this.charge(1); // with styles: false nothing of a fill is kept
     this.fills.push(out);
     this.fill = undefined;
   }

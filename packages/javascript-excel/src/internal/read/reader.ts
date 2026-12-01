@@ -168,7 +168,7 @@ interface ListedSheet {
  * entry. `other` is called, in book order, for each entry whose relationship
  * is not a worksheet (chart, dialog and macro sheets).
  */
-async function worksheetsOf(ctx: ReadContext, sheets: SheetEntry[], rels: Relationship[], other?: (rel: Relationship) => void): Promise<ListedSheet[]> {
+export async function worksheetsOf(ctx: ReadContext, sheets: SheetEntry[], rels: Relationship[], other?: (rel: Relationship) => void): Promise<ListedSheet[]> {
   const byId = new Map<string, Relationship>();
   for (let i = 0; i < rels.length; i++) {
     if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
@@ -188,6 +188,24 @@ async function worksheetsOf(ctx: ReadContext, sheets: SheetEntry[], rels: Relati
     out.push({ entry, rel, bookIndex });
   }
   return out;
+}
+
+/**
+ * One UNSUPPORTED_PART warning per kind of part the model does not represent
+ * (`seen` holds the kinds already reported). Consults the signal every 4,096
+ * relationships (JSE-52).
+ */
+export function warnUnsupportedParts(ctx: Pick<ReadContext, "checkAbort" | "warn">, rels: Relationship[], part: string, seen: Set<string>): void {
+  for (let i = 0; i < rels.length; i++) {
+    if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
+    const r = rels[i]!;
+    const kind = r.kind as ExcelPartKind;
+    const what = UNSUPPORTED.get(kind);
+    if (what && !seen.has(r.kind)) {
+      seen.add(r.kind);
+      ctx.warn("UNSUPPORTED_PART", `The workbook contains ${what}, which are not read.`, { part: r.external ? part : r.target, partKind: kind });
+    }
+  }
 }
 
 /** Internal options, not part of the public API yet. */
@@ -227,18 +245,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   const wbp = await parseWorkbook(pkg, workbookPart);
   const wbRels = await pkg.rels(workbookPart);
   const seen = new Set<string>();
-  const warnUnsupported = (rels: Relationship[], part: string): void => {
-    for (let i = 0; i < rels.length; i++) {
-      if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
-      const r = rels[i]!;
-      const kind = r.kind as ExcelPartKind;
-      const what = UNSUPPORTED.get(kind);
-      if (what && !seen.has(r.kind)) {
-        seen.add(r.kind);
-        ctx.warn("UNSUPPORTED_PART", `The workbook contains ${what}, which are not read.`, { part: r.external ? part : r.target, partKind: kind });
-      }
-    }
-  };
+  const warnUnsupported = (rels: Relationship[], part: string): void => warnUnsupportedParts(ctx, rels, part, seen);
   if (format.macros) {
     seen.add("vbaProject");
     ctx.warn("UNSUPPORTED_PART", `The workbook is a ${format.label}; its VBA macros are not read or run.`, { part: workbookPart, partKind: "vbaProject" });
@@ -282,7 +289,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
     if (!entry) ctx.warn("MISSING_PART", `The shared strings part ${sstRel.target} is missing; cells that use it are empty.`, { part: sstRel.target, partKind: "sharedStrings" });
     else if (deferred) sstEntry = entry;
     else {
-      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings);
+      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings, Infinity, (n) => ctx.charge(n));
       await ctx.parse(entry, sp);
       sst = sp.strings;
     }
@@ -342,7 +349,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   if (sstEntry && deferred && deferred.cells.length === 0) ctx.consumed.add(sstEntry.name);
   if (deferred && deferred.cells.length > 0) {
     if (sstEntry) {
-      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings, deferred.maxIndex + 1);
+      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings, deferred.maxIndex + 1, (n) => ctx.charge(n));
       await ctx.parse(sstEntry, sp);
       sst = sp.strings;
     }

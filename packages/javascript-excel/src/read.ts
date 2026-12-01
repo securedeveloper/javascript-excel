@@ -139,22 +139,32 @@ export interface ReadLimits {
    * `readSheetNames` applies it too. Default 10,000 (`DEFAULT_READ_LIMITS`).
    * It bounds the sheet list and the bookkeeping per entry. It does not bound
    * memory on its own: several entries can name the same part, which is then
-   * read once per entry, so what each sheet builds is counted against
-   * `maxCells`. On a `LimitError`, `details.value` is `max + 1` and
+   * read once per entry; memory is bounded by `maxCells`, `maxItems` and
+   * `maxTotalBytes`, which count what every sheet builds and every read of a
+   * part. On a `LimitError`, `details.value` is `max + 1` and
    * `details.part` names the workbook part.
    *
    * Optional only so that a complete `ReadLimits` object written for 2.0 or
    * 2.1 still compiles; when it is left out the default applies.
    */
   maxSheets?: number;
-  /**
-   * Cells of all sheets together, plus the other items the reader builds
-   * (since 2.2): one per column object of a `<col>` range, row-property object
-   * of a row, merge, hyperlink, selection, defined name, style record (number
-   * format, font, fill, gradient stop, border, cell format, indexed colour)
-   * and custom document property.
-   */
+  /** All sheets together. */
   maxCells: number;
+  /**
+   * Items other than cells that a read builds, all sheets together (added in
+   * 2.2): one per column object of a `<col>` range, row-property object,
+   * merge, hyperlink (with the empty cell it may create), selection, defined
+   * name, kept style record (number format, cell format, indexed colour, and
+   * with `styles` on: font, fill, gradient stop, border), custom document
+   * property, and rich-text run after the first of a string. Each is counted
+   * before it is built. `readSheetNames` counts defined names. Default
+   * 10,000,000 (`DEFAULT_READ_LIMITS`). On a `LimitError`, `details.value` is
+   * `max + 1`.
+   *
+   * Optional only so that a complete `ReadLimits` object written for 2.0 or
+   * 2.1 still compiles; when it is left out the default applies.
+   */
+  maxItems?: number;
   maxSharedStrings: number;
   /**
    * Warnings kept before the cap applies. Past it, informational warnings are dropped and

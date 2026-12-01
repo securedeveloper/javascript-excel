@@ -16,6 +16,7 @@ export interface ReaderLimits {
   maxXmlDepth: number;
   maxXmlTokenLength: number;
   maxSheets: number;
+  maxItems: number;
   maxCells: number;
   maxSharedStrings: number;
   maxWarnings: number;
@@ -41,6 +42,8 @@ export class ReadContext {
   /** Names of the parts read so far (for keeping the others, see InternalReadOptions). */
   readonly consumed: Set<string> = new Set();
   cells = 0;
+  /** Items other than cells built so far (maxItems). */
+  items = 0;
 
   constructor(
     readonly zip: ZipReader,
@@ -89,15 +92,19 @@ export class ReadContext {
   /**
    * Counts `n` items the reader builds besides cells (column and row property
    * objects, merges, hyperlinks, selections, defined names, style records,
-   * custom properties) against maxCells, before they are built (JSE-52). A
-   * workbook can list one small part under many sheet entries, or one `<col>`
-   * can stand for 16,384 column objects, so these are budgeted like cells.
+   * custom properties, rich-text runs after the first of a string) against
+   * maxItems, before they are built (JSE-52). A workbook can list one small
+   * part under many sheet entries, or one `<col>` can stand for 16,384 column
+   * objects, so these need a budget; maxCells keeps counting cells only, as in
+   * 2.1. `details.value` is `max + 1` ("more than max"), also when a batch
+   * (a sheet's column objects) jumps past the limit.
    */
   charge(n: number): void {
-    this.cells += n;
-    if (this.cells > this.limits.maxCells) {
-      throw new LimitError("LIMIT_EXCEEDED", `The workbook has more than maxCells (${this.limits.maxCells}) cells and other items (column and row properties, merges, hyperlinks, defined names, styles).`, {
-        details: { limit: "maxCells", value: this.cells, max: this.limits.maxCells },
+    this.items += n;
+    if (this.items > this.limits.maxItems) {
+      const max = this.limits.maxItems;
+      throw new LimitError("LIMIT_EXCEEDED", `The workbook builds more than maxItems (${max}) items besides cells (column and row properties, merges, hyperlinks, defined names, styles, rich-text runs).`, {
+        details: { limit: "maxItems", value: max + 1, max },
       });
     }
   }

@@ -13,6 +13,7 @@ export const DEFAULT_LIMITS: Readonly<Required<ReadLimits>> = Object.freeze({
   maxXmlTokenLength: 16 * 1024 * 1024,
   maxSheets: 10_000,
   maxCells: 10_000_000,
+  maxItems: 10_000_000,
   maxSharedStrings: 5_000_000,
   maxWarnings: 1000,
 });

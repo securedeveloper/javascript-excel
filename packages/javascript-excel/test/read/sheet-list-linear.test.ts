@@ -2,13 +2,16 @@
 // refused past maxSheets, and the abort signal is consulted throughout.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PARSE_SLICE, type ReadContext } from "../../src/internal/read/context";
-import { MAX_COLS, MAX_ROWS, SheetParser } from "../../src/internal/read/sheet";
+import type { Relationship } from "../../src/internal/read/opc";
+import { warnUnsupportedParts, worksheetsOf } from "../../src/internal/read/reader";
+import { DeferredStrings, MAX_COLS, MAX_ROWS, SheetParser } from "../../src/internal/read/sheet";
 import { EMPTY_STYLES } from "../../src/internal/read/styles";
 import { SHEET_ABORT_INTERVAL, WorkbookParser } from "../../src/internal/read/workbook";
 import { XmlTokenizer } from "../../src/internal/read/xml-reader";
+import { openZip } from "../../src/internal/zip/read";
 import { writeZip } from "../../src/internal/zip/write";
 import { DEFAULT_READ_LIMITS, read, readSheetNames, type Progress } from "../../src/read";
-import { build, NS } from "./build";
+import { build, NS, numFmtStyles } from "./build";
 
 const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -516,17 +519,17 @@ describe("the count-based abort checks do not depend on chunk sizes or elapsed t
   });
 });
 
-// ----------------------------------------------------------- maxCells budget
+// ----------------------------------------------------------- maxItems budget
 
-describe("items the reader builds besides cells count against maxCells (JSE-52)", () => {
-  /** Exactly `n` charged items: maxCells n reads, n - 1 throws LimitError maxCells. */
+describe("items the reader builds besides cells count against maxItems (JSE-52)", () => {
+  /** Exactly `n` charged items: maxItems n reads, n - 1 throws LimitError maxItems; maxCells is not involved. */
   async function expectCharged(label: string, bytes: Uint8Array, n: number, check?: (r: Awaited<ReturnType<typeof read>>) => void): Promise<void> {
-    const r = await read(bytes, { limits: { maxCells: n } });
+    const r = await read(bytes, { limits: { maxItems: n } });
     check?.(r);
-    await expect(read(bytes, { limits: { maxCells: n - 1 } }), label).rejects.toMatchObject({
+    await expect(read(bytes, { limits: { maxItems: n - 1 } }), label).rejects.toMatchObject({
       name: "LimitError",
       code: "LIMIT_EXCEEDED",
-      details: { limit: "maxCells", max: n - 1, value: n },
+      details: { limit: "maxItems", max: n - 1, value: n },
     });
   }
   const empty = "<sheetData/>";
@@ -534,6 +537,16 @@ describe("items the reader builds besides cells count against maxCells (JSE-52)"
   it("column definitions: one per column object", async () => {
     const bytes = await build({ sheets: [`<cols><col min="3" max="102" width="9" customWidth="1"/></cols>${empty}`] });
     await expectCharged("cols", bytes, 100, (r) => expect(r.workbook.sheets[0]!.colProps!.filter(Boolean)).toHaveLength(100));
+  });
+
+  it("column definitions: overlapping ranges count each column object once", async () => {
+    // Columns 1-100, then 51-150 over them, then 120-130 again: 150 column objects.
+    const cols = '<col min="1" max="100" width="9" customWidth="1"/><col min="51" max="150" width="12" customWidth="1"/><col min="120" max="130" width="3" customWidth="1"/>';
+    await expectCharged("overlapping cols", await build({ sheets: [`<cols>${cols}</cols>${empty}`] }), 150, (r) => expect(r.workbook.sheets[0]!.colProps!.filter(Boolean)).toHaveLength(150));
+    // Within a batch each column is written once; across batches (more than 16,384 <col> elements)
+    // a column written again by a later batch is still one column object.
+    const many = '<col min="1" max="2" width="9" customWidth="1"/>'.repeat(16_385);
+    await expectCharged("cols across batches", await build({ sheets: [`<cols>${many}</cols>${empty}`] }), 2);
   });
 
   it("row properties of rows without cells: one per row", async () => {
@@ -548,11 +561,13 @@ describe("items the reader builds besides cells count against maxCells (JSE-52)"
     await expectCharged("merges", await build({ sheets: [`${empty}<mergeCells>${m}</mergeCells>`] }), 30, (r) => expect(r.workbook.sheets[0]!.merges).toHaveLength(30));
   });
 
-  it("hyperlinks: one each, including the empty cell a hyperlink creates (100 links with maxCells 10 used to give 100 cells)", async () => {
+  it("hyperlinks: one each, including the empty cell a hyperlink creates (not a cell for maxCells, as in 2.1.0)", async () => {
     const h = Array.from({ length: 100 }, (_, i) => `<hyperlink ref="A${i + 1}" location="'S'!A1"/>`).join("");
     const bytes = await build({ sheets: [`${empty}<hyperlinks>${h}</hyperlinks>`] });
     await expectCharged("hyperlinks", bytes, 100, (r) => expect(r.workbook.sheets[0]!.rows.filter(Boolean)).toHaveLength(100));
-    await expect(read(bytes, { limits: { maxCells: 10 } })).rejects.toMatchObject({ details: { limit: "maxCells" } });
+    await expect(read(bytes, { limits: { maxItems: 10 } })).rejects.toMatchObject({ details: { limit: "maxItems" } });
+    // maxCells counts what 2.1.0 counted: the hyperlinks' empty cells are not cells for it.
+    expect((await read(bytes, { limits: { maxCells: 1 } })).workbook.sheets[0]!.rows.filter(Boolean)).toHaveLength(100);
   });
 
   it("selections of the first sheet view: one each", async () => {
@@ -564,7 +579,7 @@ describe("items the reader builds besides cells count against maxCells (JSE-52)"
     const names = Array.from({ length: 25 }, (_, i) => `<definedName name="N${i}">Sheet1!$A$1</definedName>`).join("");
     const bytes = await build({ sheets: [empty], workbookExtra: `<definedNames>${names}</definedNames>` });
     await expectCharged("defined names", bytes, 25, (r) => expect(r.workbook.definedNames).toHaveLength(25));
-    await expect(readSheetNames(bytes, { limits: { maxCells: 24 } })).rejects.toMatchObject({ details: { limit: "maxCells" } });
+    await expect(readSheetNames(bytes, { limits: { maxItems: 24 } })).rejects.toMatchObject({ details: { limit: "maxItems" } });
   });
 
   it("style records: number formats, fonts, fills, gradient stops, borders, xfs and indexed colours", async () => {
@@ -592,9 +607,48 @@ describe("items the reader builds besides cells count against maxCells (JSE-52)"
     await expectCharged("custom properties", bytes, 4, (r) => expect(r.workbook.properties?.custom).toHaveLength(4));
   });
 
-  it("cells and other items share one budget across all sheets", async () => {
+  it("one budget across all sheets, separate from maxCells", async () => {
     const bytes = await build({ sheets: [`<cols><col min="1" max="10" width="9" customWidth="1"/></cols><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>`, `<cols><col min="1" max="5" width="9" customWidth="1"/></cols>${empty}`] });
-    await expectCharged("mixed", bytes, 16);
+    await expectCharged("mixed", bytes, 15);
+    expect((await read(bytes, { limits: { maxCells: 1, maxItems: 15 } })).workbook.sheets).toHaveLength(2);
+  });
+
+  it("with styles: false only kept style records count (fills, fonts and borders are not kept)", async () => {
+    const styles =
+      '<numFmts count="1"><numFmt numFmtId="164" formatCode="0.0"/></numFmts>' +
+      '<fonts count="2"><font><sz val="11"/></font><font><b/></font></fonts>' +
+      '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFF0000"/></patternFill></fill></fills>' +
+      '<borders count="1"><border><left style="thin"/></border></borders>' +
+      '<cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="164"/></cellXfs>';
+    const bytes = await build({ sheets: [empty], styles });
+    // 1 number format + 2 cell formats; with styles on also 2 fonts + 3 fills + 1 border.
+    await expect(read(bytes, { styles: false, limits: { maxItems: 3 } })).resolves.toBeDefined();
+    await expect(read(bytes, { styles: false, limits: { maxItems: 2 } })).rejects.toMatchObject({ details: { limit: "maxItems" } });
+    await expectCharged("styles on", bytes, 9);
+  });
+
+  it("rich-text runs: each run after the first of a string, in shared and inline strings", async () => {
+    const runs = (k: number) => Array.from({ length: k }, (_, i) => `<r><rPr><b/></rPr><t>r${i}</t></r>`).join("");
+    const sst = `<si>${runs(5)}</si><si><t>plain</t></si><si>${runs(1)}</si>`; // 4 + 0 + 0
+    const inline = `<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is>${runs(3)}</is></c></row></sheetData>`; // 2
+    const bytes = await build({ sheets: [inline], sharedStrings: sst });
+    await expectCharged("runs", bytes, 6, (r) => expect(r.workbook.sheets[0]!.rows[0]![1]!.value).toMatchObject({ richText: [{ text: "r0" }, { text: "r1" }, { text: "r2" }] }));
+  });
+
+  it("rich-text runs of a part listed under many sheet entries count once per entry (the reviewer's shape, small)", async () => {
+    const runs = Array.from({ length: 1000 }, (_, i) => `<r><t>${i % 10}</t></r>`).join("");
+    const body = `<sheetData><row r="1"><c r="A1" t="inlineStr"><is>${runs}</is></c></row></sheetData>`;
+    const sheets = Array.from({ length: 40 }, (_, i) => `<sheet name="S${i}" sheetId="${i + 1}" r:id="rId1"/>`).join("");
+    const bytes = await writeZip([
+      { name: "[Content_Types].xml", data: CT },
+      { name: "_rels/.rels", data: ROOT_RELS },
+      { name: "xl/workbook.xml", data: `<?xml version="1.0"?><workbook ${NS}><sheets>${sheets}</sheets></workbook>` },
+      { name: "xl/_rels/workbook.xml.rels", data: `<?xml version="1.0"?><Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${REL}/worksheet" Target="worksheets/s.xml"/></Relationships>` },
+      { name: "xl/worksheets/s.xml", data: `<?xml version="1.0"?><worksheet ${NS}>${body}</worksheet>` },
+    ]);
+    // 40 entries x 999 runs after the first; 40 cells for maxCells, as in 2.1.0.
+    await expectCharged("shared runs", bytes, 40 * 999);
+    expect((await read(bytes, { limits: { maxCells: 40 } })).workbook.sheets).toHaveLength(40);
   });
 });
 
@@ -628,18 +682,19 @@ describe("sheet entries that share one part (JSE-52)", () => {
     }
   });
 
-  it("9,999 entries sharing a part with one full-width <col> are refused by maxCells, not by running out of memory", { timeout: 60_000 }, async () => {
+  it("9,999 entries sharing a part with one full-width <col> are refused by maxItems, not by running out of memory", { timeout: 60_000 }, async () => {
     const bytes = await shared(9999, FULL_WIDTH);
     expect(bytes.length).toBeLessThan(200_000);
     // With a small budget the refusal comes after a handful of sheets.
-    await expect(read(bytes, { limits: { maxCells: 100_000 } })).rejects.toMatchObject({ name: "LimitError", details: { limit: "maxCells", max: 100_000 } });
+    // details.value is max + 1 although a sheet's 16,384 column objects are counted in one step.
+    await expect(read(bytes, { limits: { maxItems: 100_000 } })).rejects.toMatchObject({ name: "LimitError", details: { limit: "maxItems", max: 100_000, value: 100_001 } });
     // The default trips once about 10,000,000 column objects exist (about 610 sheets), long before 9,999.
     const sheetsSeen = new Set<string>();
     await expect(read(bytes, { onProgress: (p: Progress) => void (p.sheet && sheetsSeen.add(p.sheet)) })).rejects.toMatchObject({
       name: "LimitError",
-      details: { limit: "maxCells", max: DEFAULT_READ_LIMITS.maxCells },
+      details: { limit: "maxItems", max: DEFAULT_READ_LIMITS.maxItems },
     });
-    expect(sheetsSeen.size).toBeLessThanOrEqual(Math.ceil(DEFAULT_READ_LIMITS.maxCells / MAX_COLS) + 1);
+    expect(sheetsSeen.size).toBeLessThanOrEqual(Math.ceil(DEFAULT_READ_LIMITS.maxItems / MAX_COLS) + 1);
   });
 });
 
@@ -671,5 +726,107 @@ describe("abort checks in the per-sheet loop and the defined-names loop (JSE-52)
     await expect(
       read(bytes, { signal: stop, onProgress: (p: Progress) => void (p.phase === "parse" && p.sheet === "Sheet1" && from === Infinity && (from = stop.count + 50)) }),
     ).rejects.toBe(stop.reason);
+  });
+});
+
+// --------------------------------------------------------- 2.1 compatibility
+
+describe("maxCells counts what 2.1.0 counted: files near their cell count still read (JSE-52)", () => {
+  /** `rows` rows of 10 number cells. */
+  const cells = (rows: number) => `<sheetData>${Array.from({ length: rows }, (_, r) => `<row r="${r + 1}">${Array.from({ length: 10 }, (_, c) => `<c r="${String.fromCharCode(65 + c)}${r + 1}"><v>${r + c}</v></c>`).join("")}</row>`).join("")}</sheetData>`;
+  const cases: Array<[string, () => Promise<Uint8Array>, number]> = [
+    ["90k cells, unused columns hidden to XFD", () => build({ sheets: [`<cols><col min="11" max="16384" hidden="1"/></cols>${cells(9000)}`] }), 90_000],
+    ["90k cells, columns A:XFD formatted", () => build({ sheets: [`<cols><col min="1" max="16384" width="9" customWidth="1" style="1"/></cols>${cells(9000)}`], styles: numFmtStyles({}, [0, 14]) }), 90_000],
+    ["70k cells, 40,000 cell formats", () => build({ sheets: [cells(7000)], styles: numFmtStyles({}, Array.from({ length: 40_000 }, () => 0)) }), 70_000],
+    [
+      "90k cells, 5,000 merges, 6,000 hyperlinks",
+      () =>
+        build({
+          sheets: [
+            `${cells(9000)}<mergeCells>${Array.from({ length: 5000 }, (_, i) => `<mergeCell ref="K${i + 1}:L${i + 1}"/>`).join("")}</mergeCells><hyperlinks>${Array.from({ length: 6000 }, (_, i) => `<hyperlink ref="A${i + 1}" location="'Sheet1'!A1"/>`).join("")}</hyperlinks>`,
+          ],
+        }),
+      90_000,
+    ],
+  ];
+
+  it.each(cases)("%s: reads with maxCells 100,000, and the smallest maxCells accepted is the cell count", { timeout: 60_000 }, async (_name, make, count) => {
+    const bytes = await make();
+    const r = await read(bytes, { limits: { maxCells: 100_000 } });
+    expect(r.workbook.sheets[0]!.rows[0]![0]!.value).toBe(0);
+    await expect(read(bytes, { limits: { maxCells: count } })).resolves.toBeDefined();
+    await expect(read(bytes, { limits: { maxCells: count - 1 } })).rejects.toMatchObject({ details: { limit: "maxCells", max: count - 1 } });
+  });
+});
+
+// ------------------------------------------- abort checks in synchronous loops
+
+describe("synchronous loops over long lists consult the signal every 4,096 items (JSE-52)", () => {
+  const counter = () => {
+    const c = { checks: 0, checkAbort: () => void c.checks++, step: () => undefined, warn: () => {}, countCell: () => {}, charge: () => {} };
+    return c;
+  };
+  const relsOf = (n: number, kind = "customXml"): Relationship[] => Array.from({ length: n }, (_, i) => ({ id: `r${i}`, kind, type: `x/${kind}`, target: `t${i}.xml`, external: false }));
+
+  it("the workbook relationship map", async () => {
+    const ctx = counter();
+    await worksheetsOf(ctx as unknown as ReadContext, [], relsOf(8192));
+    expect(ctx.checks).toBe(2);
+  });
+
+  it("the unsupported-part warnings", () => {
+    const ctx = counter();
+    warnUnsupportedParts(ctx, relsOf(8192, "drawing"), "xl/workbook.xml", new Set());
+    expect(ctx.checks).toBe(2);
+  });
+
+  /** A sheet with `links` hyperlinks (each to relationship r0), finished with `rels`. */
+  function finishWithLinks(links: number, rels: Relationship[]): number {
+    const ctx = counter();
+    const opts = { formulas: true, dates: "date", dateZone: "local", richText: "runs", rawText: false, date1904: false, maxRows: MAX_ROWS } as const;
+    const parser = new SheetParser("S", "visible", ctx as unknown as ReadContext, EMPTY_STYLES, opts, "xl/worksheets/sheet1.xml");
+    const tok = new XmlTokenizer(parser, 64);
+    tok.feed(`<worksheet ${NS}><sheetData/><hyperlinks>${Array.from({ length: links }, (_, i) => `<hyperlink ref="A${i + 1}" r:id="r0"/>`).join("")}</hyperlinks></worksheet>`);
+    tok.end();
+    parser.finish(rels);
+    return ctx.checks;
+  }
+
+  it("the sheet's hyperlink relationship map", () => {
+    expect(finishWithLinks(1, relsOf(8192, "hyperlink"))).toBe(2);
+  });
+
+  it("attaching hyperlinks", () => {
+    expect(finishWithLinks(8192, relsOf(1, "hyperlink"))).toBe(2);
+  });
+
+  it("filling in deferred shared strings", () => {
+    const d = new DeferredStrings();
+    const row: Array<{ type: "string" } | undefined> = [];
+    for (let i = 0; i < 8192; i++) {
+      const cell = { type: "string" as const };
+      row.push(cell);
+      d.cells.push(cell);
+      d.indexes.push(0);
+      d.rows.push(row);
+      d.cols.push(i);
+      d.refs.push(`A${i + 1}`);
+      d.sheets.push("S");
+      d.parts.push("p");
+    }
+    let checks = 0;
+    d.resolve(["x"], () => {}, () => void checks++);
+    expect(checks).toBe(2);
+  });
+
+  it("the CRC-32 of a stored entry, every 1 MiB before the first byte is handed over", async () => {
+    const consults = async (size: number) => {
+      const bytes = await writeZip([{ name: "a.bin", data: new Uint8Array(size), compression: "store" }]);
+      const signal = countingSignal();
+      for await (const chunk of openZip(bytes).stream("a.bin", signal)) void chunk;
+      return signal.count;
+    };
+    // 3 MiB + 1: checks at 1 MiB, 2 MiB and 3 MiB on top of the check when the stream starts.
+    expect((await consults(3 * 1024 * 1024 + 1)) - (await consults(1000))).toBe(3);
   });
 });

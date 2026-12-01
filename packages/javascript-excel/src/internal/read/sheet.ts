@@ -247,7 +247,7 @@ export class SheetParser implements XmlHandler {
         return;
       case "is":
         if (this.cell && !empty) {
-          this.inline = new StringItem();
+          this.inline = new StringItem((n) => this.ctx.charge(n));
           this.inlineDepth = 0;
         }
         return;
@@ -415,7 +415,9 @@ export class SheetParser implements XmlHandler {
       if (st) p.style = st;
     }
     if (Object.keys(p).length) {
-      if (this.rowProps[this.curRow] === undefined) this.ctx.charge(1); // JSE-52: rows without cells are budgeted too
+      // JSE-52: one row-property object per row that has properties (with or without cells),
+      // counted once even when the row appears again; maxItems, not maxCells.
+      if (this.rowProps[this.curRow] === undefined) this.ctx.charge(1);
       this.rowProps[this.curRow] = p;
     }
   }

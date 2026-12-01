@@ -184,6 +184,9 @@ const tokenMax: number = DEFAULT_READ_LIMITS.maxXmlTokenLength;
 // A complete ReadLimits object written for 2.1 (before maxSheets) still compiles.
 const full21: ReadLimits = { maxInputBytes: 1, maxEntries: 1, maxEntryBytes: 1, maxTotalBytes: 1, maxRatio: 1, maxXmlDepth: 1, maxXmlTokenLength: 1, maxCells: 1, maxSharedStrings: 1, maxWarnings: 1 };
 const sheetsMax: number = DEFAULT_READ_LIMITS.maxSheets;
+const itemsMax: number = DEFAULT_READ_LIMITS.maxItems;
+const itemsLimited: ReadOptions = { limits: { maxItems: 1000 } };
+void itemsMax; void itemsLimited;
 const sheetNamesLimited: Promise<unknown> = readSheetNames(new Uint8Array(0), { limits: { maxSheets: 5 } });
 void full20; void tokenMax; void full21; void sheetsMax; void sheetNamesLimited;
 const fmt: Promise<DetectedFormat> = detectFormat(new ArrayBuffer(0));

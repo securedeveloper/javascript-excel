@@ -38,7 +38,7 @@ export class WorkbookParser implements XmlHandler {
     private readonly maxSheets: number = Infinity,
     private readonly part: string = "",
     private readonly checkAbort?: () => void,
-    /** Counts each defined name against the read's maxCells budget (JSE-52). */
+    /** Counts each defined name against the read's maxItems budget (JSE-52). */
     private readonly charge: (n: number) => void = () => {},
   ) {}
 
@@ -201,7 +201,7 @@ export class PropsParser implements XmlHandler {
 export class CustomPropsParser implements XmlHandler {
   readonly items: Array<{ name: string; value: string | number | boolean | Date }> = [];
 
-  /** @param charge Counts each property kept against the read's maxCells budget (JSE-52). */
+  /** @param charge Counts each property kept against the read's maxItems budget (JSE-52). */
   constructor(private readonly charge: (n: number) => void = () => {}) {}
   private name: string | undefined;
   private kind: string | undefined;
