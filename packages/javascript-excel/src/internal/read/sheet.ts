@@ -11,7 +11,8 @@ import { colLetters, colNumber, shiftFormula } from "./formula";
 import { isDateFormat } from "../../numfmt";
 import type { Relationship } from "./opc";
 import { serialToDate } from "../../dates";
-import { StringItem, decodeXstring } from "./strings";
+import { excerpt } from "../excerpt";
+import { cellTextTooLong, StringItem, TextBudget, XstringLength, decodeXstring } from "./strings";
 import { bool, color, int, num, type StyleTable } from "./styles";
 import type { XmlAttrs, XmlControl, XmlHandler } from "./xml-reader";
 import { parseIsoDate } from "../csv/infer";
@@ -247,7 +248,7 @@ export class SheetParser implements XmlHandler {
         return;
       case "is":
         if (this.cell && !empty) {
-          this.inline = new StringItem((n) => this.ctx.charge(n));
+          this.inline = new StringItem((n) => this.ctx.charge(n), this.ctx.limits.maxCellTextLength, this.cell.ref ? { ref: this.cell.ref } : {});
           this.inlineDepth = 0;
         }
         return;
@@ -346,10 +347,12 @@ export class SheetParser implements XmlHandler {
     this.path.pop();
     switch (name) {
       case "v":
+        this.endText();
         if (this.cell && this.textTarget === "v") this.cell.v = this.buf;
         this.textTarget = undefined;
         return;
       case "f":
+        this.endText();
         if (this.cell && this.textTarget === "f") this.cell.f = decodeXstring(this.buf);
         this.textTarget = undefined;
         return;
@@ -378,12 +381,43 @@ export class SheetParser implements XmlHandler {
       this.inline.text(s);
       return;
     }
-    if (this.textTarget) this.buf += s;
+    if (!this.textTarget) return;
+    if (this.textTarget === "hf") this.hfBudget?.add(s);
+    const len = this.textLength;
+    if (len) {
+      len.add(s);
+      if (len.committed > this.ctx.limits.maxCellTextLength) this.textTooLong();
+    }
+    this.buf += s;
+  }
+
+  /**
+   * Counts the text of a cell's `<v>` or `<f>` against maxCellTextLength as it
+   * arrives (JSE-58), decoded as the cell's value will be: `_xHHHH_` escapes
+   * count once in strings and formulas; other `<v>` text is kept as written.
+   * Header and footer text is not cell text.
+   */
+  private textLength: XstringLength | undefined;
+  private hfBudget: TextBudget | undefined;
+
+  private endText(): void {
+    const len = this.textLength;
+    this.textLength = undefined;
+    if (len && len.end() > this.ctx.limits.maxCellTextLength) this.textTooLong();
+  }
+
+  private textTooLong(): never {
+    const ref = this.cell?.ref;
+    throw cellTextTooLong(this.ctx.limits.maxCellTextLength, ref ? { ref } : {});
   }
 
   private startText(target: "v" | "f" | "hf"): void {
     this.textTarget = target;
     this.buf = "";
+    const t = this.cell?.t;
+    this.textLength = target === "hf" ? undefined : new XstringLength(target === "f" || t === "str" || t === "inlineStr");
+    // Header and footer text is kept as written; it is bounded by the same limit (JSE-58 review).
+    this.hfBudget = target === "hf" ? new TextBudget(this.ctx.limits.maxCellTextLength, "Header or footer text") : undefined;
   }
 
   // ------------------------------------------------------------------- rows
@@ -504,7 +538,7 @@ export class SheetParser implements XmlHandler {
     if (r !== undefined) {
       const pos = parseRef(r);
       if (!pos) {
-        this.ctx.warn("INVALID_CELL_REF", `Cell reference "${r}" is not valid; the cell was skipped.`, { part: this.part, sheet: this.sheet.name });
+        this.ctx.warn("INVALID_CELL_REF", `Cell reference "${excerpt(r)}" is not valid; the cell was skipped.`, { part: this.part, sheet: this.sheet.name });
         this.skipCell(empty);
         return;
       }
@@ -518,7 +552,7 @@ export class SheetParser implements XmlHandler {
       return;
     }
     if (row >= MAX_ROWS || col >= MAX_COLS) {
-      this.ctx.warn("CELL_OUT_OF_BOUNDS", `Cell ${r ?? `${colLetters(col + 1)}${row + 1}`} is beyond the format limits; it was skipped.`, {
+      this.ctx.warn("CELL_OUT_OF_BOUNDS", `Cell ${excerpt(r ?? `${colLetters(col + 1)}${row + 1}`)} is beyond the format limits; it was skipped.`, {
         part: this.part,
         sheet: this.sheet.name,
       });
@@ -545,7 +579,7 @@ export class SheetParser implements XmlHandler {
   private truncate(): void {
     if (this.truncated) return;
     this.truncated = true;
-    this.ctx.warn("ROWS_TRUNCATED", `Sheet "${this.sheet.name}" has rows beyond maxRows (${this.opts.maxRows}); they were not read.`, { part: this.part, sheet: this.sheet.name });
+    this.ctx.warn("ROWS_TRUNCATED", `Sheet "${excerpt(this.sheet.name)}" has rows beyond maxRows (${this.opts.maxRows}); they were not read.`, { part: this.part, sheet: this.sheet.name });
     // Jump to </sheetData> without tokenizing the remaining rows; the
     // elements after it (merges, hyperlinks, views, print setup) still parse.
     const depth = this.path.lastIndexOf("sheetData") + 1;
@@ -619,7 +653,7 @@ export class SheetParser implements XmlHandler {
         const sst = this.sharedStrings;
         const str = Number.isInteger(idx) && idx >= 0 ? sst[idx] : undefined;
         if (str === undefined) {
-          this.ctx.warn("INVALID_SHARED_STRING", `Cell ${p.ref} refers to shared string ${v}, which does not exist; the cell was left empty.`, {
+          this.ctx.warn("INVALID_SHARED_STRING", `Cell ${p.ref} refers to shared string ${excerpt(v)}, which does not exist; the cell was left empty.`, {
             part: this.part,
             sheet: this.sheet.name,
             ref: p.ref,
@@ -884,7 +918,7 @@ export class SheetParser implements XmlHandler {
     const pos = parseRef(first);
     if (!pos) return;
     if (h.ref.includes(":") && h.ref.split(":")[1] !== first) {
-      this.ctx.warn("HYPERLINK_RANGE_REDUCED", `The hyperlink on ${h.ref} was attached to its top-left cell ${first}.`, {
+      this.ctx.warn("HYPERLINK_RANGE_REDUCED", `The hyperlink on ${excerpt(h.ref)} was attached to its top-left cell ${excerpt(first)}.`, {
         part: this.part,
         sheet: this.sheet.name,
         ref: h.ref,

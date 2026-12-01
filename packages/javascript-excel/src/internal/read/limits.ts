@@ -15,6 +15,7 @@ export const DEFAULT_LIMITS: Readonly<Required<ReadLimits>> = Object.freeze({
   maxCells: 10_000_000,
   maxItems: 10_000_000,
   maxSharedStrings: 5_000_000,
+  maxCellTextLength: 1_048_576,
   maxWarnings: 1000,
 });
 

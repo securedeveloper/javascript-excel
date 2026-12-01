@@ -181,7 +181,7 @@ const bytes = await excel.write(workbook, { signal: controller.signal, onProgres
 - **Reader:** `.xlsx`, `.xlsm`, `.xltx` and `.xltm`, including ISO 29500 Strict files.
   - Reads values, shared, inline and rich strings, and formula text with cached values (shared formulas expanded).
   - Styles come back as shared frozen objects. Merges, column widths and row heights, views and panes, print setup, hyperlinks, defined names and document properties are read too.
-  - **Untrusted files:** bounded by limits on size, zip entries, compression ratio, XML depth and token length, sheets, cells and shared strings. A `DOCTYPE` is rejected, nothing is ever fetched or executed, and file content never becomes an object key.
+  - **Untrusted files:** bounded by limits on size, zip entries, compression ratio, XML depth and token length, sheets, cells, shared strings and the length of one cell's text. A `DOCTYPE` is rejected, nothing is ever fetched or executed, and file content never becomes an object key.
   - **Rejected formats:** `.xls`, `.xlsb`, `.ods` and encrypted files throw `UNSUPPORTED_FORMAT`.
 - **CSV:** RFC 4180 parsing with delimiter detection, BOM and CRLF/LF/CR handling, lenient or strict modes, and optional type inference. `readCsv` decodes bytes in any `TextDecoder` encoding. Serializing gives you quoting, a BOM for Excel, ISO dates and a formula-injection guard, which is on by default.
 - **Datasets:** `fromDataset` and `fromDatasets` support `key`, `path` and function accessors, grouped headers, number formats, widths and a totals row. `toDataset` reads a sheet back into `{ columns, data }`.

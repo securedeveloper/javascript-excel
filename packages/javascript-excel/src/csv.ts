@@ -13,7 +13,7 @@ import type { BinaryInput, BlobType } from "./binary";
 import { CsvError, EnvironmentError } from "./errors";
 import { decodeBytes } from "./internal/csv/decode";
 import { toBytes } from "./internal/input";
-import { CsvParser, DEFAULT_MAX_FIELD_BYTES, MAX_WARNINGS, type ParseConfig } from "./internal/csv/parse";
+import { CsvParser, DEFAULT_MAX_CELL_TEXT_LENGTH, DEFAULT_MAX_FIELD_BYTES, MAX_WARNINGS, type ParseConfig } from "./internal/csv/parse";
 import { serialize, type WriteConfig } from "./internal/csv/write";
 import type { CellInput, CellValue, Sheet } from "./model";
 import type { AbortSignalLike } from "./signal";
@@ -69,6 +69,14 @@ export interface CsvParseOptions {
   maxRows?: number | undefined;
   /** Largest field, in UTF-8 bytes; a bigger one throws `LimitError` (`LIMIT_EXCEEDED`). Default 1,048,576 (1 MiB). */
   maxFieldBytes?: number | undefined;
+  /**
+   * Longest field, in characters (UTF-16 code units, as `string.length` counts them, after
+   * unquoting); a longer one throws `LimitError` (`LIMIT_EXCEEDED`, `details.limit`
+   * `'maxCellTextLength'`). The same limit as `ReadLimits.maxCellTextLength` for xlsx (added in
+   * 2.3). Both this and `maxFieldBytes` apply; with both defaults a field over 1 MiB is reported
+   * as `maxFieldBytes`, as before. A positive number; default 1,048,576 (1 Mi).
+   */
+  maxCellTextLength?: number | undefined;
   /**
    * Warnings kept before the cap applies (as `ReadLimits.maxWarnings` for `read`). Past it,
    * informational warnings are dropped and counted in one `WARNINGS_TRUNCATED` at the end;
@@ -140,6 +148,7 @@ function parseConfig(options: CsvParseOptions | undefined): ParseConfig {
     strict: (o.mode ?? "lenient") === "strict",
     maxRows: o.maxRows ?? Number.POSITIVE_INFINITY,
     maxFieldBytes: o.maxFieldBytes ?? DEFAULT_MAX_FIELD_BYTES,
+    maxCellTextLength: o.maxCellTextLength === undefined ? DEFAULT_MAX_CELL_TEXT_LENGTH : o.maxCellTextLength,
     dateZone: o.dateZone ?? "local",
     maxWarnings: o.maxWarnings === undefined ? MAX_WARNINGS : o.maxWarnings, // null is rejected, as read does
   };

@@ -260,6 +260,38 @@ describe("zip reader: hostile and malformed archives", () => {
     expect(await codeOf(() => openZip(zip))).toBe("ZIP_INVALID");
   });
 
+  it("the overlap error quotes an excerpt of long entry names (JSE-58)", () => {
+    const innerName = enc("i".repeat(300));
+    const innerData = enc("hidden");
+    const inner = new Uint8Array([
+      ...u32(LOCAL), ...u16(10), ...u16(0), ...u16(0), ...u16(0), ...u16(0x21),
+      ...u32(crc32(innerData)), ...u32(innerData.length), ...u32(innerData.length),
+      ...u16(innerName.length), ...u16(0), ...innerName, ...innerData,
+    ]);
+    const outerName = enc("o".repeat(300));
+    const local = (name: Uint8Array, data: Uint8Array): number[] => [
+      ...u32(LOCAL), ...u16(10), ...u16(0), ...u16(0), ...u16(0), ...u16(0x21),
+      ...u32(crc32(data)), ...u32(data.length), ...u32(data.length), ...u16(name.length), ...u16(0), ...name,
+    ];
+    const central = (name: Uint8Array, data: Uint8Array, offset: number): number[] => [
+      ...u32(CENTRAL), ...u16(20), ...u16(10), ...u16(0), ...u16(0), ...u16(0), ...u16(0x21),
+      ...u32(crc32(data)), ...u32(data.length), ...u32(data.length), ...u16(name.length),
+      ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(offset), ...name,
+    ];
+    const head = [...local(outerName, inner), ...inner];
+    const cd = [...central(outerName, inner, 0), ...central(innerName, innerData, 30 + outerName.length)];
+    const eocd = [...u32(EOCD), ...u16(0), ...u16(0), ...u16(2), ...u16(2), ...u32(cd.length), ...u32(head.length), ...u16(0)];
+    let err: unknown;
+    try {
+      openZip(new Uint8Array([...head, ...cd, ...eocd]));
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toMatchObject({ code: "ZIP_INVALID" });
+    expect((err as Error).message).toMatch(/overlap/);
+    expect((err as Error).message.length).toBeLessThan(250);
+  });
+
   it("enforces maxInputBytes, maxEntries, maxEntryBytes and maxTotalBytes", async () => {
     const zip = await base();
     const limitOf = async (limits: Partial<ZipReadLimits>): Promise<unknown> => {

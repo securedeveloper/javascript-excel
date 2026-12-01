@@ -3,6 +3,8 @@
  */
 
 import { LimitError } from "../../errors";
+import { excerpt } from "../excerpt";
+import { TextBudget } from "./strings";
 import type { DefinedName, DocProperties, Theme } from "../../model";
 import { bool, int } from "./styles";
 import type { XmlAttrs, XmlHandler } from "./xml-reader";
@@ -40,7 +42,10 @@ export class WorkbookParser implements XmlHandler {
     private readonly checkAbort?: () => void,
     /** Counts each defined name against the read's maxItems budget (JSE-52). */
     private readonly charge: (n: number) => void = () => {},
+    /** maxCellTextLength, for each defined name's formula (JSE-58 review). */
+    private readonly maxText: number = Infinity,
   ) {}
+  private nameBudget: TextBudget | undefined;
 
   open(name: string, a: XmlAttrs, empty: boolean): void {
     switch (name) {
@@ -94,6 +99,7 @@ export class WorkbookParser implements XmlHandler {
 
   close(name: string): void {
     if (name === "definedName" && this.name) {
+      this.nameBudget = undefined;
       this.name.ref = this.nameText;
       this.definedNames.push(this.name);
       this.name = undefined;
@@ -101,7 +107,9 @@ export class WorkbookParser implements XmlHandler {
   }
 
   text(s: string): void {
-    if (this.name) this.nameText += s;
+    if (!this.name) return;
+    (this.nameBudget ??= new TextBudget(this.maxText, `The formula of defined name "${excerpt(this.name.name)}"`)).add(s);
+    this.nameText += s;
   }
 }
 
@@ -167,7 +175,12 @@ export class PropsParser implements XmlHandler {
   private value = "";
   private depth = 0;
 
-  constructor(readonly props: DocProperties) {}
+  /** @param maxText maxCellTextLength, for each property's value (JSE-58 review). */
+  constructor(
+    readonly props: DocProperties,
+    private readonly maxText: number = Infinity,
+  ) {}
+  private budget: TextBudget | undefined;
 
   open(name: string, _a: XmlAttrs, empty: boolean): void {
     if (empty) return;
@@ -176,6 +189,7 @@ export class PropsParser implements XmlHandler {
     if (this.depth === 2 && Object.prototype.hasOwnProperty.call(CORE_FIELDS, name)) {
       this.field = CORE_FIELDS[name];
       this.value = "";
+      this.budget = new TextBudget(this.maxText, `Document property ${name}`);
     }
   }
 
@@ -193,7 +207,9 @@ export class PropsParser implements XmlHandler {
   }
 
   text(s: string): void {
-    if (this.field) this.value += s;
+    if (!this.field) return;
+    this.budget?.add(s);
+    this.value += s;
   }
 }
 
@@ -202,7 +218,12 @@ export class CustomPropsParser implements XmlHandler {
   readonly items: Array<{ name: string; value: string | number | boolean | Date }> = [];
 
   /** @param charge Counts each property kept against the read's maxItems budget (JSE-52). */
-  constructor(private readonly charge: (n: number) => void = () => {}) {}
+  /** @param maxText maxCellTextLength, for each property's value (JSE-58 review). */
+  constructor(
+    private readonly charge: (n: number) => void = () => {},
+    private readonly maxText: number = Infinity,
+  ) {}
+  private budget: TextBudget | undefined;
   private name: string | undefined;
   private kind: string | undefined;
   private value = "";
@@ -214,6 +235,7 @@ export class CustomPropsParser implements XmlHandler {
     } else if (this.name !== undefined && this.kind === undefined) {
       this.kind = name;
       this.value = "";
+      this.budget = new TextBudget(this.maxText, `Custom document property "${excerpt(this.name)}"`);
     }
   }
 
@@ -250,6 +272,8 @@ export class CustomPropsParser implements XmlHandler {
   }
 
   text(s: string): void {
-    if (this.kind) this.value += s;
+    if (!this.kind) return;
+    this.budget?.add(s);
+    this.value += s;
   }
 }

@@ -85,3 +85,14 @@ export function numFmtStyles(custom: Record<number, string>, xfNumFmts: number[]
     `<cellXfs count="${xfNumFmts.length}">${xfNumFmts.map((id) => `<xf numFmtId="${id}" fontId="0" fillId="0" borderId="0"/>`).join("")}</cellXfs>`
   );
 }
+
+/** `n` pseudo-random letters from a repeated 16 KiB block: compresses about 100:1, well under maxRatio (JSE-58). */
+export function letters(n: number): string {
+  let seed = 7;
+  let block = "";
+  for (let i = 0; i < 16_384; i++) {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    block += String.fromCharCode(97 + (seed % 26));
+  }
+  return block.repeat(Math.ceil(n / block.length)).slice(0, n);
+}

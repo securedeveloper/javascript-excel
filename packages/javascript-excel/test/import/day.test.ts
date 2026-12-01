@@ -97,6 +97,9 @@ describe("coerceColumns with 'day'", () => {
       ["TYPE", "A5", "error"], // no dateOrder given: numeric dates need one
     ]);
     expect(r.issues[0]!.message).toBe('A2: "soon" is not a day.');
+    // Long text is quoted as an excerpt, as in every TYPE message (JSE-58).
+    const long = coerce(["x".repeat(1000)], "day").issues[0]!.message;
+    expect(long).toBe(`A2: "${"x".repeat(64)}"… (1000 characters) is not a day.`);
     expect(coerce([null, "", { error: "#N/A" }], "day").data.map((row) => row["d"])).toEqual([null, null, { error: "#N/A" }]);
   });
 
