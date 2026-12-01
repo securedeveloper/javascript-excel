@@ -128,6 +128,17 @@ describe("worker client over a MessageChannel", () => {
     await expect(client.importDataset("d\n31.10.26", { locale: { dateOrder: "DMY", twoDigitYearPivot: 101 } })).rejects.toBeInstanceOf(TypeError);
   });
 
+  it("importDataset: types with 'day' cross the boundary", async () => {
+    const { importDataset } = await import("../../src/import");
+    const { client } = pair();
+    const bytes = await toUint8Array({ sheets: [{ name: "S", rows: [["x"], [new Date(2026, 9, 31, 8, 15)]] }] });
+    const options = { types: { x: "day" as const } };
+    const remote = await client.importDataset(bytes, options);
+    expect(remote).toEqual(await importDataset(bytes, options));
+    expect(remote.columns[0]!.type).toBe("day");
+    expect(remote.data[0]!["x"]).toEqual(new Date(2026, 9, 31));
+  });
+
   it("maxCellTextLength and maxIssues cross the boundary (JSE-58)", async () => {
     const { build } = await import("../read/build");
     const { client } = pair();

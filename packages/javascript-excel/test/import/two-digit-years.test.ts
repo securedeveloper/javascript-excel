@@ -181,6 +181,16 @@ describe("importDataset with twoDigitYearPivot", () => {
     expect(real.issues).toEqual([expect.objectContaining({ code: "DATE_ORDER_AMBIGUOUS", field: "Date", row: 0 })]);
   });
 
+  it("a forced 'day' field honours the pivot (JSE-54 + JSE-57)", async () => {
+    const r = await importDataset("d\n31.10.26 08:15", { types: { d: "day" }, locale: { dateOrder: "DMY", ...excel } });
+    expect(r.issues).toEqual([]);
+    expect((r.data[0]!["d"] as Date).getTime()).toBe(local(2026, 10, 31));
+    const mdy = await importDataset("d\n10/31/26 08:15", { types: { d: "day" }, locale: { dateOrder: "MDY", ...excel }, dateZone: "utc" });
+    expect((mdy.data[0]!["d"] as Date).toISOString()).toBe("2026-10-31T00:00:00.000Z");
+    const off = await importDataset("d\n31.10.26 08:15", { types: { d: "day" }, locale: { dateOrder: "DMY" } });
+    expect(off.issues.map((i) => i.code)).toEqual(["TYPE"]);
+  });
+
   it("validates the pivot", async () => {
     for (const p of [-1, 101, 2.5, "30"]) {
       await expect(importDataset("a\n1", { locale: { twoDigitYearPivot: p as never } }), String(p)).rejects.toThrow(TypeError);
