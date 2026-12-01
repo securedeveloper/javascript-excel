@@ -18,6 +18,8 @@ import { parseIsoDate } from "../csv/infer";
 
 export const MAX_ROWS = 1_048_576;
 export const MAX_COLS = 16_384;
+/** Synchronous loops over long lists consult the signal once per ABORT_EVERY + 1 (4,096) items (JSE-52). */
+export const ABORT_EVERY = 4095;
 /** `<col>` ranges kept before they are applied together (see SheetParser.flushCols). */
 const COL_BATCH = 16_384;
 
@@ -40,8 +42,9 @@ export class DeferredStrings {
   maxIndex = -1;
 
   /** Fills each cell from `sst`; a missing entry is reported and the cell dropped unless it has a formula or style, as on the full path. */
-  resolve(sst: ReadonlyArray<string | RichText>, warn: (ref: string, sheet: string, part: string, index: number) => void): void {
+  resolve(sst: ReadonlyArray<string | RichText>, warn: (ref: string, sheet: string, part: string, index: number) => void, checkAbort?: () => void): void {
     for (let i = 0; i < this.cells.length; i++) {
+      if (checkAbort && (i & ABORT_EVERY) === ABORT_EVERY) checkAbort();
       const cell = this.cells[i]!;
       const str = sst[this.indexes[i]!];
       if (str === undefined) {
@@ -165,7 +168,12 @@ export class SheetParser implements XmlHandler {
   private colRanges: Array<{ first: number; end: number; p: ColumnProps }> = [];
   /** Per column, the properties of the last `<col>` element that covers it, as far as applied. */
   private readonly colOwner: Array<ColumnProps | undefined> = [];
-  /** Steps spent applying `<col>` ranges (for the linear-work tests, JSE-52). */
+  /** Columns that `colOwner` holds. */
+  private colCount = 0;
+  /** The columns [colLo, colHi) that `colOwner` can hold. */
+  private colLo = MAX_COLS;
+  private colHi = 0;
+  /** Steps spent on `<col>` ranges, from the first batch to the column objects in finish() (for the linear-work tests, JSE-52). */
   colWork = 0;
   private readonly merges: string[] = [];
   private readonly hyperlinks: RawHyperlink[] = [];
@@ -251,12 +259,16 @@ export class SheetParser implements XmlHandler {
         return;
       case "mergeCell": {
         const ref = a.get("ref");
-        if (ref) this.merges.push(cleanRange(ref));
+        if (ref) {
+          this.ctx.charge(1);
+          this.merges.push(cleanRange(ref));
+        }
         return;
       }
       case "hyperlink":
         if (parent === "hyperlinks") {
           const ref = a.get("ref");
+          if (ref) this.ctx.charge(1); // the hyperlink, and the empty cell it may create
           if (ref) this.hyperlinks.push({ ref: cleanRange(ref), relId: a.getPrefixed("id"), location: a.get("location"), tooltip: a.get("tooltip") });
         }
         return;
@@ -268,6 +280,7 @@ export class SheetParser implements XmlHandler {
         return;
       case "selection":
         if (parent === "sheetView" && this.viewCount === 1) {
+          this.ctx.charge(1);
           this.selections.push({ pane: a.get("pane"), activeCell: a.get("activeCell"), sqref: a.get("sqref") });
         }
         return;
@@ -401,7 +414,10 @@ export class SheetParser implements XmlHandler {
       const st = this.styles.style(s);
       if (st) p.style = st;
     }
-    if (Object.keys(p).length) this.rowProps[this.curRow] = p;
+    if (Object.keys(p).length) {
+      if (this.rowProps[this.curRow] === undefined) this.ctx.charge(1); // JSE-52: rows without cells are budgeted too
+      this.rowProps[this.curRow] = p;
+    }
   }
 
   private openCol(a: XmlAttrs): void {
@@ -441,29 +457,37 @@ export class SheetParser implements XmlHandler {
     const ranges = this.colRanges;
     if (!ranges.length) return;
     this.colRanges = [];
+    let lo = MAX_COLS;
     let top = 0;
-    for (const r of ranges) if (r.end > top) top = r.end;
+    for (const r of ranges) {
+      if (r.end > top) top = r.end;
+      if (r.first < lo) lo = r.first;
+    }
+    this.colWork += ranges.length;
+    if (lo < this.colLo) this.colLo = lo;
+    if (top > this.colHi) this.colHi = top;
     const owner = this.colOwner;
-    while (owner.length < top) owner.push(undefined);
-    // next[c] leads to the first column >= c that no later range of this batch has taken.
-    const next = new Int32Array(top + 1);
-    for (let c = 0; c <= top; c++) next[c] = c;
-    const find = (c: number): number => {
-      let x = c;
+    // next[c - lo] leads to the first column >= c that no later range of this batch has taken.
+    // It spans only the batch's columns, so a lone <col min="16384"> costs a few steps.
+    const next = new Int32Array(top - lo + 1);
+    for (let i = 0; i < next.length; i++) next[i] = i;
+    this.colWork += next.length;
+    const find = (col: number): number => {
+      let x = col - lo;
       while (next[x] !== x) {
         next[x] = next[next[x]!]!;
         x = next[x]!;
         this.colWork++;
       }
-      return x;
+      return x + lo;
     };
-    this.colWork += top;
     for (let i = ranges.length - 1; i >= 0; i--) {
       const { first, end, p } = ranges[i]!;
       this.colWork++;
       for (let c = find(first); c < end; c = find(c + 1)) {
+        if (owner[c] === undefined) this.colCount++;
         owner[c] = p;
-        next[c] = c + 1;
+        next[c - lo] = c + 1 - lo;
         this.colWork++;
       }
     }
@@ -812,9 +836,14 @@ export class SheetParser implements XmlHandler {
     const sheet = this.sheet;
     this.flushCols();
     const owner = this.colOwner;
-    for (let c = 0; c < owner.length; c++) {
-      const p = owner[c];
-      if (p) this.colProps[c] = { ...p };
+    if (this.colCount) {
+      // One column object per defined column, counted before it is built (JSE-52).
+      this.ctx.charge(this.colCount);
+      for (let c = this.colLo; c < this.colHi; c++) {
+        this.colWork++;
+        const p = owner[c];
+        if (p) this.colProps[c] = { ...p };
+      }
     }
     if (this.rowProps.length) sheet.rowProps = this.rowProps;
     if (this.colProps.length) sheet.colProps = this.colProps;
@@ -830,8 +859,15 @@ export class SheetParser implements XmlHandler {
     if (this.hyperlinks.length) {
       // By id, built once: the first relationship of an id wins, as a linear search found it (JSE-52).
       const byId = new Map<string, Relationship>();
-      for (const r of rels) if (!byId.has(r.id)) byId.set(r.id, r);
-      for (const h of this.hyperlinks) this.attachHyperlink(h, byId);
+      for (let i = 0; i < rels.length; i++) {
+        if ((i & ABORT_EVERY) === ABORT_EVERY) this.ctx.checkAbort();
+        const r = rels[i]!;
+        if (!byId.has(r.id)) byId.set(r.id, r);
+      }
+      for (let i = 0; i < this.hyperlinks.length; i++) {
+        if ((i & ABORT_EVERY) === ABORT_EVERY) this.ctx.checkAbort();
+        this.attachHyperlink(this.hyperlinks[i]!, byId);
+      }
     }
     if (this.maxRow >= 0) {
       const tl = `${colLetters(this.minCol + 1)}${this.minRow + 1}`;

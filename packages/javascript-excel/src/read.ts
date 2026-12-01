@@ -106,7 +106,11 @@ export interface ReadOptions {
   onWarning?: ((w: ExcelWarning) => void) | undefined;
 }
 
-/** Limits for untrusted input. Exceeding one throws `LimitError` (`LIMIT_EXCEEDED`, `details.limit` names it). */
+/**
+ * Limits for untrusted input. Exceeding one throws `LimitError` (`LIMIT_EXCEEDED`, `details.limit` names it).
+ * New optional members may be added in minor releases, so do not write `Required<ReadLimits>` literals;
+ * spread `DEFAULT_READ_LIMITS` instead.
+ */
 export interface ReadLimits {
   maxInputBytes: number;
   maxEntries: number;
@@ -132,16 +136,24 @@ export interface ReadLimits {
   /**
    * Sheet entries (`<sheet>` elements, worksheets or not) that `xl/workbook.xml`
    * may declare. Checked while that part is parsed, before any sheet is read;
-   * `readSheetNames` applies it too. Default 10,000 (`DEFAULT_READ_LIMITS`):
-   * worksheets beyond the default `maxEntries` of 10,000 parts could not have
-   * parts of their own anyway. On a `LimitError`, `details.value` is `max + 1`
-   * and `details.part` names the workbook part.
+   * `readSheetNames` applies it too. Default 10,000 (`DEFAULT_READ_LIMITS`).
+   * It bounds the sheet list and the bookkeeping per entry. It does not bound
+   * memory on its own: several entries can name the same part, which is then
+   * read once per entry, so what each sheet builds is counted against
+   * `maxCells`. On a `LimitError`, `details.value` is `max + 1` and
+   * `details.part` names the workbook part.
    *
    * Optional only so that a complete `ReadLimits` object written for 2.0 or
    * 2.1 still compiles; when it is left out the default applies.
    */
   maxSheets?: number;
-  /** All sheets together. */
+  /**
+   * Cells of all sheets together, plus the other items the reader builds
+   * (since 2.2): one per column object of a `<col>` range, row-property object
+   * of a row, merge, hyperlink, selection, defined name, style record (number
+   * format, font, fill, gradient stop, border, cell format, indexed colour)
+   * and custom document property.
+   */
   maxCells: number;
   maxSharedStrings: number;
   /**

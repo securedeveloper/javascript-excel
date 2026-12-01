@@ -38,6 +38,8 @@ export class WorkbookParser implements XmlHandler {
     private readonly maxSheets: number = Infinity,
     private readonly part: string = "",
     private readonly checkAbort?: () => void,
+    /** Counts each defined name against the read's maxCells budget (JSE-52). */
+    private readonly charge: (n: number) => void = () => {},
   ) {}
 
   open(name: string, a: XmlAttrs, empty: boolean): void {
@@ -70,6 +72,7 @@ export class WorkbookParser implements XmlHandler {
       case "definedName": {
         const n = a.get("name");
         if (n === undefined) return;
+        this.charge(1);
         const d: DefinedName = { name: n, ref: "" };
         const local = int(a.get("localSheetId"));
         if (local !== undefined) d.sheet = local;
@@ -197,6 +200,9 @@ export class PropsParser implements XmlHandler {
 /** docProps/custom.xml. */
 export class CustomPropsParser implements XmlHandler {
   readonly items: Array<{ name: string; value: string | number | boolean | Date }> = [];
+
+  /** @param charge Counts each property kept against the read's maxCells budget (JSE-52). */
+  constructor(private readonly charge: (n: number) => void = () => {}) {}
   private name: string | undefined;
   private kind: string | undefined;
   private value = "";
@@ -238,6 +244,7 @@ export class CustomPropsParser implements XmlHandler {
           if (Number.isFinite(n)) out = n;
         }
     }
+    if (out !== undefined) this.charge(1);
     if (out !== undefined) this.items.push({ name: this.name, value: out });
     this.kind = "";
   }

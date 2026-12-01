@@ -8,7 +8,7 @@ import { SHEET_ABORT_INTERVAL, WorkbookParser } from "../../src/internal/read/wo
 import { XmlTokenizer } from "../../src/internal/read/xml-reader";
 import { writeZip } from "../../src/internal/zip/write";
 import { DEFAULT_READ_LIMITS, read, readSheetNames, type Progress } from "../../src/read";
-import { NS } from "./build";
+import { build, NS } from "./build";
 
 const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -389,7 +389,7 @@ describe("the abort signal while the workbook part and the sheet list are proces
 
 /** Parses a worksheet with the given <col> elements directly; returns the parser's column work and colProps. */
 function parseCols(cols: Array<[min: number, max: number, width: number]>): { work: number; colProps: unknown[] | undefined } {
-  const ctx = { warn: () => {}, countCell: () => {} } as unknown as ReadContext;
+  const ctx = { warn: () => {}, countCell: () => {}, charge: () => {}, checkAbort: () => {} } as unknown as ReadContext;
   const opts = { formulas: true, dates: "date", dateZone: "local", richText: "runs", rawText: false, date1904: false, maxRows: MAX_ROWS } as const;
   const parser = new SheetParser("S", "visible", ctx, EMPTY_STYLES, opts, "xl/worksheets/sheet1.xml");
   const tok = new XmlTokenizer(parser, 64);
@@ -421,6 +421,14 @@ describe("<col> ranges cost linear work (JSE-52)", () => {
     expect(work[2]! / work[1]!, work.join(", ")).toBeLessThanOrEqual(2.5);
     // One element per column and a few steps per element, never 16,384 per element.
     expect(work[2]!).toBeLessThanOrEqual(4 * MAX_COLS + 20 * 8000);
+  });
+
+  it("a lone range near the last column costs a few steps, not one per column before it", () => {
+    for (const [a, b] of [[MAX_COLS, MAX_COLS], [MAX_COLS - 2, MAX_COLS], [5000, 5001]] as const) {
+      const r = parseCols([[a, b, 7]]);
+      expect(r.work, `${a}:${b}`).toBeLessThanOrEqual(4 * (b - a + 1) + 4);
+      expect(r.colProps).toEqual(naiveCols([[a, b, 7]]));
+    }
   });
 
   it("the later element still wins where ranges overlap, within and across batches (same result as 2.1.0)", { timeout: 60_000 }, () => {
@@ -505,5 +513,163 @@ describe("the count-based abort checks do not depend on chunk sizes or elapsed t
         await expect(readSheetNames(bytes, { signal: stop })).rejects.toBe(stop.reason);
       }
     }
+  });
+});
+
+// ----------------------------------------------------------- maxCells budget
+
+describe("items the reader builds besides cells count against maxCells (JSE-52)", () => {
+  /** Exactly `n` charged items: maxCells n reads, n - 1 throws LimitError maxCells. */
+  async function expectCharged(label: string, bytes: Uint8Array, n: number, check?: (r: Awaited<ReturnType<typeof read>>) => void): Promise<void> {
+    const r = await read(bytes, { limits: { maxCells: n } });
+    check?.(r);
+    await expect(read(bytes, { limits: { maxCells: n - 1 } }), label).rejects.toMatchObject({
+      name: "LimitError",
+      code: "LIMIT_EXCEEDED",
+      details: { limit: "maxCells", max: n - 1, value: n },
+    });
+  }
+  const empty = "<sheetData/>";
+
+  it("column definitions: one per column object", async () => {
+    const bytes = await build({ sheets: [`<cols><col min="3" max="102" width="9" customWidth="1"/></cols>${empty}`] });
+    await expectCharged("cols", bytes, 100, (r) => expect(r.workbook.sheets[0]!.colProps!.filter(Boolean)).toHaveLength(100));
+  });
+
+  it("row properties of rows without cells: one per row", async () => {
+    const rows = Array.from({ length: 50 }, (_, i) => `<row r="${i + 1}" ht="30" customHeight="1"/>`).join("");
+    // A row given twice keeps one object, as before, and is counted once.
+    const bytes = await build({ sheets: [`<sheetData>${rows}<row r="1" hidden="1"/></sheetData>`] });
+    await expectCharged("rows", bytes, 50, (r) => expect(r.workbook.sheets[0]!.rowProps![0]).toEqual({ hidden: true }));
+  });
+
+  it("merges: one per mergeCell", async () => {
+    const m = Array.from({ length: 30 }, (_, i) => `<mergeCell ref="A${2 * i + 1}:B${2 * i + 1}"/>`).join("");
+    await expectCharged("merges", await build({ sheets: [`${empty}<mergeCells>${m}</mergeCells>`] }), 30, (r) => expect(r.workbook.sheets[0]!.merges).toHaveLength(30));
+  });
+
+  it("hyperlinks: one each, including the empty cell a hyperlink creates (100 links with maxCells 10 used to give 100 cells)", async () => {
+    const h = Array.from({ length: 100 }, (_, i) => `<hyperlink ref="A${i + 1}" location="'S'!A1"/>`).join("");
+    const bytes = await build({ sheets: [`${empty}<hyperlinks>${h}</hyperlinks>`] });
+    await expectCharged("hyperlinks", bytes, 100, (r) => expect(r.workbook.sheets[0]!.rows.filter(Boolean)).toHaveLength(100));
+    await expect(read(bytes, { limits: { maxCells: 10 } })).rejects.toMatchObject({ details: { limit: "maxCells" } });
+  });
+
+  it("selections of the first sheet view: one each", async () => {
+    const sel = Array.from({ length: 3 }, (_, i) => `<selection activeCell="B${i + 2}" sqref="B${i + 2}"/>`).join("");
+    await expectCharged("selections", await build({ sheets: [`<sheetViews><sheetView workbookViewId="0">${sel}</sheetView></sheetViews>${empty}`] }), 3);
+  });
+
+  it("defined names: one each, through read and readSheetNames", async () => {
+    const names = Array.from({ length: 25 }, (_, i) => `<definedName name="N${i}">Sheet1!$A$1</definedName>`).join("");
+    const bytes = await build({ sheets: [empty], workbookExtra: `<definedNames>${names}</definedNames>` });
+    await expectCharged("defined names", bytes, 25, (r) => expect(r.workbook.definedNames).toHaveLength(25));
+    await expect(readSheetNames(bytes, { limits: { maxCells: 24 } })).rejects.toMatchObject({ details: { limit: "maxCells" } });
+  });
+
+  it("style records: number formats, fonts, fills, gradient stops, borders, xfs and indexed colours", async () => {
+    const styles =
+      '<numFmts count="2"><numFmt numFmtId="164" formatCode="0.0"/><numFmt numFmtId="165" formatCode="0.00"/></numFmts>' +
+      '<fonts count="1"><font><sz val="11"/></font></fonts>' +
+      '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><gradientFill><stop position="0"><color rgb="FF000000"/></stop><stop position="1"><color rgb="FFFFFFFF"/></stop></gradientFill></fill></fills>' +
+      '<borders count="1"><border><left/></border></borders>' +
+      '<cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="164"/><xf numFmtId="165"/></cellXfs>' +
+      '<colors><indexedColors><rgbColor rgb="FF000000"/></indexedColors></colors>';
+    // 2 + 1 + 2 + 2 + 1 + 3 + 1
+    await expectCharged("styles", await build({ sheets: [empty], styles }), 12);
+  });
+
+  it("custom document properties: one each", async () => {
+    const PKG = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const props = Array.from({ length: 4 }, (_, i) => `<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="${i + 2}" name="P${i}"><vt:lpwstr>v</vt:lpwstr></property>`).join("");
+    const bytes = await build({
+      sheets: [empty],
+      parts: { "docProps/custom.xml": `<?xml version="1.0"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">${props}</Properties>` },
+      override: {
+        "_rels/.rels": `<?xml version="1.0"?><Relationships xmlns="${PKG}"><Relationship Id="rId1" Type="${REL}/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="${REL}/custom-properties" Target="docProps/custom.xml"/></Relationships>`,
+      },
+    });
+    await expectCharged("custom properties", bytes, 4, (r) => expect(r.workbook.properties?.custom).toHaveLength(4));
+  });
+
+  it("cells and other items share one budget across all sheets", async () => {
+    const bytes = await build({ sheets: [`<cols><col min="1" max="10" width="9" customWidth="1"/></cols><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>`, `<cols><col min="1" max="5" width="9" customWidth="1"/></cols>${empty}`] });
+    await expectCharged("mixed", bytes, 16);
+  });
+});
+
+describe("sheet entries that share one part (JSE-52)", () => {
+  /** `n` sheet entries whose relationships all point at one worksheet part. */
+  async function shared(n: number, sheetBody: string, sameRel = true): Promise<Uint8Array> {
+    const sheets = Array.from({ length: n }, (_, i) => `<sheet name="S${i}" sheetId="${i + 1}" r:id="${sameRel ? "rId1" : `rId${i + 1}`}"/>`).join("");
+    const rels = Array.from({ length: sameRel ? 1 : n }, (_, i) => `<Relationship Id="rId${i + 1}" Type="${REL}/worksheet" Target="worksheets/s.xml"/>`).join("");
+    return writeZip([
+      { name: "[Content_Types].xml", data: CT },
+      { name: "_rels/.rels", data: ROOT_RELS },
+      { name: "xl/workbook.xml", data: `<?xml version="1.0"?><workbook ${NS}><sheets>${sheets}</sheets></workbook>` },
+      { name: "xl/_rels/workbook.xml.rels", data: `<?xml version="1.0"?><Relationships xmlns="${PKG_REL}">${rels}</Relationships>` },
+      { name: "xl/worksheets/s.xml", data: `<?xml version="1.0"?><worksheet ${NS}>${sheetBody}</worksheet>` },
+    ]);
+  }
+  const FULL_WIDTH = '<cols><col min="1" max="16384" width="5" customWidth="1"/></cols><sheetData/>';
+
+  it("under the limits each entry reads the part as in 2.1.0: equal sheets, separate objects", async () => {
+    const body = '<cols><col min="2" max="4" width="20" customWidth="1"/></cols><sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData><mergeCells><mergeCell ref="A2:B2"/></mergeCells><hyperlinks><hyperlink ref="C1" location="S0!A1"/></hyperlinks>';
+    for (const sameRel of [true, false]) {
+      const r = await read(await shared(3, body, sameRel));
+      const [a, b, c] = r.workbook.sheets;
+      expect(r.workbook.sheets.map((x) => x.name)).toEqual(["S0", "S1", "S2"]);
+      expect({ ...b, name: "S0" }).toEqual(a);
+      expect({ ...c, name: "S0" }).toEqual(a);
+      expect(b!.rows).not.toBe(a!.rows);
+      expect(b!.colProps![1]).not.toBe(a!.colProps![1]);
+      expect(a!.colProps!.filter(Boolean)).toHaveLength(3);
+      expect(a!.rows[0]![0]!.value).toBe(7);
+    }
+  });
+
+  it("9,999 entries sharing a part with one full-width <col> are refused by maxCells, not by running out of memory", { timeout: 60_000 }, async () => {
+    const bytes = await shared(9999, FULL_WIDTH);
+    expect(bytes.length).toBeLessThan(200_000);
+    // With a small budget the refusal comes after a handful of sheets.
+    await expect(read(bytes, { limits: { maxCells: 100_000 } })).rejects.toMatchObject({ name: "LimitError", details: { limit: "maxCells", max: 100_000 } });
+    // The default trips once about 10,000,000 column objects exist (about 610 sheets), long before 9,999.
+    const sheetsSeen = new Set<string>();
+    await expect(read(bytes, { onProgress: (p: Progress) => void (p.sheet && sheetsSeen.add(p.sheet)) })).rejects.toMatchObject({
+      name: "LimitError",
+      details: { limit: "maxCells", max: DEFAULT_READ_LIMITS.maxCells },
+    });
+    expect(sheetsSeen.size).toBeLessThanOrEqual(Math.ceil(DEFAULT_READ_LIMITS.maxCells / MAX_COLS) + 1);
+  });
+});
+
+describe("abort checks in the per-sheet loop and the defined-names loop (JSE-52)", () => {
+  it("the per-sheet loop consults the signal for each entry, after the sheet list was built", async () => {
+    const n = 3000;
+    const bytes = await many(n);
+    const signal = countingSignal();
+    let atStyles = -1;
+    await read(bytes, { signal, onProgress: (p: Progress) => void (p.phase === "styles" && (atStyles = signal.count)) });
+    // n in the sheet-list pass, n more in the per-sheet loop.
+    expect(signal.count - atStyles).toBeGreaterThanOrEqual(2 * n);
+    let from = Infinity;
+    const stop = countingSignal((c) => c > from + n + n / 2);
+    await expect(read(bytes, { signal: stop, onProgress: (p: Progress) => void (p.phase === "styles" && (from = stop.count)) })).rejects.toBe(stop.reason);
+  });
+
+  it("the defined-names loop consults the signal for each name, after the sheets are read", async () => {
+    const n = 3000;
+    const names = Array.from({ length: n }, (_, i) => `<definedName name="N${i}">Sheet1!$A$1</definedName>`).join("");
+    const bytes = await build({ sheets: ["<sheetData/>"], workbookExtra: `<definedNames>${names}</definedNames>` });
+    const signal = countingSignal();
+    let atStyles = -1;
+    await read(bytes, { signal, onProgress: (p: Progress) => void (p.phase === "styles" && (atStyles = signal.count)) });
+    expect(signal.count - atStyles).toBeGreaterThanOrEqual(n);
+    // Flip once the last sheet has been parsed: only the defined-names loop is left.
+    let from = Infinity;
+    const stop = countingSignal((c) => c > from + n / 2);
+    await expect(
+      read(bytes, { signal: stop, onProgress: (p: Progress) => void (p.phase === "parse" && p.sheet === "Sheet1" && from === Infinity && (from = stop.count + 50)) }),
+    ).rejects.toBe(stop.reason);
   });
 });

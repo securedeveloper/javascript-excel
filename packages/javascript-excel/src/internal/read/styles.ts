@@ -164,7 +164,14 @@ export class StylesParser {
   private border: { b: Border; side?: keyof Border | undefined } | undefined;
   private xf: RawXf | undefined;
 
-  constructor(private readonly full: boolean) {}
+  /**
+   * @param charge Counts each record kept (number format, xf, font, fill, border,
+   *   gradient stop, indexed colour) against the read's maxCells budget (JSE-52).
+   */
+  constructor(
+    private readonly full: boolean,
+    private readonly charge: (n: number) => void = () => {},
+  ) {}
 
   open(name: string, a: XmlAttrs, empty: boolean): void {
     switch (name) {
@@ -189,7 +196,10 @@ export class StylesParser {
     if (sec === "numFmts" && name === "numFmt") {
       const id = int(a.get("numFmtId"));
       const code = a.get("formatCode");
-      if (id !== undefined && code !== undefined) this.numFmts.set(id, code);
+      if (id !== undefined && code !== undefined) {
+        this.charge(1);
+        this.numFmts.set(id, code);
+      }
       return;
     }
     if (sec === "cellXfs" && name === "xf") {
@@ -199,13 +209,17 @@ export class StylesParser {
         fillId: int(a.get("fillId")) ?? 0,
         borderId: int(a.get("borderId")) ?? 0,
       };
+      this.charge(1);
       this.xfs.push(this.xf);
       if (empty) this.xf = undefined;
       return;
     }
     if (sec === "indexedColors" && name === "rgbColor") {
       const rgb = a.get("rgb");
-      if (rgb && /^[0-9A-Fa-f]{8}$/.test(rgb)) (this.indexed ??= []).push(rgb.toUpperCase());
+      if (rgb && /^[0-9A-Fa-f]{8}$/.test(rgb)) {
+        this.charge(1);
+        (this.indexed ??= []).push(rgb.toUpperCase());
+      }
       return;
     }
     if (!this.full) return;
@@ -248,6 +262,7 @@ export class StylesParser {
         if (c) this.fill.pattern[name] = c;
       } else if (name === "color" && this.fillColorTarget === "stop" && this.fill?.gradient) {
         const c = color(a);
+        if (c) this.charge(1);
         if (c) this.fill.gradient.stops.push({ position: this.fill.stop ?? 0, color: c });
       }
       return;
@@ -322,7 +337,10 @@ export class StylesParser {
   text(): void {}
 
   private endFont(): void {
-    if (this.font) this.fonts.push(this.font.font);
+    if (this.font) {
+      this.charge(1);
+      this.fonts.push(this.font.font);
+    }
     this.font = undefined;
   }
 
@@ -331,6 +349,7 @@ export class StylesParser {
     let out: Fill | undefined;
     if (f?.gradient) out = f.gradient;
     else if (f?.pattern && f.pattern.pattern !== "none") out = f.pattern;
+    this.charge(1);
     this.fills.push(out);
     this.fill = undefined;
   }
@@ -338,6 +357,7 @@ export class StylesParser {
   private endBorder(): void {
     if (this.border) {
       const b = this.border.b;
+      this.charge(1);
       this.borders.push(Object.keys(b).length ? b : undefined);
     }
     this.border = undefined;

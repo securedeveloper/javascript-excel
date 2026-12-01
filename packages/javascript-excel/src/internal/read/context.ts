@@ -86,6 +86,22 @@ export class ReadContext {
     }
   }
 
+  /**
+   * Counts `n` items the reader builds besides cells (column and row property
+   * objects, merges, hyperlinks, selections, defined names, style records,
+   * custom properties) against maxCells, before they are built (JSE-52). A
+   * workbook can list one small part under many sheet entries, or one `<col>`
+   * can stand for 16,384 column objects, so these are budgeted like cells.
+   */
+  charge(n: number): void {
+    this.cells += n;
+    if (this.cells > this.limits.maxCells) {
+      throw new LimitError("LIMIT_EXCEEDED", `The workbook has more than maxCells (${this.limits.maxCells}) cells and other items (column and row properties, merges, hyperlinks, defined names, styles).`, {
+        details: { limit: "maxCells", value: this.cells, max: this.limits.maxCells },
+      });
+    }
+  }
+
   checkAbort(): void {
     throwIfAborted(this.signal);
   }

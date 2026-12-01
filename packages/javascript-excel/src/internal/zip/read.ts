@@ -186,6 +186,9 @@ function findEocd(bytes: Uint8Array): number {
   throw invalid("Not a zip file: no end-of-central-directory record.");
 }
 
+/** Bytes of a stored entry checksummed between two abort checks. */
+const STORED_CRC_STEP = 1024 * 1024;
+
 interface Span {
   start: number;
   end: number;
@@ -379,7 +382,11 @@ export function openZip(bytes: Uint8Array, options: OpenZipOptions = {}): ZipRea
     let produced = 0;
     if (info.method === 0) {
       countTotal(data.length);
-      crc = crc32(data);
+      // Checked whole before any byte is handed over, in 1 MiB steps with the signal consulted between them (JSE-52).
+      for (let at = 0; at < data.length; at += STORED_CRC_STEP) {
+        if (at > 0) throwIfAborted(signal);
+        crc = crc32(data.subarray(at, at + STORED_CRC_STEP), crc);
+      }
       produced = data.length;
       if (crc !== info.crc32) throw crcMismatch(info);
       yield data;
