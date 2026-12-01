@@ -69,12 +69,24 @@ function hasTime(d: Date, zone: "local" | "utc"): boolean {
     : d.getHours() !== 0 || d.getMinutes() !== 0 || d.getSeconds() !== 0 || d.getMilliseconds() !== 0;
 }
 
-/** 00:00 of `d`'s calendar day in `zone`. Setters, not the Date constructor, so years 0–99 stay themselves. */
+/** 00:00 of `d`'s calendar day in `zone`. Setters, not the Date constructor, so years 0–99 stay themselves. An invalid Date is returned as is. */
 function startOfDay(d: Date, zone: "local" | "utc"): Date {
+  if (Number.isNaN(d.getTime())) return d;
   const out = new Date(d.getTime());
   if (zone === "utc") out.setUTCHours(0, 0, 0, 0);
   else out.setHours(0, 0, 0, 0);
   return out;
+}
+
+/**
+ * 1899-12-31 in `zone`: Excel's day 0 ("1900-01-00") in the 1900 system. The
+ * reader puts time-only cells (serials 0 to <1) there; no stored date has that
+ * day, so a Date on it has a time and no day.
+ */
+function isExcelDayZero(d: Date, zone: "local" | "utc"): boolean {
+  return zone === "utc"
+    ? d.getUTCFullYear() === 1899 && d.getUTCMonth() === 11 && d.getUTCDate() === 31
+    : d.getFullYear() === 1899 && d.getMonth() === 11 && d.getDate() === 31;
 }
 
 function textOf(v: unknown): string | undefined {
@@ -217,7 +229,10 @@ function convert(v: unknown, col: InferredColumn, locale: ImportLocale, zone: "l
         d = order ? textToDate(t, order, zone) : parseDate(t, { zone });
       }
       if (d === undefined) return { ok: false };
-      return { ok: true, value: col.type === "day" ? startOfDay(d, zone) : d };
+      if (col.type !== "day") return { ok: true, value: d };
+      // A time-only cell (Excel's day 0) has no day. Text such as "1899-12-31" does.
+      if (v instanceof Date && isExcelDayZero(v, zone)) return { ok: false };
+      return { ok: true, value: startOfDay(d, zone) };
     }
     default:
       return { ok: true, value: v };

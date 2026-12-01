@@ -4,8 +4,9 @@
 // dateZone writes YYYY-MM-DD.
 import { afterEach, describe, expect, it } from "vitest";
 import { toCsv } from "../../src/csv";
+import { formatValue } from "../../src/format";
 import { coerceColumns, importDataset, inferColumnTypes, type ColumnType } from "../../src/import";
-import type { Sheet, Workbook } from "../../src/model";
+import type { CellInput, Sheet, Workbook } from "../../src/model";
 import { toUint8Array } from "../../src/write";
 
 const ds = (values: unknown[]) => ({
@@ -154,6 +155,65 @@ describe("importDataset with 'day'", () => {
     const r = await importDataset(await xlsx([local(2026, 10, 31, 8, 15)]), { dates: "serial", types: { reading: "day" } });
     expect(r.data[0]!["reading"]).toBeNull();
     expect(r.issues.map((i) => i.code)).toEqual(["TYPE"]);
+  });
+});
+
+describe("serials: time-only cells, sub-second values and float noise", () => {
+  /** One stored serial per row, with a number format, so the reader gives a Date. */
+  const serials = (values: number[], numFmt: string, extra: Partial<Workbook> = {}) =>
+    toUint8Array({ ...extra, sheets: [{ name: "S", rows: [["reading"], ...values.map((v): CellInput[] => [{ value: v, style: { numFmt } }])] }] });
+
+  for (const zone of ["local", "utc"] as const) {
+    const at = zone === "utc" ? utc : local;
+
+    it(`a time-only cell is not a day in the 1900 system (Excel's day 0), dateZone '${zone}'`, async () => {
+      const bytes = await serials([0.34375, 46326.34375], "hh:mm");
+      const r = await importDataset(bytes, { types: { reading: "day" }, dateZone: zone });
+      expect(r.data.map((row) => row["reading"])).toEqual([null, at(2026, 10, 31)]);
+      expect(r.issues.map((i) => [i.code, i.ref, i.severity])).toEqual([["TYPE", "A2", "error"]]);
+      // 'date' is unchanged: the time-only value stays on 1899-12-31.
+      const asDate = await importDataset(bytes, { types: { reading: "date" }, dateZone: zone });
+      expect(asDate.issues).toEqual([]);
+      expect(asDate.data[0]!["reading"]).toEqual(at(1899, 12, 31, 8, 15));
+    });
+
+    it(`the 1904 system can't tell a time-only cell from 1904-01-01, dateZone '${zone}'`, async () => {
+      const bytes = await serials([0.34375], "hh:mm", { date1904: true });
+      const r = await importDataset(bytes, { types: { reading: "day" }, dateZone: zone });
+      expect(r.issues).toEqual([]);
+      expect(r.data[0]!["reading"]).toEqual(at(1904, 1, 1));
+    });
+  }
+
+  it("a Date on 1899-12-31 given to coerceColumns is not a day either; text 1899-12-31 is", () => {
+    const r = coerce([local(1899, 12, 31, 8, 15), local(1899, 12, 31), "1899-12-31"], "day");
+    expect(r.data.map((row) => row["d"])).toEqual([null, null, local(1899, 12, 31)]);
+    expect(r.issues.map((i) => i.code)).toEqual(["TYPE", "TYPE"]);
+  });
+
+  it("sub-second times and float noise: the day of the instant the reader builds (milliseconds, rounded)", async () => {
+    const bytes = await serials([46326.5 + 0.5 / 86400, 46326 + 8.25 / 24, 46327 - 1e-10, 46327 - 1e-6], "yyyy-mm-dd hh:mm:ss");
+    const r = await importDataset(bytes, { types: { reading: "day" }, dateZone: "utc" });
+    // 12:00:00.500 and 08:15 (stored as 46326.343749999996) are the 31st; 1e-10 below midnight rounds to 00:00:00.000 of the 1st;
+    // 1e-6 of a day (86 ms) below midnight is still the 31st.
+    expect(r.data.map((row) => row["reading"])).toEqual([utc(2026, 10, 31), utc(2026, 10, 31), utc(2026, 11, 1), utc(2026, 10, 31)]);
+  });
+
+  it("is the day of the instant, not of Excel's display rounding (documented)", async () => {
+    const serial = 46326 + 86399.5 / 86400; // 2026-10-31 23:59:59.500
+    const r = await importDataset(await serials([serial], "yyyy-mm-dd"), { types: { reading: "day" }, dateZone: "utc" });
+    expect(r.data[0]!["reading"]).toEqual(utc(2026, 10, 31));
+    // Excel rounds to whole seconds when it displays, and shows the next day.
+    expect(formatValue(serial, "yyyy-mm-dd").text).toBe("2026-11-01");
+  });
+
+  it("an Invalid Date passes through coerceColumns, as for 'date'", () => {
+    const bad = new Date(Number.NaN);
+    for (const type of ["day", "date"] as const) {
+      const r = coerce([bad], type);
+      expect(r.issues, type).toEqual([]);
+      expect(r.data[0]!["d"], type).toBe(bad);
+    }
   });
 });
 
