@@ -23,6 +23,7 @@ export interface ParseConfig {
   strict: boolean;
   maxRows: number;
   maxFieldBytes: number;
+  maxCellTextLength: number;
   dateZone: "local" | "utc";
   maxWarnings: number;
 }
@@ -37,6 +38,8 @@ export interface ParseOutput {
 
 /** Default `maxFieldBytes`: 1 MiB of UTF-8 per field. */
 export const DEFAULT_MAX_FIELD_BYTES = 1_048_576;
+/** Default `maxCellTextLength`: 1 Mi UTF-16 code units per field, as `DEFAULT_READ_LIMITS` for xlsx (JSE-58). */
+export const DEFAULT_MAX_CELL_TEXT_LENGTH = 1_048_576;
 /** Default `maxWarnings`: warnings kept per parse before the cap (internal/warning-cap.ts) applies. */
 export const MAX_WARNINGS = 1000;
 
@@ -274,11 +277,21 @@ export class CsvParser {
 
   private checkSize(value: string, row: number, col: number): void {
     const max = this.cfg.maxFieldBytes;
-    if (value.length * 3 <= max) return; // a UTF-16 code unit is at most 3 UTF-8 bytes
-    const bytes = utf8Length(value);
-    if (bytes > max) {
-      throw new LimitError("LIMIT_EXCEEDED", `Field at row ${row + 1} is ${bytes} bytes; maxFieldBytes is ${max}.`, {
-        details: { limit: "maxFieldBytes", value: bytes, max, ref: cellRef(row, col) },
+    if (value.length * 3 > max) {
+      // A UTF-16 code unit is at most 3 UTF-8 bytes, so shorter fields need no count.
+      const bytes = utf8Length(value);
+      if (bytes > max) {
+        throw new LimitError("LIMIT_EXCEEDED", `Field at row ${row + 1} is ${bytes} bytes; maxFieldBytes is ${max}.`, {
+          details: { limit: "maxFieldBytes", value: bytes, max, ref: cellRef(row, col) },
+        });
+      }
+    }
+    // Checked after maxFieldBytes, so with both defaults (1 MiB, 1 Mi) a long field is still
+    // reported as maxFieldBytes, as before 2.3: it has at least as many bytes as characters.
+    const maxText = this.cfg.maxCellTextLength;
+    if (value.length > maxText) {
+      throw new LimitError("LIMIT_EXCEEDED", `Field at row ${row + 1} is ${value.length} characters; maxCellTextLength is ${maxText}.`, {
+        details: { limit: "maxCellTextLength", value: value.length, max: maxText, ref: cellRef(row, col) },
       });
     }
   }
@@ -313,6 +326,7 @@ function validateConfig(cfg: ParseConfig): void {
   if (cfg.delimiterCandidates !== undefined) checkCandidates(cfg.delimiterCandidates, cfg.quote);
   if (!(cfg.maxRows >= 0)) throw new TypeError("maxRows must be a non-negative number");
   if (!(cfg.maxFieldBytes > 0)) throw new TypeError("maxFieldBytes must be a positive number");
+  if (!(cfg.maxCellTextLength > 0)) throw new TypeError("maxCellTextLength must be a positive number");
   checkMaxWarnings("maxWarnings", cfg.maxWarnings);
 }
 

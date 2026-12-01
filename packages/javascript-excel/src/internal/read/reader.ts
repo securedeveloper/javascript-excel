@@ -3,6 +3,7 @@
  */
 
 import type { BinaryInput } from "../../binary";
+import { excerpt } from "../excerpt";
 import { FormatError } from "../../errors";
 import type { Cell, DefinedName, DocProperties, RichText, Sheet, Workbook } from "../../model";
 import type { ReadLimits, ReadOptions, ReadResult, SheetInfo } from "../../read";
@@ -258,7 +259,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   const stylesRel = relOf("styles");
   if (stylesRel) {
     const entry = pkg.part(stylesRel.target);
-    if (!entry) ctx.warn("MISSING_PART", `The styles part ${stylesRel.target} is missing; default styles were used.`, { part: stylesRel.target, partKind: "styles" });
+    if (!entry) ctx.warn("MISSING_PART", `The styles part ${excerpt(stylesRel.target)} is missing; default styles were used.`, { part: stylesRel.target, partKind: "styles" });
     else {
       const sp = new StylesParser(o.styles !== false, (n) => ctx.charge(n));
       await ctx.parse(entry, sp);
@@ -271,7 +272,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   const themeRel = relOf("theme");
   if (themeRel && o.styles !== false) {
     const entry = pkg.part(themeRel.target);
-    if (!entry) ctx.warn("MISSING_PART", `The theme part ${themeRel.target} is missing; the default theme applies.`, { part: themeRel.target, partKind: "theme" });
+    if (!entry) ctx.warn("MISSING_PART", `The theme part ${excerpt(themeRel.target)} is missing; the default theme applies.`, { part: themeRel.target, partKind: "theme" });
     else {
       const tp = new ThemeParser();
       if (await optional(ctx, entry.name, "theme", () => ctx.parse(entry, tp))) theme = tp.result();
@@ -286,10 +287,10 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   const sstRel = relOf("sharedStrings");
   if (sstRel) {
     const entry = pkg.part(sstRel.target);
-    if (!entry) ctx.warn("MISSING_PART", `The shared strings part ${sstRel.target} is missing; cells that use it are empty.`, { part: sstRel.target, partKind: "sharedStrings" });
+    if (!entry) ctx.warn("MISSING_PART", `The shared strings part ${excerpt(sstRel.target)} is missing; cells that use it are empty.`, { part: sstRel.target, partKind: "sharedStrings" });
     else if (deferred) sstEntry = entry;
     else {
-      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings, Infinity, (n) => ctx.charge(n));
+      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings, Infinity, (n) => ctx.charge(n), limits.maxCellTextLength);
       await ctx.parse(entry, sp);
       sst = sp.strings;
     }
@@ -325,7 +326,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
     parser.deferred = deferred;
     const part = rel ? pkg.part(rel.target) : undefined;
     if (!part) {
-      ctx.warn("MISSING_PART", `The part for sheet "${entry.name}" is missing; the sheet is empty.`, { sheet: entry.name, partKind: "worksheet" });
+      ctx.warn("MISSING_PART", `The part for sheet "${excerpt(entry.name)}" is missing; the sheet is empty.`, { sheet: entry.name, partKind: "worksheet" });
       sheets.push(parser.finish([]));
       continue;
     }
@@ -349,7 +350,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   if (sstEntry && deferred && deferred.cells.length === 0) ctx.consumed.add(sstEntry.name);
   if (deferred && deferred.cells.length > 0) {
     if (sstEntry) {
-      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings, deferred.maxIndex + 1, (n) => ctx.charge(n));
+      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings, deferred.maxIndex + 1, (n) => ctx.charge(n), limits.maxCellTextLength);
       await ctx.parse(sstEntry, sp);
       sst = sp.strings;
     }
@@ -448,7 +449,7 @@ async function optional(ctx: ReadContext, part: string, partKind: ExcelPartKind,
     return true;
   } catch (err) {
     if (err instanceof FormatError && err.code === "XML_MALFORMED") {
-      ctx.warn("BROKEN_OPTIONAL_PART", `${part} is not well-formed XML and was skipped.`, { part, partKind });
+      ctx.warn("BROKEN_OPTIONAL_PART", `${excerpt(part)} is not well-formed XML and was skipped.`, { part, partKind });
       return false;
     }
     throw err;

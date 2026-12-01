@@ -4,6 +4,7 @@
  */
 
 import { FormatError } from "../../errors";
+import { excerpt } from "../excerpt";
 import type { ZipEntryInfo } from "../zip/read";
 import type { ReadContext } from "./context";
 import type { XmlAttrs } from "./xml-reader";
@@ -30,7 +31,7 @@ export class Package {
       if (e.name.endsWith("/")) continue; // directory entries
       const key = e.name.toLowerCase();
       if (this.parts.has(key)) {
-        throw new FormatError("ZIP_INVALID", `Part names ${this.parts.get(key)!.name} and ${e.name} differ only in case.`, {
+        throw new FormatError("ZIP_INVALID", `Part names ${excerpt(this.parts.get(key)!.name)} and ${excerpt(e.name)} differ only in case.`, {
           details: { entry: e.name },
         });
       }

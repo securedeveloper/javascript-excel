@@ -15,6 +15,7 @@
  */
 
 import { FormatError, LimitError } from "../../errors";
+import { excerpt } from "../excerpt";
 import { decodeUtf8Strict } from "../platform";
 import { concatBytes, throwIfAborted, type SignalLike } from "./bytes";
 import { nativeCodec, type ZipCodec } from "./codec";
@@ -288,20 +289,20 @@ export function openZip(bytes: Uint8Array, options: OpenZipOptions = {}): ZipRea
 
     const name = decodeName(rawName, flags, extra);
     if (flags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTION) || method === METHOD_AES) {
-      throw new FormatError("ZIP_ENCRYPTED", `Entry ${name} is encrypted.`, { details: { entry: name } });
+      throw new FormatError("ZIP_ENCRYPTED", `Entry ${excerpt(name)} is encrypted.`, { details: { entry: name } });
     }
     if (method !== 0 && method !== 8) {
-      throw new FormatError("ZIP_UNSUPPORTED_METHOD", `Entry ${name} uses compression method ${method}.`, {
+      throw new FormatError("ZIP_UNSUPPORTED_METHOD", `Entry ${excerpt(name)} uses compression method ${method}.`, {
         details: { entry: name, method },
       });
     }
-    if (method === 0 && compressedSize !== size) throw invalid(`Stored entry ${name} has mismatched sizes.`);
-    if (byName.has(name)) throw invalid(`Duplicate entry name: ${name}`, { entry: name });
+    if (method === 0 && compressedSize !== size) throw invalid(`Stored entry ${excerpt(name)} has mismatched sizes.`);
+    if (byName.has(name)) throw invalid(`Duplicate entry name: ${excerpt(name)}`, { entry: name });
 
     // The local header must agree with the central record.
     const l = new Cursor(bytes, localOffset);
     if (localOffset + 30 > cdOffset || l.u32() !== SIG_LOCAL) {
-      throw invalid(`Bad local header for ${name}.`, { entry: name });
+      throw invalid(`Bad local header for ${excerpt(name)}.`, { entry: name });
     }
     l.u16(); // version needed
     const lFlags = l.u16();
@@ -325,11 +326,11 @@ export function openZip(bytes: Uint8Array, options: OpenZipOptions = {}): ZipRea
         (lCompressed === compressedSize || lCompressed === 0xffffffff) &&
         (lSize === size || lSize === 0xffffffff);
     }
-    if (!agrees) throw invalid(`Local header disagrees with the central directory for ${name}.`, { entry: name });
+    if (!agrees) throw invalid(`Local header disagrees with the central directory for ${excerpt(name)}.`, { entry: name });
 
     const dataOffset = l.pos;
     const dataEnd = dataOffset + compressedSize;
-    if (dataEnd > cdOffset) throw invalid(`Data of ${name} runs into the central directory.`, { entry: name });
+    if (dataEnd > cdOffset) throw invalid(`Data of ${excerpt(name)} runs into the central directory.`, { entry: name });
     spans.push({ start: localOffset, end: dataEnd, name });
 
     const info: ZipEntryInfo = Object.freeze({
@@ -375,7 +376,7 @@ export function openZip(bytes: Uint8Array, options: OpenZipOptions = {}): ZipRea
     const info = resolve(entry);
     throwIfAborted(signal);
     if (info.size > limits.maxEntryBytes) {
-      throw limitError("maxEntryBytes", info.size, limits.maxEntryBytes, `Entry ${info.name}`);
+      throw limitError("maxEntryBytes", info.size, limits.maxEntryBytes, `Entry ${excerpt(info.name)}`);
     }
     const data = bytes.subarray(info.dataOffset, info.dataOffset + info.compressedSize);
     let crc = 0;
@@ -399,12 +400,12 @@ export function openZip(bytes: Uint8Array, options: OpenZipOptions = {}): ZipRea
     );
     for await (const chunk of chunks) {
       produced += chunk.length;
-      if (produced > info.size) throw invalid(`Entry ${info.name} is larger than declared.`, { entry: info.name });
+      if (produced > info.size) throw invalid(`Entry ${excerpt(info.name)} is larger than declared.`, { entry: info.name });
       countTotal(chunk.length);
       crc = crc32(chunk, crc);
       yield chunk;
     }
-    if (produced !== info.size) throw invalid(`Entry ${info.name} is smaller than declared.`, { entry: info.name });
+    if (produced !== info.size) throw invalid(`Entry ${excerpt(info.name)} is smaller than declared.`, { entry: info.name });
     if (crc !== info.crc32) throw crcMismatch(info);
   }
 
@@ -424,5 +425,5 @@ export function openZip(bytes: Uint8Array, options: OpenZipOptions = {}): ZipRea
 }
 
 function crcMismatch(info: ZipEntryInfo): FormatError {
-  return new FormatError("ZIP_CRC_MISMATCH", `CRC-32 mismatch in ${info.name}.`, { details: { entry: info.name } });
+  return new FormatError("ZIP_CRC_MISMATCH", `CRC-32 mismatch in ${excerpt(info.name)}.`, { details: { entry: info.name } });
 }

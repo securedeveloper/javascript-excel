@@ -113,15 +113,74 @@ export function applyMapping(dataset: MappableDataset, mapping: ColumnMapping, s
   return result;
 }
 
-/** @internal applyMapping plus each source column key's key in the rows (columns the mapping drops are absent). */
-export function applyMappingDetailed(dataset: MappableDataset, mapping: ColumnMapping, schema: ImportSchema): MappedDataset & { sources: Map<string, string> } {
+/**
+ * @internal applyMapping plus each source column key's key in the rows (columns the mapping drops are absent).
+ * With `onIssue`, issues go there with the index of their data row (-1 for field-level ones) instead of into
+ * `issues` (JSE-58).
+ */
+export function applyMappingDetailed(
+  dataset: MappableDataset,
+  mapping: ColumnMapping,
+  schema: ImportSchema,
+  onIssue?: (issue: ImportIssue, index: number) => void,
+): MappedDataset & { sources: Map<string, string> } {
+  const { columns, plan, issues: fieldIssues, sources, byKey, fields } = mappingPlan(dataset.columns, mapping, schema);
+  const rowNumbers = dataset.data.map((_, i) => dataset.rowNumbers?.[i] ?? i + 2);
+  const issues: ImportIssue[] = [];
+  const report = onIssue ?? ((issue: ImportIssue): void => void issues.push(issue));
+  for (const issue of fieldIssues) report(issue, -1);
+  // Only mapped required fields are checked per row; an unmapped one already has MAPPING_MISSING.
+  const required = fields.filter(([name, spec]) => spec.required && plan.some((p) => p.out === name && p.from !== null)).map(([name]) => name);
+  const data = dataset.data.map((row, i) => {
+    const out = Object.create(null) as Record<string, unknown>;
+    for (const { out: k, from } of plan) out[k] = from === null ? null : (row[from] ?? null);
+    for (const name of required) {
+      const v = out[name];
+      if (v === null || v === undefined || (typeof v === "string" && v.trim() === "")) {
+        const from = plan.find((p) => p.out === name)!.from!;
+        const letter = byKey.get(from)?.letter;
+        report(
+          {
+            row: rowNumbers[i]!,
+            field: name,
+            column: from,
+            ...(letter ? { ref: `${letter}${rowNumbers[i]}` } : {}),
+            code: "REQUIRED",
+            message: `Row ${rowNumbers[i]}: "${name}" is required.`,
+            severity: "error",
+          },
+          i,
+        );
+      }
+    }
+    return out;
+  });
+  return { columns, data, rowNumbers, issues, sources };
+}
+
+/**
+ * @internal What a mapping does, without the rows: the output columns, where each comes from, the
+ * MAPPING_MISSING issues and each kept source column's key in the rows. importDataset needs `sources`
+ * before it converts any value, to drop the issues of columns the mapping drops as they occur (JSE-58).
+ */
+export function mappingPlan(
+  sourceColumns: MappableDataset["columns"],
+  mapping: ColumnMapping,
+  schema: ImportSchema,
+): {
+  columns: ImportedColumn[];
+  plan: Array<{ out: string; from: string | null }>;
+  issues: ImportIssue[];
+  sources: Map<string, string>;
+  byKey: Map<string, MappableDataset["columns"][number]>;
+  fields: Array<[string, FieldSpec]>;
+} {
   const fields = fieldsOf(schema);
-  const byKey = new Map(dataset.columns.map((c, i) => [c.key, { ...c, index: i }]));
+  const byKey = new Map(sourceColumns.map((c) => [c.key, c]));
   for (const [name] of fields) {
     const col = Object.hasOwn(mapping, name) ? mapping[name] : null;
     if (col !== null && col !== undefined && !byKey.has(col)) throw new TypeError(`mapping.${name}: no column with key ${JSON.stringify(col)}`);
   }
-  const rowNumbers = dataset.data.map((_, i) => dataset.rowNumbers?.[i] ?? i + 2);
   const issues: ImportIssue[] = [];
   const columns: ImportedColumn[] = [];
   // from null: a field without a column. It still gets a column and a null in
@@ -145,7 +204,7 @@ export function applyMappingDetailed(dataset: MappableDataset, mapping: ColumnMa
   }
   if (schema.unmapped === "keep") {
     const mapped = new Set(plan.map((p) => p.from).filter((f): f is string => f !== null));
-    for (const c of dataset.columns) {
+    for (const c of sourceColumns) {
       if (mapped.has(c.key)) continue;
       let key = c.key;
       for (let n = 2; used.has(key); n++) key = `${c.key}_${n}`;
@@ -154,30 +213,7 @@ export function applyMappingDetailed(dataset: MappableDataset, mapping: ColumnMa
       plan.push({ out: key, from: c.key });
     }
   }
-  // Only mapped required fields are checked per row; an unmapped one already has MAPPING_MISSING.
-  const required = fields.filter(([name, spec]) => spec.required && plan.some((p) => p.out === name && p.from !== null)).map(([name]) => name);
-  const data = dataset.data.map((row, i) => {
-    const out = Object.create(null) as Record<string, unknown>;
-    for (const { out: k, from } of plan) out[k] = from === null ? null : (row[from] ?? null);
-    for (const name of required) {
-      const v = out[name];
-      if (v === null || v === undefined || (typeof v === "string" && v.trim() === "")) {
-        const from = plan.find((p) => p.out === name)!.from!;
-        const letter = byKey.get(from)?.letter;
-        issues.push({
-          row: rowNumbers[i]!,
-          field: name,
-          column: from,
-          ...(letter ? { ref: `${letter}${rowNumbers[i]}` } : {}),
-          code: "REQUIRED",
-          message: `Row ${rowNumbers[i]}: "${name}" is required.`,
-          severity: "error",
-        });
-      }
-    }
-    return out;
-  });
   const sources = new Map<string, string>();
   for (const p of plan) if (p.from !== null) sources.set(p.from, p.out);
-  return { columns, data, rowNumbers, issues, sources };
+  return { columns, plan, issues, sources, byKey, fields };
 }

@@ -11,11 +11,13 @@ import type { CellInput, Sheet } from "../../model";
 import { detectFormat, read, readSheetNames, type ReadLimits, type SheetInfo } from "../../read";
 import type { AbortSignalLike } from "../../signal";
 import type { ExcelWarning } from "../../warnings";
+import { DEFAULT_MAX_FIELD_BYTES } from "../csv/parse";
+import { excerpt } from "../excerpt";
 import { toBytes } from "../input";
 import { checkMaxWarnings } from "../warning-cap";
 import { DEFAULT_MAX_SCAN, detectHeader, type ImportLocale } from "./header";
-import { applyMappingDetailed, mapColumns, type ColumnMapping, type ImportedColumn, type ImportSchema } from "./mapping";
-import { coerceColumns, inferDetailed, type ColumnType, type ImportIssue, type InferredColumn } from "./types";
+import { applyMappingDetailed, mapColumns, mappingPlan, type ColumnMapping, type ImportedColumn, type ImportSchema } from "./mapping";
+import { coerceInto, inferDetailed, type ColumnType, type ImportIssue, type ImportIssueCode, type InferredColumn } from "./types";
 
 export interface ImportProgress {
   phase: "unzip" | "parse" | "dataset";
@@ -43,7 +45,16 @@ export interface ImportDatasetOptions {
   mapping?: ColumnMapping | undefined;
   maxRows?: number | undefined;
   preview?: number | undefined;
-  /** Reader limits for xlsx; `maxWarnings` also caps the warnings of a CSV file. */
+  /**
+   * Issues kept in `issues` (added in 2.3). Past it, an issue is counted in `meta.droppedIssues`
+   * instead, unless it is the first of its code, so every kind of issue that occurred is listed at
+   * least once (and so is an `error` severity, if any). An integer of at least 1; default 100,000.
+   */
+  maxIssues?: number | undefined;
+  /**
+   * Reader limits for xlsx. For a CSV file, `maxWarnings` caps its warnings and
+   * `maxCellTextLength` limits its fields (raising CSV's 1 MiB `maxFieldBytes` to match).
+   */
   limits?: Partial<ReadLimits> | undefined;
   signal?: AbortSignalLike | undefined;
   onProgress?: ((p: ImportProgress) => void) | undefined;
@@ -64,6 +75,42 @@ export interface ImportMeta {
   truncated: boolean;
   mapping?: ColumnMapping | undefined;
   unmappedColumns?: string[] | undefined;
+  /** Set only when `maxIssues` dropped issues: how many, by code (added in 2.3). */
+  droppedIssues?: DroppedIssues | undefined;
+}
+
+/** Issues `maxIssues` kept out of `ImportDatasetResult.issues`. */
+export interface DroppedIssues {
+  total: number;
+  byCode: Partial<Record<ImportIssueCode, number>>;
+}
+
+/** Default `maxIssues`. */
+export const DEFAULT_MAX_ISSUES = 100_000;
+
+/**
+ * The issue list of one import, bounded (JSE-58). Every issue is kept until
+ * `max` are; after that an issue is kept only if it is the first of its code,
+ * and the others are counted. A code's severity never varies, so a list cut
+ * short still has an `error` issue whenever one was dropped.
+ */
+class IssueCap {
+  readonly issues: ImportIssue[] = [];
+  dropped: DroppedIssues | undefined;
+  private readonly codes = new Set<ImportIssueCode>();
+
+  constructor(private readonly max: number) {}
+
+  add(issue: ImportIssue): void {
+    if (this.issues.length < this.max || !this.codes.has(issue.code)) {
+      this.issues.push(issue);
+      this.codes.add(issue.code);
+      return;
+    }
+    const d = (this.dropped ??= { total: 0, byCode: {} });
+    d.total++;
+    d.byCode[issue.code] = (d.byCode[issue.code] ?? 0) + 1;
+  }
 }
 
 export interface ImportDatasetResult {
@@ -111,25 +158,31 @@ function readCap(options: ImportDatasetOptions): number | undefined {
 }
 
 /**
- * Issues after mapping: `field` becomes the key in the rows, issues on
- * columns the mapping drops go, and a cell with a TYPE issue gets no
- * REQUIRED issue as well (its value didn't convert; it wasn't empty).
+ * Takes each issue as it occurs, in the order 2.2 listed them, and keeps it
+ * subject to the cap. With a mapping (`sources`, from source column key to
+ * its key in the rows): `field` becomes the key in the rows, issues on
+ * columns the mapping drops go, and a cell with a TYPE issue gets no REQUIRED
+ * issue as well (its value didn't convert; it wasn't empty), also when the
+ * cap dropped the TYPE issue. Before JSE-58 the whole list was built first
+ * and then filtered; now nothing unbounded is built.
  */
-function renameIssues(issues: ImportIssue[], sources: Map<string, string>): ImportIssue[] {
-  const cell = (row: number, column: string): string => `${row}\u0000${column}`;
-  const typed = new Set(issues.filter((i) => i.code === "TYPE" && i.column !== undefined).map((i) => cell(i.row, i.column!)));
-  const out: ImportIssue[] = [];
-  for (const i of issues) {
-    if (i.column === undefined) {
-      out.push(i);
-      continue;
+function issueSink(cap: IssueCap, sources: Map<string, string> | undefined, rows: number): (issue: ImportIssue, index?: number) => void {
+  // Per source column, the data rows whose value failed TYPE (only needed with a mapping).
+  const typed = new Map<string, Uint8Array>();
+  return (issue, index = -1) => {
+    if (sources && issue.column !== undefined) {
+      const field = sources.get(issue.column);
+      if (field === undefined) return;
+      if (index >= 0 && issue.code === "TYPE") {
+        let marks = typed.get(issue.column);
+        if (!marks) typed.set(issue.column, (marks = new Uint8Array(rows)));
+        marks[index] = 1;
+      }
+      if (index >= 0 && issue.code === "REQUIRED" && typed.get(issue.column)?.[index] === 1) return;
+      if (issue.field !== field) issue = { ...issue, field };
     }
-    const field = sources.get(i.column);
-    if (field === undefined) continue;
-    if (i.code === "REQUIRED" && typed.has(cell(i.row, i.column))) continue;
-    out.push(i.field === field ? i : { ...i, field });
-  }
-  return out;
+    cap.add(issue);
+  };
 }
 
 export async function importDataset(input: string | BinaryInput, options: ImportDatasetOptions = {}): Promise<ImportDatasetResult> {
@@ -144,6 +197,9 @@ export async function importDataset(input: string | BinaryInput, options: Import
   // Checked here so both formats name the option the caller passed (readCsv's own message says maxWarnings).
   if (o.limits?.maxWarnings !== undefined) checkMaxWarnings("limits.maxWarnings", o.limits.maxWarnings);
   checkCount("preview", o.preview, 0);
+  checkCount("maxIssues", o.maxIssues, 1);
+  const maxText = o.limits?.maxCellTextLength;
+  if (maxText !== undefined && (typeof maxText !== "number" || !(maxText > 0))) throw new TypeError("limits.maxCellTextLength must be a positive number");
   if (typeof o.header === "object" && o.header !== null) {
     checkCount("header.rows", o.header.rows, 1);
     checkCount("header.row", o.header.row, 0);
@@ -197,6 +253,10 @@ export async function importDataset(input: string | BinaryInput, options: Import
       encoding: o.encoding,
       maxRows: cap,
       maxWarnings: o.limits?.maxWarnings,
+      // One limit for both formats: with maxCellTextLength given, the byte limit follows it
+      // (at most 3 UTF-8 bytes per code unit), so a field it allows is not refused for its bytes.
+      maxCellTextLength: maxText,
+      maxFieldBytes: maxText === undefined ? undefined : Math.max(DEFAULT_MAX_FIELD_BYTES, 3 * maxText),
       signal: o.signal,
       inferTypes: false,
     });
@@ -272,11 +332,12 @@ export async function importDataset(input: string | BinaryInput, options: Import
     range: o.range,
     skipTotals: o.skipTotals ?? "auto",
   });
-  const issues: ImportIssue[] = [];
+  const issueCap = new IssueCap(o.maxIssues ?? DEFAULT_MAX_ISSUES);
+  const issues = issueCap.issues;
   const base = { header: { rows: headerRows, detected, ...(confidence ? { confidence } : {}) }, range: ds.range ?? "", totalsRowSkipped: ds.totalsSkipped };
 
   if (ds.range === undefined || ds.columns.length === 0) {
-    issues.push({ row: 0, code: "EMPTY", message: "The file has no data.", severity: "warning" });
+    issueCap.add({ row: 0, code: "EMPTY", message: "The file has no data.", severity: "warning" });
     progress("dataset", 1);
     return { columns: [], data: [], rowNumbers: [], issues, warnings, meta: { ...(meta as ImportMeta), ...base, truncated: false } };
   }
@@ -293,24 +354,11 @@ export async function importDataset(input: string | BinaryInput, options: Import
       details: { limit: "maxRows", value: data.length, max: o.maxRows },
     });
   }
-  if (data.length === 0) issues.push({ row: 0, code: "EMPTY", message: "The file has a header but no data rows.", severity: "warning" });
+  if (data.length === 0) issueCap.add({ row: 0, code: "EMPTY", message: "The file has a header but no data rows.", severity: "warning" });
 
-  // Error cells.
-  if ((o.errorCells ?? "null") === "null") {
-    for (let i = 0; i < data.length; i++) {
-      const row = data[i]!;
-      for (const c of ds.columns) {
-        const v = row[c.key];
-        if (!isError(v)) continue;
-        row[c.key] = null;
-        const ref = `${c.letter}${rowNumbers[i]}`;
-        issues.push({ row: rowNumbers[i]!, field: c.key, column: c.key, ref, code: "ERROR_CELL", message: `${ref} holds the error ${v.error}; read as empty.`, severity: "warning" });
-      }
-    }
-  }
-  throwIfAborted(o.signal);
-
-  // 5. Types (forced by `types` or by schema fields; inferred otherwise).
+  // The forced types and the mapping are decided before any issue is reported, so issues on columns
+  // the mapping drops are never kept (JSE-58). Both only read the columns, and throw on bad options
+  // in the same order as before.
   const keyOf = (name: string): string => {
     const byKey = ds.columns.find((c) => c.key === name);
     if (byKey) return byKey.key;
@@ -321,6 +369,25 @@ export async function importDataset(input: string | BinaryInput, options: Import
   const forced = new Map<string, ColumnType>();
   if (typeof o.types === "object" && o.types !== null) for (const name of Object.keys(o.types)) forced.set(keyOf(name), o.types[name]!);
   const mapped = o.schema && o.preview === undefined ? mapColumns(ds.columns, o.schema, o.mapping) : undefined;
+  const sources = mapped ? mappingPlan(ds.columns, mapped.mapping, o.schema!).sources : undefined;
+  const report = issueSink(issueCap, sources, data.length);
+
+  // Error cells.
+  if ((o.errorCells ?? "null") === "null") {
+    for (let i = 0; i < data.length; i++) {
+      const row = data[i]!;
+      for (const c of ds.columns) {
+        const v = row[c.key];
+        if (!isError(v)) continue;
+        row[c.key] = null;
+        const ref = `${c.letter}${rowNumbers[i]}`;
+        report({ row: rowNumbers[i]!, field: c.key, column: c.key, ref, code: "ERROR_CELL", message: `${ref} holds the error ${excerpt(String(v.error))}; read as empty.`, severity: "warning" });
+      }
+    }
+  }
+  throwIfAborted(o.signal);
+
+  // 5. Types (forced by `types` or by schema fields; inferred otherwise).
   if (mapped) {
     for (const [field, spec] of Object.entries(o.schema!.fields)) {
       const col = mapped.mapping[field];
@@ -341,25 +408,23 @@ export async function importDataset(input: string | BinaryInput, options: Import
       if (mode === "infer") plan[inf.key] = inf;
       typeOf.set(inf.key, inf.type);
       if (inf.ambiguousDates) {
-        issues.push({ row: 0, field: inf.key, column: inf.key, code: "DATE_ORDER_AMBIGUOUS", message: `Column "${inf.key}" looks like dates, but the day/month order can't be told from the data; set locale.dateOrder.`, severity: "warning" });
+        report({ row: 0, field: inf.key, column: inf.key, code: "DATE_ORDER_AMBIGUOUS", message: `Column "${excerpt(inf.key)}" looks like dates, but the day/month order can't be told from the data; set locale.dateOrder.`, severity: "warning" });
       }
     }
   }
-  const coerced = coerceColumns(dsLike, plan, { locale, dateZone: zone });
-  issues.push(...coerced.issues);
+  const coerced = { data: coerceInto(dsLike, plan, { locale, dateZone: zone }, report) };
   const typedColumns = ds.columns.map((c) => ({ key: c.key, title: c.title, letter: c.letter, type: typeOf.get(c.key) ?? "mixed" }));
   progress("dataset", 0.97);
 
   // 6. Mapping.
   let result: { columns: ImportedColumn[]; data: Array<Record<string, unknown>>; rowNumbers: number[] };
   if (mapped) {
-    const { sources, ...m } = applyMappingDetailed({ columns: typedColumns, data: coerced.data, rowNumbers }, mapped.mapping, o.schema!);
-    issues.push(...m.issues);
+    const { sources: _sources, issues: _none, ...m } = applyMappingDetailed({ columns: typedColumns, data: coerced.data, rowNumbers }, mapped.mapping, o.schema!, report);
     result = m;
-    issues.splice(0, issues.length, ...renameIssues(issues, sources));
     meta.mapping = mapped.mapping;
     meta.unmappedColumns = mapped.unmapped;
   } else result = { columns: typedColumns, data: coerced.data, rowNumbers };
   progress("dataset", 1);
+  if (issueCap.dropped) meta.droppedIssues = issueCap.dropped;
   return { ...result, issues, warnings, meta: { ...(meta as ImportMeta), ...base, truncated } };
 }
