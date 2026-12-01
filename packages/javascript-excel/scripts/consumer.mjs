@@ -204,6 +204,10 @@ const bytes: Promise<Uint8Array> = client.write({ sheets: [{ name: "S", rows: [[
 const fromWorker = client.read(new Uint8Array(0), { transfer: true, onWarning: (w) => void w.code });
 const asText: Promise<string> = client.toCsv([["a"]]);
 void bytes; void fromWorker; void asText; void exposeWorker;
+import { importDataset as importFile, parseDate, type ImportLocale } from ${JSON.stringify(`${pkg.name}/import`)};
+const meterLocale: ImportLocale = { decimal: ",", group: ".", dateOrder: "DMY", twoDigitYearPivot: 30 };
+const twoDigit: Date | undefined = parseDate("31.10.26", { order: "DMY", zone: undefined, twoDigitYearPivot: 30 });
+void importFile("d\\n31.10.26", { locale: meterLocale }); void twoDigit;
 `;
 
 const RENDER_FIXTURE = `

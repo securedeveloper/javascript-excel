@@ -1083,7 +1083,7 @@ export function detectHeader(sheet: Sheet<CellInput>, options?: DetectHeaderOpti
 export function inferColumnTypes(dataset: DatasetLike, options?: TypeOptions): InferredColumn[];
 export function coerceColumns(dataset: DatasetLike, types: Record<string, ColumnType | InferredColumn>, options?: TypeOptions): CoerceResult;
 export function parseNumber(text: string, options?: { decimal?: '.' | ','; group?: NumberGroup }): number | undefined;
-export function parseDate(text: string, options?: { order?: 'YMD' | 'DMY' | 'MDY'; zone?: 'local' | 'utc' }): Date | undefined;
+export function parseDate(text: string, options?: { order?: 'YMD' | 'DMY' | 'MDY'; zone?: 'local' | 'utc'; twoDigitYearPivot?: number }): Date | undefined;
 export function mapColumns(columns: ReadonlyArray<{ key: string; title: string }>, schema: ImportSchema, mapping?: ColumnMapping): MappingResult;
 export function applyMapping(dataset: DatasetLike, mapping: ColumnMapping, schema: ImportSchema): MappedDataset;
 
@@ -1156,6 +1156,7 @@ export interface ImportLocale {
   decimal?: '.' | ',';                         // default '.'
   group?: NumberGroup;                         // default '': no group separators
   dateOrder?: 'auto' | 'YMD' | 'DMY' | 'MDY';  // numeric dates such as 15/01/2024; default 'auto'
+  twoDigitYearPivot?: number;                  // 0–100: accept 31.10.26 (DMY/MDY); yy < pivot is 20yy, else 19yy. Default: off. 30 is Excel's rule
 }
 export type NumberGroup = ',' | '.' | ' ' | "'" | '';
 
@@ -1230,6 +1231,8 @@ export interface MappedDataset { columns: ImportedColumn[]; data: Array<Record<s
   - A 4-digit first part means YMD.
   - A first part above 12 means DMY; a second part above 12 means MDY.
   - With no evidence, or evidence both ways, the column stays text with one `DATE_ORDER_AMBIGUOUS` issue (row 0, severity `warning`) naming the column. The browser's locale is never consulted.
+  - With `twoDigitYearPivot` set, a column with a two-digit-year date is ambiguous too (`31.10.26` may be D.M.YY or YY.MM.DD), so it stays text with the same issue. Set `dateOrder` to read it.
+- **Two-digit years** (`locale.twoDigitYearPivot`, JSE-57) are off by default. When set, a numeric date whose **last** part has exactly two digits is read under an explicit `'DMY'` or `'MDY'` order: `31.10.26`, `10/31/26`, `1.3.26`, with or without ` HH:mm[:ss]`. The year `yy` becomes `20yy` when `yy < pivot` and `19yy` otherwise. The pivot is an integer from 0 to 100: 30 is Excel's rule (00–29 → 2000s, 30–99 → 1900s), 0 makes every two-digit year 19yy and 100 makes every one 20yy. Anything else throws `TypeError`. The rest is unchanged: a `'YMD'` order never takes a two-digit leading year (`26.10.31` stays text), one- and three-digit years are not dates, four-digit years read as before, the calendar is checked in the century the pivot gives (`29.02.00` is a date with pivot 30 but not with pivot 0), and number parsing comes first (`1.234` with `group: '.'` is a number; `31.10.26` is never one). Header detection counts such dates (also the 6- and 7-character `1.3.26`) as values. A later major may turn it on with 30 by default; until then, results without the option are those of 2.2.0.
 
 `coerceColumns(dataset, types, options)` converts the values and returns `{ data, issues }`. With an inferred type every value converts by construction. With a forced type (`types`, or a schema field's `type`), a value that doesn't convert becomes `null` with a `TYPE` issue (severity `error`), whose `field` and `column` are the column key. `'string'` writes `String(v)`, with dates as ISO 8601. `'mixed'` and `'empty'` leave values alone.
 
@@ -1249,7 +1252,7 @@ export interface MappedDataset { columns: ImportedColumn[]; data: Array<Record<s
 
 - ISO 8601 as in §5.3.
 - With `order`, numeric dates `d/m/yyyy`, `d.m.yyyy` and `d-m-yyyy` (one separator throughout), optionally followed by ` HH:mm[:ss]`.
-- Two-digit years are not accepted: the century would be a guess.
+- Two-digit years are not accepted unless `twoDigitYearPivot` is given (see "Two-digit years" above): without it, the century would be a guess.
 - Calendar-checked (no 31/04), in `zone` (default `'local'`).
 
 #### Column mapping

@@ -5,7 +5,7 @@
 
 import { isoDate } from "../iso-date";
 import type { ImportLocale } from "./header";
-import { dateFromParts, dateParts, parseBoolean, parseDate, parseNumber, type DateOrder } from "./parse";
+import { checkTwoDigitYearPivot, dateFromParts, dateParts, parseBoolean, parseDate, parseNumber, type DateOrder } from "./parse";
 import { parseIsoDate } from "../csv/infer";
 
 export type ColumnType = "string" | "number" | "boolean" | "date" | "datetime" | "mixed" | "empty";
@@ -77,19 +77,23 @@ function numberOptions(locale: ImportLocale): { decimal: "." | ","; group: NonNu
 /**
  * The date order of a column of numeric date texts, decided from the data
  * only: undefined when nothing proves an order, or the evidence conflicts.
+ * With a two-digit-year pivot, a two-digit year makes the column ambiguous:
+ * 31.10.26 may be D.M.YY or YY.MM.DD, so 'auto' never guesses it.
  */
-function dateOrderOf(texts: string[], requested: ImportLocale["dateOrder"]): { order?: DateOrder; ambiguous: boolean } {
+function dateOrderOf(texts: string[], requested: ImportLocale["dateOrder"], pivot: number | undefined): { order?: DateOrder; ambiguous: boolean } {
   if (requested && requested !== "auto") return { order: requested, ambiguous: false };
-  let ymd = 0, dmy = 0, mdy = 0, any = 0;
+  let ymd = 0, dmy = 0, mdy = 0, any = 0, twoDigit = 0;
   for (const t of texts) {
-    const p = dateParts(t);
+    const p = dateParts(t, pivot !== undefined);
     if (!p) continue;
     any++;
-    if (p.aLen === 4) ymd++;
+    if (pivot !== undefined && p.aLen !== 4 && p.cLen === 2) twoDigit++;
+    else if (p.aLen === 4) ymd++;
     else if (p.a > 12) dmy++;
     else if (p.b > 12) mdy++;
   }
   if (any === 0) return { ambiguous: false };
+  if (twoDigit > 0) return { ambiguous: true };
   if (ymd === any) return { order: "YMD", ambiguous: false };
   if (ymd > 0) return { ambiguous: true };
   if (dmy > 0 && mdy === 0) return { order: "DMY", ambiguous: false };
@@ -97,15 +101,15 @@ function dateOrderOf(texts: string[], requested: ImportLocale["dateOrder"]): { o
   return { ambiguous: true };
 }
 
-function textToDate(t: string, order: DateOrder | undefined, zone: "local" | "utc"): Date | undefined {
+function textToDate(t: string, order: DateOrder | undefined, zone: "local" | "utc", pivot: number | undefined): Date | undefined {
   const s = t.trim();
   if (s.length >= 10 && s.charCodeAt(4) === 45) {
     const iso = parseIsoDate(s, zone);
     if (iso) return iso;
   }
   if (!order) return undefined;
-  const p = dateParts(s);
-  return p ? dateFromParts(p, order, zone) : undefined;
+  const p = dateParts(s, pivot !== undefined);
+  return p ? dateFromParts(p, order, zone, pivot) : undefined;
 }
 
 interface Inference extends InferredColumn {
@@ -134,12 +138,13 @@ function inferOne(key: string, values: unknown[], locale: ImportLocale, zone: "l
   // Which types can every text value take?
   const textNumbers = texts.length > 0 && texts.every((t) => parseNumber(t, no) !== undefined);
   const textBools = texts.length > 0 && texts.every((t) => parseBoolean(t) !== undefined);
-  const { order, ambiguous } = dateOrderOf(texts, locale.dateOrder);
+  const pivot = locale.twoDigitYearPivot;
+  const { order, ambiguous } = dateOrderOf(texts, locale.dateOrder, pivot);
   let textDates = false;
   let textTimed = false;
   if (texts.length > 0 && !textNumbers) {
     textDates = texts.every((t) => {
-      const d = textToDate(t, order, zone);
+      const d = textToDate(t, order, zone, pivot);
       if (d && hasTime(d, zone)) textTimed = true;
       return d !== undefined;
     });
@@ -154,7 +159,7 @@ function inferOne(key: string, values: unknown[], locale: ImportLocale, zone: "l
   if ((dates || typedKinds === 0) && textDates && !nums && !bools) return { key, type: dateType(), dateOrder: order, ambiguousDates: false };
   if (typedKinds === 0) {
     // All text: it stays text. Flag a column that would have been dates with a known order.
-    const looksLikeDates = ambiguous && texts.every((t) => dateParts(t) !== undefined || (t.trim().length >= 10 && parseIsoDate(t.trim(), zone)));
+    const looksLikeDates = ambiguous && texts.every((t) => dateParts(t, pivot !== undefined) !== undefined || (t.trim().length >= 10 && parseIsoDate(t.trim(), zone)));
     return { key, type: "string", ambiguousDates: looksLikeDates };
   }
   return { key, type: "mixed", ambiguousDates: false };
@@ -167,6 +172,7 @@ export function inferColumnTypes(dataset: DatasetLike, options: TypeOptions = {}
 /** @internal inferColumnTypes plus the ambiguity flag the pipeline reports. */
 export function inferDetailed(dataset: DatasetLike, options: DetailedTypeOptions = {}): Inference[] {
   const locale = options.locale ?? {};
+  checkTwoDigitYearPivot("locale.twoDigitYearPivot", locale.twoDigitYearPivot);
   const zone = options.dateZone ?? "local";
   const convertText = options.convertText ?? true;
   return dataset.columns.map(({ key }) => inferOne(key, dataset.data.map((row) => row[key]), locale, zone, convertText));
@@ -198,7 +204,7 @@ function convert(v: unknown, col: InferredColumn, locale: ImportLocale, zone: "l
     case "datetime": {
       if (v instanceof Date) return { ok: true, value: v };
       const order = col.dateOrder ?? (locale.dateOrder && locale.dateOrder !== "auto" ? locale.dateOrder : undefined);
-      const d = t === undefined ? undefined : order ? textToDate(t, order, zone) : parseDate(t, { zone });
+      const d = t === undefined ? undefined : order ? textToDate(t, order, zone, locale.twoDigitYearPivot) : parseDate(t, { zone });
       return d === undefined ? { ok: false } : { ok: true, value: d };
     }
     default:
@@ -208,6 +214,7 @@ function convert(v: unknown, col: InferredColumn, locale: ImportLocale, zone: "l
 
 export function coerceColumns(dataset: DatasetLike, types: Record<string, ColumnType | InferredColumn>, options: TypeOptions = {}): CoerceResult {
   const locale = options.locale ?? {};
+  checkTwoDigitYearPivot("locale.twoDigitYearPivot", locale.twoDigitYearPivot);
   const zone = options.dateZone ?? "local";
   const issues: ImportIssue[] = [];
   const plan = dataset.columns
