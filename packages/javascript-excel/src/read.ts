@@ -149,7 +149,10 @@ export interface ReadLimits {
    * 2.1 still compiles; when it is left out the default applies.
    */
   maxSheets?: number;
-  /** All sheets together. */
+  /**
+   * All sheets together. `importDataset` also counts against it, separately, the
+   * empty fields its dataset pads short rows with (since 2.4).
+   */
   maxCells: number;
   /**
    * Items other than cells that a read builds, all sheets together (added in

@@ -55,8 +55,10 @@ export interface ImportDatasetOptions {
    */
   maxIssues?: number | undefined;
   /**
-   * Reader limits for xlsx. For a CSV file, `maxWarnings` caps its warnings and
-   * `maxCellTextLength` limits its fields (raising CSV's 1 MiB `maxFieldBytes` to match).
+   * Reader limits for xlsx. For a CSV file, `maxWarnings` caps its warnings,
+   * `maxCellTextLength` limits its fields (raising CSV's 1 MiB `maxFieldBytes` to match)
+   * and `maxColumns` the fields of one record. For both formats, `maxCells` also bounds
+   * the empty fields the dataset pads short rows with (since 2.4; docs/api.md §5.6).
    */
   limits?: Partial<ReadLimits> | undefined;
   signal?: AbortSignalLike | undefined;
