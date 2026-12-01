@@ -2,6 +2,7 @@
  * xl/workbook.xml, the theme and the document properties. Internal.
  */
 
+import { LimitError } from "../../errors";
 import type { DefinedName, DocProperties, Theme } from "../../model";
 import { bool, int } from "./styles";
 import type { XmlAttrs, XmlHandler } from "./xml-reader";
@@ -12,6 +13,9 @@ export interface SheetEntry {
   relId: string | undefined;
   state: "visible" | "hidden" | "veryHidden";
 }
+
+/** The workbook parser consults the abort signal once per this many sheet entries (JSE-52). */
+export const SHEET_ABORT_INTERVAL: number = 256;
 
 export class WorkbookParser implements XmlHandler {
   readonly sheets: SheetEntry[] = [];
@@ -24,6 +28,17 @@ export class WorkbookParser implements XmlHandler {
   private name: DefinedName | undefined;
   private nameText = "";
   private seenView = false;
+
+  /**
+   * @param maxSheets Sheet entries allowed (ReadLimits.maxSheets); one more throws LimitError while the part is parsed.
+   * @param part The workbook part's name, for the error.
+   * @param checkAbort Called every SHEET_ABORT_INTERVAL sheet entries, so a long sheet list cannot outrun the signal.
+   */
+  constructor(
+    private readonly maxSheets: number = Infinity,
+    private readonly part: string = "",
+    private readonly checkAbort?: () => void,
+  ) {}
 
   open(name: string, a: XmlAttrs, empty: boolean): void {
     switch (name) {
@@ -42,6 +57,12 @@ export class WorkbookParser implements XmlHandler {
       case "sheet": {
         const n = a.get("name");
         if (n === undefined) return;
+        if (this.sheets.length >= this.maxSheets) {
+          throw new LimitError("LIMIT_EXCEEDED", `The workbook declares more than maxSheets (${this.maxSheets}) sheets.`, {
+            details: { limit: "maxSheets", value: this.sheets.length + 1, max: this.maxSheets, part: this.part },
+          });
+        }
+        if (this.checkAbort && this.sheets.length % SHEET_ABORT_INTERVAL === 0) this.checkAbort();
         const st = a.get("state");
         this.sheets.push({ name: n, relId: a.getPrefixed("id"), state: st === "hidden" || st === "veryHidden" ? st : "visible" });
         return;

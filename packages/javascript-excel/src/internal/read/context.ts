@@ -15,6 +15,7 @@ import { createYielder } from "../yield";
 export interface ReaderLimits {
   maxXmlDepth: number;
   maxXmlTokenLength: number;
+  maxSheets: number;
   maxCells: number;
   maxSharedStrings: number;
   maxWarnings: number;
@@ -30,6 +31,9 @@ interface TextDecoderLike {
   decode(input?: Uint8Array, options?: { stream?: boolean }): string;
 }
 type TextDecoderCtor = new (label?: string, options?: { fatal?: boolean }) => TextDecoderLike;
+
+/** Bytes of one part tokenized between two abort checks (stored entries arrive whole). */
+export const PARSE_SLICE: number = 256 * 1024;
 
 export class ReadContext {
   private readonly cap: WarningCap;
@@ -86,6 +90,18 @@ export class ReadContext {
     throwIfAborted(this.signal);
   }
 
+  /**
+   * For loops over workbook-level lists (sheet entries, defined names): consults
+   * the signal and, once the yield budget has passed, returns a promise to await
+   * before the next item (JSE-52). Returns undefined otherwise, so a loop pays
+   * no microtask per item.
+   */
+  step(): Promise<void> | undefined {
+    this.checkAbort();
+    const pause = this.pause();
+    return pause ? pause.then(() => this.checkAbort()) : undefined;
+  }
+
   progress(p: ProgressInfo): void {
     this.onProgress?.(p);
   }
@@ -107,10 +123,27 @@ export class ReadContext {
     let decoder: TextDecoderLike | undefined;
     try {
       for await (const chunk of this.zip.stream(entry, this.signal)) {
+        let bytes = chunk;
         if (!decoder) {
           decoder = newDecoder(chunk);
-          tok.feed(decoder.decode(stripBom(chunk), { stream: true }));
-        } else tok.feed(decoder.decode(chunk, { stream: true }));
+          bytes = stripBom(chunk);
+        }
+        // A stored (uncompressed) entry arrives as one chunk however large it
+        // is: it is tokenized in slices, with the signal consulted and the
+        // event loop given a turn between them (JSE-52).
+        let at = 0;
+        for (;;) {
+          const piece = bytes.length - at > PARSE_SLICE ? bytes.subarray(at, at + PARSE_SLICE) : at === 0 ? bytes : bytes.subarray(at);
+          at += piece.length;
+          tok.feed(decoder.decode(piece, { stream: true }));
+          if (at >= bytes.length) break;
+          this.checkAbort();
+          const pause = this.pause();
+          if (pause) {
+            await pause;
+            this.checkAbort();
+          }
+        }
         onChunk?.(chunk.length);
         this.checkAbort();
         const pause = this.pause();

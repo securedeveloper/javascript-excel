@@ -129,6 +129,18 @@ export interface ReadLimits {
    * still compiles; when it is left out the default applies.
    */
   maxXmlTokenLength?: number;
+  /**
+   * Sheet entries (`<sheet>` elements, worksheets or not) that `xl/workbook.xml`
+   * may declare. Checked while that part is parsed, before any sheet is read;
+   * `readSheetNames` applies it too. Default 10,000 (`DEFAULT_READ_LIMITS`):
+   * worksheets beyond the default `maxEntries` of 10,000 parts could not have
+   * parts of their own anyway. On a `LimitError`, `details.value` is `max + 1`
+   * and `details.part` names the workbook part.
+   *
+   * Optional only so that a complete `ReadLimits` object written for 2.0 or
+   * 2.1 still compiles; when it is left out the default applies.
+   */
+  maxSheets?: number;
   /** All sheets together. */
   maxCells: number;
   maxSharedStrings: number;
