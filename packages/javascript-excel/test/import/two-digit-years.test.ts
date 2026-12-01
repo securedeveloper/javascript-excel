@@ -170,6 +170,17 @@ describe("importDataset with twoDigitYearPivot", () => {
     expect(off.issues).toEqual([]);
   });
 
+  it("version numbers are not dates: no DATE_ORDER_AMBIGUOUS under 'auto' (review M2)", async () => {
+    for (const v of ["10.2.1", "11.12.6", "07-4-5", "1.2.333"]) {
+      const r = await importDataset(`Component,Version\nCore,${v}\nUI,10.3.0\nAPI,11.0.2`, { locale: excel });
+      expect(r.issues, v).toEqual([]);
+      expect(r.columns.map((c) => c.type)).toEqual(["string", "string"]);
+    }
+    // A real two-digit-year column under 'auto' still gets its one issue.
+    const real = await importDataset("Component,Date\nCore,1.3.26\nUI,2.3.26", { locale: excel });
+    expect(real.issues).toEqual([expect.objectContaining({ code: "DATE_ORDER_AMBIGUOUS", field: "Date", row: 0 })]);
+  });
+
   it("validates the pivot", async () => {
     for (const p of [-1, 101, 2.5, "30"]) {
       await expect(importDataset("a\n1", { locale: { twoDigitYearPivot: p as never } }), String(p)).rejects.toThrow(TypeError);
@@ -183,6 +194,33 @@ describe("detectHeader with twoDigitYearPivot", () => {
     const s = sheet([["Datum", "Notiz"], ["1.3.26", "a"], ["2.3.26", "b"]]);
     expect(detectHeader(s)).toEqual({ rows: [0], confidence: "low" });
     expect(detectHeader(s, { locale: { dateOrder: "DMY", ...excel } })).toEqual({ rows: [0], confidence: "high" });
+  });
+
+  it("a short text counts only as a valid DMY/MDY two-digit-year date (review M1)", () => {
+    const s = sheet([["Datum", "Notiz"], ["1.3.26", "a"], ["2.3.26", "b"]]);
+    // 'auto' and 'YMD' do not read two-digit years, so these stay text for the header too.
+    expect(detectHeader(s, { locale: excel })).toEqual({ rows: [0], confidence: "low" });
+    expect(detectHeader(s, { locale: { dateOrder: "YMD", ...excel } })).toEqual({ rows: [0], confidence: "low" });
+    // Invalid dates (month 13) and one- or three-digit last parts are text.
+    for (const v of ["1.13.26", "10.2.1", "1.2.333", "2/47/7"]) {
+      expect(detectHeader(sheet([["Datum", "Notiz"], [v, "a"]]), { locale: { dateOrder: "DMY", ...excel } }), v).toEqual({ rows: [0], confidence: "low" });
+    }
+  });
+
+  it("a version column does not move the header (review M1)", async () => {
+    const csv = "Release,10.2.1\nComponent,Version\nCore,10.2.1\nUI,10.3.0";
+    const de = { decimal: ",", group: ".", dateOrder: "DMY" } as const;
+    const off = await importDataset(csv, { locale: de });
+    const on = await importDataset(csv, { locale: { ...de, ...excel } });
+    expect(on.meta.header).toEqual(off.meta.header);
+    expect(detectHeader(sheet([["c0"], ["-8562-3"], ["2/47/7"]]), { locale: { dateOrder: "DMY", twoDigitYearPivot: 31 } })).toEqual(
+      detectHeader(sheet([["c0"], ["-8562-3"], ["2/47/7"]]), { locale: { dateOrder: "DMY" } }),
+    );
+  });
+
+  it("rejects an invalid pivot", () => {
+    expect(() => detectHeader(sheet([["a"]]), { locale: { twoDigitYearPivot: 101 } })).toThrow(TypeError);
+    expect(() => detectHeader(sheet([["a"]]), { locale: { twoDigitYearPivot: 1.5 } })).toThrow(TypeError);
   });
 });
 
@@ -224,5 +262,70 @@ describe("property: the pivot only changes two-digit-year dates (seeded)", () =>
       }
     }
     expect(converted).toBeGreaterThan(100); // the generator does reach two-digit-year dates
+  });
+});
+
+describe("property: building blocks (seeded, review M1 and L2)", () => {
+  let seed = 0x57a11;
+  const rand = (n: number) => {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    return (seed >>> 8) % n;
+  };
+  const pick = <T>(a: readonly T[]): T => a[rand(a.length)]!;
+  const digits = (len: number) => Array.from({ length: len }, () => String(rand(10))).join("");
+  const cell = (): CellInput => {
+    const k = rand(10);
+    if (k < 5) {
+      const t = [digits(1 + rand(4)), digits(1 + rand(4)), digits(1 + rand(4))].join(pick(["/", ".", "-"]));
+      return rand(5) === 0 ? `${t} ${rand(24)}:${digits(2)}` : t;
+    }
+    if (k === 5) return pick(["Name", "Version", "Datum", "x", "1.234", "-8562-3", "TRUE", "2024-01-15", ""]);
+    if (k === 6) return rand(1000);
+    if (k === 7) return null;
+    return digits(1 + rand(6));
+  };
+  const rowsOf = () => Array.from({ length: 1 + rand(7) }, () => Array.from({ length: 1 + rand(3) }, cell));
+  const orders = ["DMY", "MDY", "YMD", "auto", undefined] as const;
+  /** The text a DMY/MDY two-digit-year date would have with its four-digit year. */
+  const expand = (v: CellInput, order: (typeof orders)[number], pivot: number): CellInput => {
+    if (typeof v !== "string" || (order !== "DMY" && order !== "MDY")) return v;
+    if (parseDate(v, { zone: "utc" })) return v; // ISO 8601
+    const m = /^\s*(\d+)([./-])(\d+)\2(\d{2})(\s.*)?$/.exec(v);
+    if (!m || !parseDate(v, { order, zone: "utc", twoDigitYearPivot: pivot })) return v;
+    const yy = +m[4]!;
+    return `${m[1]}${m[2]}${m[3]}${m[2]}${yy < pivot ? 2000 + yy : 1900 + yy}${m[5] ?? ""}`;
+  };
+
+  it("detectHeader with the pivot equals detectHeader on the rows with two-digit-year dates expanded", () => {
+    for (let i = 0; i < 5000; i++) {
+      const rows = rowsOf();
+      const order = pick(orders);
+      const pivot = rand(101);
+      const base = { decimal: pick([".", ","] as const), group: pick(["", "."] as const), ...(order ? { dateOrder: order } : {}) };
+      if (base.decimal === base.group) continue;
+      const expanded = rows.map((r) => r.map((v) => expand(v, order, pivot)));
+      const s = { name: "S", rows };
+      expect(detectHeader(s, { locale: { ...base, twoDigitYearPivot: pivot } }), JSON.stringify({ rows, base, pivot })).toEqual(
+        detectHeader({ name: "S", rows: expanded }, { locale: base }),
+      );
+    }
+  });
+
+  it("with the option unset, inferColumnTypes, coerceColumns and detectHeader equal their results without the member", () => {
+    for (let i = 0; i < 3000; i++) {
+      const rows = rowsOf();
+      const order = pick(orders);
+      const base = order ? { dateOrder: order } : {};
+      const width = Math.max(...rows.map((r) => r.length));
+      const keys = Array.from({ length: width }, (_, c) => `c${c}`);
+      const d = { columns: keys.map((key) => ({ key, title: key })), data: rows.map((r) => Object.fromEntries(keys.map((k, c) => [k, r[c] ?? null]))) };
+      const unset = { ...base, twoDigitYearPivot: undefined };
+      const zone = pick(["local", "utc"] as const);
+      const ctx = JSON.stringify({ rows, base });
+      expect(inferColumnTypes(d, { locale: unset, dateZone: zone }), ctx).toEqual(inferColumnTypes(d, { locale: base, dateZone: zone }));
+      const forced = Object.fromEntries(keys.map((k) => [k, pick(["date", "datetime", "number", "string"] as const)]));
+      expect(coerceColumns(d, forced, { locale: unset, dateZone: zone }), ctx).toEqual(coerceColumns(d, forced, { locale: base, dateZone: zone }));
+      expect(detectHeader({ name: "S", rows }, { locale: unset }), ctx).toEqual(detectHeader({ name: "S", rows }, { locale: base }));
+    }
   });
 });

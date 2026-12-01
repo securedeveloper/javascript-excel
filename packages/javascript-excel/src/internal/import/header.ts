@@ -5,7 +5,7 @@
 
 import { decodeRange } from "../../address";
 import type { CellInput, Sheet } from "../../model";
-import { checkTwoDigitYearPivot, dateParts, parseBoolean, parseNumber, type NumberGroup } from "./parse";
+import { checkTwoDigitYearPivot, dateFromParts, dateParts, parseBoolean, parseNumber, type NumberGroup } from "./parse";
 import { parseIsoDate } from "../csv/infer";
 
 export interface ImportLocale {
@@ -67,8 +67,22 @@ function textKind(text: string, locale: ImportLocale): Kind {
   if (parseNumber(s, { decimal: locale.decimal ?? ".", group: locale.group ?? "" }) !== undefined) return 2;
   if (parseBoolean(s) !== undefined) return 2;
   if (s.length >= 10 && s.charCodeAt(4) === 45 && parseIsoDate(s, "utc")) return 2;
-  if (dateParts(s, locale.twoDigitYearPivot !== undefined)) return 2;
+  if (s.length >= 8) {
+    if (dateParts(s)) return 2;
+  } else if (shortTwoDigitYearDate(s, locale)) return 2;
   return 1;
+}
+
+/**
+ * A 6- or 7-character text such as "1.3.26" is a date only as a valid
+ * two-digit-year date under the locale: a pivot and a DMY or MDY order.
+ */
+function shortTwoDigitYearDate(s: string, locale: ImportLocale): boolean {
+  const pivot = locale.twoDigitYearPivot;
+  const order = locale.dateOrder;
+  if (pivot === undefined || (order !== "DMY" && order !== "MDY")) return false;
+  const p = dateParts(s, true);
+  return p !== undefined && dateFromParts(p, order, "utc", pivot) !== undefined;
 }
 
 export function cellKind(c: CellInput | undefined, locale: ImportLocale): Kind {

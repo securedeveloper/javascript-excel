@@ -125,7 +125,8 @@ export function checkTwoDigitYearPivot(name: string, pivot: unknown): number | u
 
 /**
  * Splits "15/01/2024", "2024.01.15" or "1-2-2024 13:45:10" into numbers; one separator throughout.
- * `short`: also texts of 6 or 7 characters ("1.3.26"), which only a two-digit year makes a date.
+ * `short`: also texts of 6 or 7 characters whose last part has two digits ("1.3.26"),
+ * which only a two-digit year makes a date; not "10.2.1" or "1.2.333".
  */
 export function dateParts(text: string, short = false): DateParts | undefined {
   const s = text.trim();
@@ -164,6 +165,7 @@ export function dateParts(text: string, short = false): DateParts | undefined {
     if (h > 23 || mi > 59 || sec > 59) return undefined;
     hasTime = true;
   }
+  if (n < 8 && lens[2] !== 2) return undefined; // a short text is only ever a two-digit-year date
   return { a: nums[0]!, b: nums[1]!, c: nums[2]!, aLen: lens[0]!, cLen: lens[2]!, h, mi, s: sec, hasTime };
 }
 
