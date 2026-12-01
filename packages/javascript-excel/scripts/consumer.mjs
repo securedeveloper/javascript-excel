@@ -189,6 +189,14 @@ const itemsLimited: ReadOptions = { limits: { maxItems: 1000 } };
 void itemsMax; void itemsLimited;
 const sheetNamesLimited: Promise<unknown> = readSheetNames(new Uint8Array(0), { limits: { maxSheets: 5 } });
 void full20; void tokenMax; void full21; void sheetsMax; void sheetNamesLimited;
+// A complete ReadLimits object written for 2.2 (before maxCellTextLength) still compiles.
+const full22: ReadLimits = { maxInputBytes: 1, maxEntries: 1, maxEntryBytes: 1, maxTotalBytes: 1, maxRatio: 1, maxXmlDepth: 1, maxXmlTokenLength: 1, maxSheets: 1, maxCells: 1, maxItems: 1, maxSharedStrings: 1, maxWarnings: 1 };
+const cellTextMax: number = DEFAULT_READ_LIMITS.maxCellTextLength;
+const cellTextLimited: ReadOptions = { limits: { maxCellTextLength: 32_767 } };
+void full22; void cellTextMax; void cellTextLimited;
+import { importDataset, type DroppedIssues, type ImportDatasetResult } from ${JSON.stringify(`${pkg.name}/import`)};
+const imp: Promise<ImportDatasetResult> = importDataset("a", { maxIssues: 10, limits: { maxCellTextLength: 100 } });
+imp.then((r) => { const d: DroppedIssues | undefined = r.meta.droppedIssues; void d; }, () => {});
 const fmt: Promise<DetectedFormat> = detectFormat(new ArrayBuffer(0));
 const names: Promise<Array<{ name: string; index: number; state: "visible" | "hidden" | "veryHidden" }>> = readSheetNames(new Uint8Array(0));
 pending.then((r) => { const v = r.workbook.sheets[0]?.rows[0]?.[0]?.value; const t: string | undefined = r.workbook.sheets[0]?.rows[0]?.[0]?.type; const raw: string | undefined = r.workbook.sheets[0]?.rows[0]?.[0]?.rawText; void v; void t; void raw; }, () => {});
@@ -241,6 +249,8 @@ void fromCell; void red; void align;
 const CSV_FIXTURE = `
 import { parseCsv, readCsv, toCsv, toCsvBlob, type CsvParseResult, type CsvWriteOptions } from ${JSON.stringify(`${pkg.name}/csv`)};
 const parsed: CsvParseResult = parseCsv("a,b\\r\\n1,2\\r\\n", { delimiter: "auto", inferTypes: true, mode: undefined });
+const parsedLimited: CsvParseResult = parseCsv("a", { maxCellTextLength: 10, maxFieldBytes: 30 });
+void parsedLimited;
 const first: string | number | boolean | Date | object | undefined = parsed.rows[0]?.[0];
 const opts: CsvWriteOptions = { delimiter: ";", bom: undefined, escapeFormulas: true, dates: (d: Date) => d.toISOString() };
 const text: string = toCsv([["x", 1, true, null, undefined, { value: 2, formula: "A1*2" }]], opts);

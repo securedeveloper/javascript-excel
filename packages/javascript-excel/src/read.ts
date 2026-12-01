@@ -124,8 +124,9 @@ export interface ReadLimits {
   /**
    * Characters (UTF-16 code units, as `string.length` counts them) in one XML
    * tag with its attributes, comment, CDATA section or processing instruction.
-   * Checked while the token is read, so it is never buffered past this. Text
-   * between tags is streamed and not limited by it. On a `LimitError`,
+   * Checked while the token is read, so it is never buffered past this. It does
+   * not limit text between tags: cell values, shared and inline strings and
+   * formulas are text, and `maxCellTextLength` limits those. On a `LimitError`,
    * `details.value` is `max + 1` ("more than max"): the token's full length is
    * not read. Default 16 Mi (`DEFAULT_READ_LIMITS`).
    *
@@ -166,6 +167,23 @@ export interface ReadLimits {
    */
   maxItems?: number;
   maxSharedStrings: number;
+  /**
+   * Characters (UTF-16 code units) of one cell's text, as the cell will hold
+   * it (entities and `_xHHHH_` escapes decoded, rich-text runs together): a
+   * shared string, an inline string, the text of a `<v>` and of a formula
+   * (added in 2.3). Counted while the text streams in, so a longer one is
+   * refused before it is held whole. Default 1,048,576 (1 Mi,
+   * `DEFAULT_READ_LIMITS`), 32 times Excel's own limit of 32,767 characters
+   * per cell. On a `LimitError`, `details.value` is `max + 1` ("more than
+   * max"), `details.part` names the part and, for a sheet cell, `details.ref`
+   * the cell. The same limit bounds header and footer text, defined-name
+   * formulas and document property values, counted as written;
+   * `readSheetNames` applies it to defined names.
+   *
+   * Optional only so that a complete `ReadLimits` object written for 2.0 to
+   * 2.2 still compiles; when it is left out the default applies.
+   */
+  maxCellTextLength?: number;
   /**
    * Warnings kept before the cap applies. Past it, informational warnings are dropped and
    * counted in one `WARNINGS_TRUNCATED` (added where the first one is dropped); data-loss
