@@ -22,6 +22,9 @@ export function decodeXstring(s: string): string {
  * item's open and close; `value()` gives the string or rich text.
  */
 export class StringItem {
+  /** @param charge Counts each run after the first against the read's maxItems budget (JSE-52). */
+  constructor(private readonly charge: (n: number) => void = () => {}) {}
+
   private runs: RichTextRun[] = [];
   private plain = "";
   private hasRuns = false;
@@ -72,6 +75,7 @@ export class StringItem {
         this.inRPr = false;
         return;
       case "r": {
+        if (this.runs.length > 0) this.charge(1);
         const run: RichTextRun = { text: decodeXstring(this.runText) };
         if (this.font && Object.keys(this.font.font).length) run.font = this.font.font;
         this.runs.push(run);
@@ -111,6 +115,7 @@ export class SharedStringsParser implements XmlHandler {
     private readonly mode: "runs" | "plain",
     private readonly max: number,
     private readonly stopAfter: number = Infinity,
+    private readonly charge: (n: number) => void = () => {},
   ) {}
 
   attach(control: XmlControl): void {
@@ -150,7 +155,7 @@ export class SharedStringsParser implements XmlHandler {
         this.strings.push("");
         this.pushed();
       } else {
-        this.item = new StringItem();
+        this.item = new StringItem(this.charge);
         this.depth = 0;
       }
     }

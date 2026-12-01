@@ -106,7 +106,11 @@ export interface ReadOptions {
   onWarning?: ((w: ExcelWarning) => void) | undefined;
 }
 
-/** Limits for untrusted input. Exceeding one throws `LimitError` (`LIMIT_EXCEEDED`, `details.limit` names it). */
+/**
+ * Limits for untrusted input. Exceeding one throws `LimitError` (`LIMIT_EXCEEDED`, `details.limit` names it).
+ * New optional members may be added in minor releases, so do not write `Required<ReadLimits>` literals;
+ * spread `DEFAULT_READ_LIMITS` instead.
+ */
 export interface ReadLimits {
   maxInputBytes: number;
   maxEntries: number;
@@ -129,8 +133,38 @@ export interface ReadLimits {
    * still compiles; when it is left out the default applies.
    */
   maxXmlTokenLength?: number;
+  /**
+   * Sheet entries (`<sheet>` elements, worksheets or not) that `xl/workbook.xml`
+   * may declare. Checked while that part is parsed, before any sheet is read;
+   * `readSheetNames` applies it too. Default 10,000 (`DEFAULT_READ_LIMITS`).
+   * It bounds the sheet list and the bookkeeping per entry. It does not bound
+   * memory on its own: several entries can name the same part, which is then
+   * read once per entry; memory is bounded by `maxCells`, `maxItems` and
+   * `maxTotalBytes`, which count what every sheet builds and every read of a
+   * part. On a `LimitError`, `details.value` is `max + 1` and
+   * `details.part` names the workbook part.
+   *
+   * Optional only so that a complete `ReadLimits` object written for 2.0 or
+   * 2.1 still compiles; when it is left out the default applies.
+   */
+  maxSheets?: number;
   /** All sheets together. */
   maxCells: number;
+  /**
+   * Items other than cells that a read builds, all sheets together (added in
+   * 2.2): one per column object of a `<col>` range, row-property object,
+   * merge, hyperlink (with the empty cell it may create), selection, defined
+   * name, kept style record (number format, cell format, indexed colour, and
+   * with `styles` on: font, fill, gradient stop, border), custom document
+   * property, and rich-text run after the first of a string. Each is counted
+   * before it is built. `readSheetNames` counts defined names. Default
+   * 10,000,000 (`DEFAULT_READ_LIMITS`). On a `LimitError`, `details.value` is
+   * `max + 1`.
+   *
+   * Optional only so that a complete `ReadLimits` object written for 2.0 or
+   * 2.1 still compiles; when it is left out the default applies.
+   */
+  maxItems?: number;
   maxSharedStrings: number;
   /**
    * Warnings kept before the cap applies. Past it, informational warnings are dropped and

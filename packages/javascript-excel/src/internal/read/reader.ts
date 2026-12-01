@@ -14,7 +14,7 @@ import { ReadContext } from "./context";
 import { ODS_MIME, OTHER_FORMATS, sniffContainer, WORKBOOK_FORMATS, workbookFormat, type FormatName, type WorkbookFormat } from "./formats";
 import { DEFAULT_LIMITS } from "./limits";
 import { Package, type Relationship } from "./opc";
-import { DeferredStrings, MAX_ROWS, SheetParser } from "./sheet";
+import { ABORT_EVERY, DeferredStrings, MAX_ROWS, SheetParser } from "./sheet";
 import { SharedStringsParser } from "./strings";
 import { EMPTY_STYLES, StylesParser, type StyleTable } from "./styles";
 import { CustomPropsParser, PropsParser, ThemeParser, WorkbookParser, type SheetEntry } from "./workbook";
@@ -109,8 +109,9 @@ function openZipChecked(bytes: Uint8Array, limits: Required<ReadLimits>): Return
 }
 
 async function parseWorkbook(pkg: Package, part: string): Promise<WorkbookParser> {
-  const wb = new WorkbookParser();
-  await pkg.ctx.parse(pkg.part(part)!, wb);
+  const ctx = pkg.ctx;
+  const wb = new WorkbookParser(ctx.limits.maxSheets, part, () => ctx.checkAbort(), (n) => ctx.charge(n));
+  await ctx.parse(pkg.part(part)!, wb);
   return wb;
 }
 
@@ -149,17 +150,62 @@ export async function readSheetNamesImpl(
   const { pkg, workbookPart } = await openPackage(bytes, limits, (zip) => new ReadContext(zip, limits, options?.signal, undefined, undefined));
   const wb = await parseWorkbook(pkg, workbookPart);
   const rels = await pkg.rels(workbookPart);
-  return worksheetsOf(wb.sheets, rels).map((s, index) => ({ name: s.entry.name, index, state: s.entry.state }));
+  const listed = await worksheetsOf(pkg.ctx, wb.sheets, rels);
+  return listed.map((s, index) => ({ name: s.entry.name, index, state: s.entry.state }));
 }
 
-function worksheetsOf(sheets: SheetEntry[], rels: Relationship[]): Array<{ entry: SheetEntry; rel: Relationship | undefined; bookIndex: number }> {
-  const out: Array<{ entry: SheetEntry; rel: Relationship | undefined; bookIndex: number }> = [];
-  sheets.forEach((entry, bookIndex) => {
-    const rel = entry.relId ? rels.find((r) => r.id === entry.relId) : undefined;
-    if (rel && rel.kind !== "worksheet") return; // chart, dialog and macro sheets are not worksheets
+interface ListedSheet {
+  entry: SheetEntry;
+  rel: Relationship | undefined;
+  bookIndex: number;
+}
+
+/**
+ * The worksheets among the workbook's sheet entries, with their relationships,
+ * in book order. Relationships are looked up by id in a map built once (the
+ * first relationship of an id wins, as a linear search found it), so this is
+ * linear in sheets plus relationships (JSE-52). The signal is consulted per
+ * entry. `other` is called, in book order, for each entry whose relationship
+ * is not a worksheet (chart, dialog and macro sheets).
+ */
+export async function worksheetsOf(ctx: ReadContext, sheets: SheetEntry[], rels: Relationship[], other?: (rel: Relationship) => void): Promise<ListedSheet[]> {
+  const byId = new Map<string, Relationship>();
+  for (let i = 0; i < rels.length; i++) {
+    if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
+    const r = rels[i]!;
+    if (!byId.has(r.id)) byId.set(r.id, r);
+  }
+  const out: ListedSheet[] = [];
+  for (let bookIndex = 0; bookIndex < sheets.length; bookIndex++) {
+    const pause = ctx.step();
+    if (pause) await pause;
+    const entry = sheets[bookIndex]!;
+    const rel = entry.relId ? byId.get(entry.relId) : undefined;
+    if (rel && rel.kind !== "worksheet") {
+      other?.(rel);
+      continue;
+    }
     out.push({ entry, rel, bookIndex });
-  });
+  }
   return out;
+}
+
+/**
+ * One UNSUPPORTED_PART warning per kind of part the model does not represent
+ * (`seen` holds the kinds already reported). Consults the signal every 4,096
+ * relationships (JSE-52).
+ */
+export function warnUnsupportedParts(ctx: Pick<ReadContext, "checkAbort" | "warn">, rels: Relationship[], part: string, seen: Set<string>): void {
+  for (let i = 0; i < rels.length; i++) {
+    if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
+    const r = rels[i]!;
+    const kind = r.kind as ExcelPartKind;
+    const what = UNSUPPORTED.get(kind);
+    if (what && !seen.has(r.kind)) {
+      seen.add(r.kind);
+      ctx.warn("UNSUPPORTED_PART", `The workbook contains ${what}, which are not read.`, { part: r.external ? part : r.target, partKind: kind });
+    }
+  }
 }
 
 /** Internal options, not part of the public API yet. */
@@ -199,16 +245,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   const wbp = await parseWorkbook(pkg, workbookPart);
   const wbRels = await pkg.rels(workbookPart);
   const seen = new Set<string>();
-  const warnUnsupported = (rels: Relationship[], part: string): void => {
-    for (const r of rels) {
-      const kind = r.kind as ExcelPartKind;
-      const what = UNSUPPORTED.get(kind);
-      if (what && !seen.has(r.kind)) {
-        seen.add(r.kind);
-        ctx.warn("UNSUPPORTED_PART", `The workbook contains ${what}, which are not read.`, { part: r.external ? part : r.target, partKind: kind });
-      }
-    }
-  };
+  const warnUnsupported = (rels: Relationship[], part: string): void => warnUnsupportedParts(ctx, rels, part, seen);
   if (format.macros) {
     seen.add("vbaProject");
     ctx.warn("UNSUPPORTED_PART", `The workbook is a ${format.label}; its VBA macros are not read or run.`, { part: workbookPart, partKind: "vbaProject" });
@@ -223,7 +260,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
     const entry = pkg.part(stylesRel.target);
     if (!entry) ctx.warn("MISSING_PART", `The styles part ${stylesRel.target} is missing; default styles were used.`, { part: stylesRel.target, partKind: "styles" });
     else {
-      const sp = new StylesParser(o.styles !== false);
+      const sp = new StylesParser(o.styles !== false, (n) => ctx.charge(n));
       await ctx.parse(entry, sp);
       styles = sp.result();
     }
@@ -252,7 +289,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
     if (!entry) ctx.warn("MISSING_PART", `The shared strings part ${sstRel.target} is missing; cells that use it are empty.`, { part: sstRel.target, partKind: "sharedStrings" });
     else if (deferred) sstEntry = entry;
     else {
-      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings);
+      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings, Infinity, (n) => ctx.charge(n));
       await ctx.parse(entry, sp);
       sst = sp.strings;
     }
@@ -261,16 +298,19 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   const properties = await readProperties(pkg, ctx);
 
   // Sheets.
-  const listed = worksheetsOf(wbp.sheets, wbRels);
-  for (const s of wbp.sheets) {
-    const rel = s.relId ? wbRels.find((r) => r.id === s.relId) : undefined;
-    if (rel && rel.kind !== "worksheet") warnUnsupported([rel], workbookPart);
-  }
+  const listed = await worksheetsOf(ctx, wbp.sheets, wbRels, (rel) => warnUnsupported([rel], workbookPart));
   const wanted = selector(o.sheets);
-  const totalBytes = listed.reduce((n, s) => n + (s.rel && wanted(s.entry.name, listed.indexOf(s)) ? (pkg.part(s.rel.target)?.size ?? 0) : 0), 0) || 1;
+  let totalBytes = 0;
+  for (let i = 0; i < listed.length; i++) {
+    const s = listed[i]!;
+    if (s.rel && wanted(s.entry.name, i)) totalBytes += pkg.part(s.rel.target)?.size ?? 0;
+  }
+  totalBytes ||= 1;
   let doneBytes = 0;
   const sheets: Array<Sheet<Cell>> = [];
   for (let i = 0; i < listed.length; i++) {
+    const pause = ctx.step();
+    if (pause) await pause;
     const { entry, rel } = listed[i]!;
     const parser = new SheetParser(entry.name, entry.state, ctx, styles, {
       formulas: o.formulas !== false,
@@ -309,12 +349,13 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   if (sstEntry && deferred && deferred.cells.length === 0) ctx.consumed.add(sstEntry.name);
   if (deferred && deferred.cells.length > 0) {
     if (sstEntry) {
-      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings, deferred.maxIndex + 1);
+      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings, deferred.maxIndex + 1, (n) => ctx.charge(n));
       await ctx.parse(sstEntry, sp);
       sst = sp.strings;
     }
     deferred.resolve(sst, (ref, sheet, part, index) =>
       ctx.warn("INVALID_SHARED_STRING", `Cell ${ref} refers to shared string ${index}, which does not exist; the cell was left empty.`, { part, sheet, ref }),
+      () => ctx.checkAbort(),
     );
   }
 
@@ -323,6 +364,8 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   listed.forEach((s, i) => bookToSheet.set(s.bookIndex, i));
   const definedNames: DefinedName[] = [];
   for (const d of wbp.definedNames) {
+    const pause = ctx.step();
+    if (pause) await pause;
     const local = d.sheet === undefined ? undefined : bookToSheet.get(d.sheet);
     if (d.sheet !== undefined && local === undefined) continue; // refers to a sheet that is not a worksheet
     const sheet = local === undefined ? undefined : sheets[local];
@@ -429,7 +472,7 @@ async function readProperties(pkg: Package, ctx: ReadContext): Promise<DocProper
   const customRel = rels.find((r) => r.kind === "custom-properties" && !r.external);
   const custom = customRel ? pkg.part(customRel.target) : undefined;
   if (custom) {
-    const cp = new CustomPropsParser();
+    const cp = new CustomPropsParser((n) => ctx.charge(n));
     if (await optional(ctx, custom.name, "customProperties", () => ctx.parse(custom, cp)) && cp.items.length) props.custom = cp.items;
   }
   return Object.keys(props).length ? props : undefined;

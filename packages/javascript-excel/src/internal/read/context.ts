@@ -15,6 +15,8 @@ import { createYielder } from "../yield";
 export interface ReaderLimits {
   maxXmlDepth: number;
   maxXmlTokenLength: number;
+  maxSheets: number;
+  maxItems: number;
   maxCells: number;
   maxSharedStrings: number;
   maxWarnings: number;
@@ -31,12 +33,17 @@ interface TextDecoderLike {
 }
 type TextDecoderCtor = new (label?: string, options?: { fatal?: boolean }) => TextDecoderLike;
 
+/** Bytes of one part tokenized between two abort checks (stored entries arrive whole). */
+export const PARSE_SLICE: number = 256 * 1024;
+
 export class ReadContext {
   private readonly cap: WarningCap;
   readonly warnings: ExcelWarning[];
   /** Names of the parts read so far (for keeping the others, see InternalReadOptions). */
   readonly consumed: Set<string> = new Set();
   cells = 0;
+  /** Items other than cells built so far (maxItems). */
+  items = 0;
 
   constructor(
     readonly zip: ZipReader,
@@ -82,8 +89,40 @@ export class ReadContext {
     }
   }
 
+  /**
+   * Counts `n` items the reader builds besides cells (column and row property
+   * objects, merges, hyperlinks, selections, defined names, style records,
+   * custom properties, rich-text runs after the first of a string) against
+   * maxItems, before they are built (JSE-52). A workbook can list one small
+   * part under many sheet entries, or one `<col>` can stand for 16,384 column
+   * objects, so these need a budget; maxCells keeps counting cells only, as in
+   * 2.1. `details.value` is `max + 1` ("more than max"), also when a batch
+   * (a sheet's column objects) jumps past the limit.
+   */
+  charge(n: number): void {
+    this.items += n;
+    if (this.items > this.limits.maxItems) {
+      const max = this.limits.maxItems;
+      throw new LimitError("LIMIT_EXCEEDED", `The workbook builds more than maxItems (${max}) items besides cells (column and row properties, merges, hyperlinks, defined names, styles, rich-text runs).`, {
+        details: { limit: "maxItems", value: max + 1, max },
+      });
+    }
+  }
+
   checkAbort(): void {
     throwIfAborted(this.signal);
+  }
+
+  /**
+   * For loops over workbook-level lists (sheet entries, defined names): consults
+   * the signal and, once the yield budget has passed, returns a promise to await
+   * before the next item (JSE-52). Returns undefined otherwise, so a loop pays
+   * no microtask per item.
+   */
+  step(): Promise<void> | undefined {
+    this.checkAbort();
+    const pause = this.pause();
+    return pause ? pause.then(() => this.checkAbort()) : undefined;
   }
 
   progress(p: ProgressInfo): void {
@@ -107,10 +146,27 @@ export class ReadContext {
     let decoder: TextDecoderLike | undefined;
     try {
       for await (const chunk of this.zip.stream(entry, this.signal)) {
+        let bytes = chunk;
         if (!decoder) {
           decoder = newDecoder(chunk);
-          tok.feed(decoder.decode(stripBom(chunk), { stream: true }));
-        } else tok.feed(decoder.decode(chunk, { stream: true }));
+          bytes = stripBom(chunk);
+        }
+        // A stored (uncompressed) entry arrives as one chunk however large it
+        // is: it is tokenized in slices, with the signal consulted and the
+        // event loop given a turn between them (JSE-52).
+        let at = 0;
+        for (;;) {
+          const piece = bytes.length - at > PARSE_SLICE ? bytes.subarray(at, at + PARSE_SLICE) : at === 0 ? bytes : bytes.subarray(at);
+          at += piece.length;
+          tok.feed(decoder.decode(piece, { stream: true }));
+          if (at >= bytes.length) break;
+          this.checkAbort();
+          const pause = this.pause();
+          if (pause) {
+            await pause;
+            this.checkAbort();
+          }
+        }
         onChunk?.(chunk.length);
         this.checkAbort();
         const pause = this.pause();
