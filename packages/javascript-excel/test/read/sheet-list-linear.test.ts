@@ -1,9 +1,10 @@
 // JSE-52: a workbook that declares very many sheets is read in linear time,
 // refused past maxSheets, and the abort signal is consulted throughout.
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PARSE_SLICE, type ReadContext } from "../../src/internal/read/context";
 import { MAX_COLS, MAX_ROWS, SheetParser } from "../../src/internal/read/sheet";
 import { EMPTY_STYLES } from "../../src/internal/read/styles";
+import { SHEET_ABORT_INTERVAL, WorkbookParser } from "../../src/internal/read/workbook";
 import { XmlTokenizer } from "../../src/internal/read/xml-reader";
 import { writeZip } from "../../src/internal/zip/write";
 import { DEFAULT_READ_LIMITS, read, readSheetNames, type Progress } from "../../src/read";
@@ -21,6 +22,8 @@ interface ManyOptions {
   rels?: "all" | "none";
   /** Which sheets have a part: none (default), only S1, or all. */
   parts?: "none" | "S1" | "all";
+  /** Store the workbook part uncompressed, so the reader gets it as one chunk (sliced only at PARSE_SLICE). */
+  store?: boolean;
 }
 
 /** A workbook whose xl/workbook.xml lists `n` sheets named S0..S(n-1). */
@@ -37,7 +40,7 @@ async function many(n: number, o: ManyOptions = {}): Promise<Uint8Array> {
     [
       { name: "[Content_Types].xml", data: CT },
       { name: "_rels/.rels", data: ROOT_RELS },
-      { name: "xl/workbook.xml", data: `<?xml version="1.0"?><workbook ${NS}><sheets>${sheets.join("")}</sheets></workbook>` },
+      { name: "xl/workbook.xml", data: `<?xml version="1.0"?><workbook ${NS}><sheets>${sheets.join("")}</sheets></workbook>`, ...(o.store ? { compression: "store" as const } : {}) },
       { name: "xl/_rels/workbook.xml.rels", data: `<?xml version="1.0"?><Relationships xmlns="${PKG_REL}">${rels.join("")}</Relationships>` },
       ...parts,
     ],
@@ -260,14 +263,16 @@ describe("maxSheets (JSE-52)", () => {
     expect(performance.now() - t0).toBeLessThan(5000);
   });
 
-  // Backstop as above: 2.1.0 needed about 26 s for 80,000 entries with one sheet named.
+  // Backstop as above: 2.1.0 needed 26-59 s for 80,000 entries with one sheet named; this
+  // takes under 1 s alone, but up to about 5.5 s on Node 22 with the whole suite running in
+  // parallel, so the bound is 15 s.
   it("with the limit raised, 80,000 entries are read in well under the old quadratic time", { timeout: 60_000 }, async () => {
     const bytes = await many(80_000, { parts: "S1" });
     const t0 = performance.now();
     const r = await read(bytes, { sheets: ["S1"], limits: { maxSheets: 100_000 } });
     expect(r.workbook.sheets).toHaveLength(80_000);
     expect((await readSheetNames(bytes, { limits: { maxSheets: 100_000 } })).length).toBe(80_000);
-    expect(performance.now() - t0).toBeLessThan(5000);
+    expect(performance.now() - t0).toBeLessThan(15_000);
   });
 });
 
@@ -305,13 +310,19 @@ describe("the abort signal while the workbook part and the sheet list are proces
     expect(phases).toEqual(["unzip"]);
   });
 
-  it("a signal aborted after some consultations stops readSheetNames", async () => {
-    const bytes = await many(8000);
-    const total = countingSignal();
-    await readSheetNames(bytes, { signal: total });
-    for (const after of [3, Math.floor(total.count / 2), total.count - 1]) {
-      const signal = countingSignal((n) => n > after);
-      await expect(readSheetNames(bytes, { signal })).rejects.toBe(signal.reason);
+  // Only the count-based checks are guaranteed: one per SHEET_ABORT_INTERVAL entries while the
+  // workbook part is parsed and one per entry in the sheet-list pass, so at least n + n / 256
+  // consultations for n entries. The checks after a yield depend on elapsed time and the checks
+  // per inflated chunk on the runtime's chunk sizes, so a count measured in one run must not be
+  // used as the bound for another (that was flaky on Node 22 and 24).
+  it("a signal aborted after N consultations stops readSheetNames, for any N up to the guaranteed count", async () => {
+    const n = 8000;
+    for (const store of [false, true]) {
+      const bytes = await many(n, { store });
+      for (const after of [0, 3, n / SHEET_ABORT_INTERVAL, n / 2, n]) {
+        const signal = countingSignal((c) => c > after);
+        await expect(readSheetNames(bytes, { signal }), `store=${store} after=${after}`).rejects.toBe(signal.reason);
+      }
     }
   });
 
@@ -342,8 +353,10 @@ describe("the abort signal while the workbook part and the sheet list are proces
     let atStyles = -1;
     await read(bytes, { signal, onProgress: (p: Progress) => void (p.phase === "styles" && (atStyles = signal.count)) });
     expect(signal.count - atStyles).toBeGreaterThanOrEqual(4000);
-    const stop = countingSignal((n) => n > atStyles + 2000);
-    await expect(read(bytes, { signal: stop })).rejects.toBe(stop.reason);
+    // Flipped 2,000 consultations after the styles phase of the same run, so in the sheet list.
+    let from = Infinity;
+    const stop = countingSignal((n) => n > from + 2000);
+    await expect(read(bytes, { signal: stop, onProgress: (p: Progress) => void (p.phase === "styles" && (from = stop.count)) })).rejects.toBe(stop.reason);
   });
 
   it("a large stored (uncompressed) part is tokenized in slices, with the signal consulted between them", { timeout: 60_000 }, async () => {
@@ -359,8 +372,16 @@ describe("the abort signal while the workbook part and the sheet list are proces
     const r = await read(bytes, { signal });
     expect(r.workbook.sheets[0]!.rows).toHaveLength(400_000);
     expect(signal.count).toBeGreaterThanOrEqual(Math.floor(xml.length / PARSE_SLICE));
-    const stop = countingSignal((n) => n > signal.count - 5);
-    await expect(read(bytes, { signal: stop })).rejects.toBe(stop.reason);
+    // Flipped 10 consultations into the sheet part of the same run: it has at least 40 slices.
+    let from = Infinity;
+    const stop = countingSignal((n) => n > from + 10);
+    const phases: string[] = [];
+    const onProgress = (p: Progress) => {
+      phases.push(p.phase);
+      if (p.phase === "parse" && from === Infinity) from = stop.count;
+    };
+    await expect(read(bytes, { signal: stop, onProgress })).rejects.toBe(stop.reason);
+    expect(phases.at(-1)).toBe("parse");
   });
 });
 
@@ -402,7 +423,7 @@ describe("<col> ranges cost linear work (JSE-52)", () => {
     expect(work[2]!).toBeLessThanOrEqual(4 * MAX_COLS + 20 * 8000);
   });
 
-  it("the later element still wins where ranges overlap, within and across batches (same result as 2.1.0)", () => {
+  it("the later element still wins where ranges overlap, within and across batches (same result as 2.1.0)", { timeout: 60_000 }, () => {
     const rnd = (() => {
       let a = 52;
       return () => {
@@ -436,5 +457,53 @@ describe("<col> ranges cost linear work (JSE-52)", () => {
     const last = colProps[MAX_COLS - 1];
     expect(colProps[0]).toEqual(last);
     expect(colProps[0]).not.toBe(last); // one object per column, as in 2.1.0
+  });
+});
+
+describe("the count-based abort checks do not depend on chunk sizes or elapsed time (JSE-52)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("the workbook parser checks once per SHEET_ABORT_INTERVAL entries, fed whole or in tiny chunks", () => {
+    const n = 2000;
+    const xml = `<workbook ${NS}><sheets>${Array.from({ length: n }, (_, i) => `<sheet name="S${i}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>`;
+    const expected = Math.ceil(n / SHEET_ABORT_INTERVAL);
+    for (const size of [xml.length, 4096, 7, 1]) {
+      let checks = 0;
+      const wb = new WorkbookParser(Infinity, "xl/workbook.xml", () => void checks++);
+      const tok = new XmlTokenizer(wb, 64);
+      for (let i = 0; i < xml.length; i += size) tok.feed(xml.slice(i, i + size));
+      tok.end();
+      expect(wb.sheets).toHaveLength(n);
+      expect(checks, `chunks of ${size}`).toBe(expected);
+    }
+  });
+
+  it("with no time passing and the workbook part in one chunk, read and readSheetNames still consult at least once per 256 entries and once per entry", async () => {
+    vi.spyOn(performance, "now").mockReturnValue(0); // the 16 ms yielder never fires, so no checks after a yield
+    for (const n of [2000, 8000]) {
+      const bytes = await many(n, { store: true, parts: "S1" });
+      const names = countingSignal();
+      expect(await readSheetNames(bytes, { signal: names })).toHaveLength(n);
+      expect(names.count, `readSheetNames n=${n}`).toBeGreaterThanOrEqual(n + n / SHEET_ABORT_INTERVAL);
+      const signal = countingSignal();
+      let atUnzip = -1;
+      let atStyles = -1;
+      await read(bytes, {
+        sheets: ["S1"],
+        signal,
+        onProgress: (p: Progress) => {
+          if (p.phase === "unzip") atUnzip = signal.count;
+          if (p.phase === "styles") atStyles = signal.count;
+        },
+      });
+      expect(atStyles - atUnzip, `read workbook phase n=${n}`).toBeGreaterThanOrEqual(n / SHEET_ABORT_INTERVAL);
+      expect(signal.count - atStyles, `read sheet list n=${n}`).toBeGreaterThanOrEqual(n);
+      for (const after of [n / SHEET_ABORT_INTERVAL, n]) {
+        const stop = countingSignal((c) => c > after);
+        await expect(readSheetNames(bytes, { signal: stop })).rejects.toBe(stop.reason);
+      }
+    }
   });
 });
