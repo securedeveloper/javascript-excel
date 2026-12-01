@@ -13,7 +13,7 @@ import type { BinaryInput, BlobType } from "./binary";
 import { CsvError, EnvironmentError } from "./errors";
 import { decodeBytes } from "./internal/csv/decode";
 import { toBytes } from "./internal/input";
-import { CsvParser, DEFAULT_MAX_CELL_TEXT_LENGTH, DEFAULT_MAX_FIELD_BYTES, MAX_WARNINGS, type ParseConfig } from "./internal/csv/parse";
+import { CsvParser, DEFAULT_MAX_CELL_TEXT_LENGTH, DEFAULT_MAX_COLUMNS, DEFAULT_MAX_FIELD_BYTES, MAX_WARNINGS, type ParseConfig } from "./internal/csv/parse";
 import { serialize, type WriteConfig } from "./internal/csv/write";
 import type { CellInput, CellValue, Sheet } from "./model";
 import type { AbortSignalLike } from "./signal";
@@ -77,6 +77,14 @@ export interface CsvParseOptions {
    * as `maxFieldBytes`, as before. A positive number; default 1,048,576 (1 Mi).
    */
   maxCellTextLength?: number | undefined;
+  /**
+   * Fields in one record; a record with more throws `LimitError` (`LIMIT_EXCEEDED`, `details.limit`
+   * `'maxColumns'`, `details.value` the field's 1-based position, `details.ref` its cell) while it
+   * is read. The same name as `ReadLimits.maxColumns` for xlsx (added in 2.4). A positive number;
+   * default 1,048,576, wider than any spreadsheet (Excel: 16,384 columns), so no existing file is
+   * refused; set it to the widest file you accept (for example 256) for untrusted input.
+   */
+  maxColumns?: number | undefined;
   /**
    * Warnings kept before the cap applies (as `ReadLimits.maxWarnings` for `read`). Past it,
    * informational warnings are dropped and counted in one `WARNINGS_TRUNCATED` at the end;
@@ -149,6 +157,7 @@ function parseConfig(options: CsvParseOptions | undefined): ParseConfig {
     maxRows: o.maxRows ?? Number.POSITIVE_INFINITY,
     maxFieldBytes: o.maxFieldBytes ?? DEFAULT_MAX_FIELD_BYTES,
     maxCellTextLength: o.maxCellTextLength === undefined ? DEFAULT_MAX_CELL_TEXT_LENGTH : o.maxCellTextLength,
+    maxColumns: o.maxColumns === undefined ? DEFAULT_MAX_COLUMNS : o.maxColumns,
     dateZone: o.dateZone ?? "local",
     maxWarnings: o.maxWarnings === undefined ? MAX_WARNINGS : o.maxWarnings, // null is rejected, as read does
   };

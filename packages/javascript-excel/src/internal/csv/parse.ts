@@ -24,6 +24,7 @@ export interface ParseConfig {
   maxRows: number;
   maxFieldBytes: number;
   maxCellTextLength: number;
+  maxColumns: number;
   dateZone: "local" | "utc";
   maxWarnings: number;
 }
@@ -40,6 +41,12 @@ export interface ParseOutput {
 export const DEFAULT_MAX_FIELD_BYTES = 1_048_576;
 /** Default `maxCellTextLength`: 1 Mi UTF-16 code units per field, as `DEFAULT_READ_LIMITS` for xlsx (JSE-58). */
 export const DEFAULT_MAX_CELL_TEXT_LENGTH = 1_048_576;
+/**
+ * Default `maxColumns`: fields in one record (JSE-68). 1 Mi, 64 times Excel's 16,384 columns and
+ * beyond any spreadsheet's width, so it refuses no CSV file that 2.3 read; a record that wide is
+ * at least 1 MiB of text, so the rows parseCsv returns stay linear in the input.
+ */
+export const DEFAULT_MAX_COLUMNS = 1_048_576;
 /** Default `maxWarnings`: warnings kept per parse before the cap (internal/warning-cap.ts) applies. */
 export const MAX_WARNINGS = 1000;
 
@@ -158,6 +165,7 @@ export class CsvParser {
         value = this.plainField(row, col);
       }
       this.checkSize(value, row, col);
+      this.checkWidth(col, row);
       fields.push({ text: value, quoted });
       if (this.pos >= len) return fields;
       const c = text.charCodeAt(this.pos);
@@ -165,6 +173,7 @@ export class CsvParser {
         this.pos++;
         if (this.pos >= len) {
           // Trailing delimiter at end of input: one more empty field.
+          this.checkWidth(fields.length, row);
           fields.push({ text: "", quoted: false });
           return fields;
         }
@@ -296,6 +305,18 @@ export class CsvParser {
     }
   }
 
+  /**
+   * Field `col` (zero-based) of a record, before it is kept: refused past maxColumns (JSE-68). The
+   * record read only to find that maxRows was reached is dropped, so it is not checked.
+   */
+  private checkWidth(col: number, row: number): void {
+    const max = this.cfg.maxColumns;
+    if (col < max || row >= this.cfg.maxRows) return;
+    throw new LimitError("LIMIT_EXCEEDED", `Row ${row + 1} has more than maxColumns (${max}) fields.`, {
+      details: { limit: "maxColumns", value: col + 1, max, ref: cellRef(row, col) },
+    });
+  }
+
   private warn(code: ExcelWarningCode, message: string, ref: string | undefined, malformed = true): void {
     if (this.cfg.strict && malformed) {
       throw new CsvError("CSV_MALFORMED", message, { details: { warning: code, ...(ref === undefined ? {} : { ref }), line: this.line } });
@@ -327,6 +348,7 @@ function validateConfig(cfg: ParseConfig): void {
   if (!(cfg.maxRows >= 0)) throw new TypeError("maxRows must be a non-negative number");
   if (!(cfg.maxFieldBytes > 0)) throw new TypeError("maxFieldBytes must be a positive number");
   if (!(cfg.maxCellTextLength > 0)) throw new TypeError("maxCellTextLength must be a positive number");
+  if (!(cfg.maxColumns > 0)) throw new TypeError("maxColumns must be a positive number");
   checkMaxWarnings("maxWarnings", cfg.maxWarnings);
 }
 

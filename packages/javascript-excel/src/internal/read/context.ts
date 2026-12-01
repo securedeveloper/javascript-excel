@@ -21,6 +21,7 @@ export interface ReaderLimits {
   maxCells: number;
   maxSharedStrings: number;
   maxCellTextLength: number;
+  maxColumns: number;
   maxWarnings: number;
 }
 

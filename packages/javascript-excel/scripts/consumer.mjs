@@ -194,6 +194,11 @@ const full22: ReadLimits = { maxInputBytes: 1, maxEntries: 1, maxEntryBytes: 1, 
 const cellTextMax: number = DEFAULT_READ_LIMITS.maxCellTextLength;
 const cellTextLimited: ReadOptions = { limits: { maxCellTextLength: 32_767 } };
 void full22; void cellTextMax; void cellTextLimited;
+// A complete ReadLimits object written for 2.3 (before maxColumns) still compiles.
+const full23: ReadLimits = { maxInputBytes: 1, maxEntries: 1, maxEntryBytes: 1, maxTotalBytes: 1, maxRatio: 1, maxXmlDepth: 1, maxXmlTokenLength: 1, maxSheets: 1, maxCells: 1, maxItems: 1, maxSharedStrings: 1, maxCellTextLength: 1, maxWarnings: 1 };
+const columnsMax: number = DEFAULT_READ_LIMITS.maxColumns;
+const columnsLimited: ReadOptions = { limits: { maxColumns: 256 } };
+void full23; void columnsMax; void columnsLimited;
 import { importDataset, type DroppedIssues, type ImportDatasetResult } from ${JSON.stringify(`${pkg.name}/import`)};
 const imp: Promise<ImportDatasetResult> = importDataset("a", { maxIssues: 10, limits: { maxCellTextLength: 100 } });
 imp.then((r) => { const d: DroppedIssues | undefined = r.meta.droppedIssues; void d; }, () => {});
@@ -251,6 +256,8 @@ import { parseCsv, readCsv, toCsv, toCsvBlob, type CsvParseResult, type CsvWrite
 const parsed: CsvParseResult = parseCsv("a,b\\r\\n1,2\\r\\n", { delimiter: "auto", inferTypes: true, mode: undefined });
 const parsedLimited: CsvParseResult = parseCsv("a", { maxCellTextLength: 10, maxFieldBytes: 30 });
 void parsedLimited;
+const parsedNarrow: CsvParseResult = parseCsv("a", { maxColumns: 256 });
+void parsedNarrow;
 const first: string | number | boolean | Date | object | undefined = parsed.rows[0]?.[0];
 const opts: CsvWriteOptions = { delimiter: ";", bom: undefined, escapeFormulas: true, dates: (d: Date) => d.toISOString() };
 const text: string = toCsv([["x", 1, true, null, undefined, { value: 2, formula: "A1*2" }]], opts);

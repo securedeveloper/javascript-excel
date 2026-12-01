@@ -763,7 +763,7 @@ describe("maxCells counts what 2.1.0 counted: files near their cell count still 
 
 describe("synchronous loops over long lists consult the signal every 4,096 items (JSE-52)", () => {
   const counter = () => {
-    const c = { checks: 0, checkAbort: () => void c.checks++, step: () => undefined, warn: () => {}, countCell: () => {}, charge: () => {} };
+    const c = { checks: 0, checkAbort: () => void c.checks++, step: () => undefined, warn: () => {}, countCell: () => {}, charge: () => {}, limits: { maxColumns: 16_384 } };
     return c;
   };
   const relsOf = (n: number, kind = "customXml"): Relationship[] => Array.from({ length: n }, (_, i) => ({ id: `r${i}`, kind, type: `x/${kind}`, target: `t${i}.xml`, external: false }));

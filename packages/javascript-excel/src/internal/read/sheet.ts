@@ -6,6 +6,7 @@
  */
 
 import type { Cell, CellValue, ColumnProps, Hyperlink, PrintSetup, RichText, RowProps, Sheet, SheetView } from "../../model";
+import { LimitError } from "../../errors";
 import type { ReadContext } from "./context";
 import { canShift, colLetters, colNumber, compileFormula, MAX_SHARED_FORMULA_LENGTH, shiftCompiled, type CompiledFormula } from "./formula";
 import { isDateFormat } from "../../numfmt";
@@ -615,6 +616,7 @@ export class SheetParser implements XmlHandler {
     if (p.row < 0) return; // skipped
     const cell = this.convert(p);
     if (!cell) return;
+    if (p.col >= this.ctx.limits.maxColumns) this.tooWide(p.col, p.ref);
     this.ctx.countCell();
     let row = this.rows[p.row];
     if (!row) row = this.rows[p.row] = [];
@@ -640,6 +642,17 @@ export class SheetParser implements XmlHandler {
     if (p.col > this.maxCol) this.maxCol = p.col;
   }
 
+  /**
+   * A kept cell in a column past maxColumns (JSE-68). Counted on the cells the
+   * sheet actually has, as each is kept, never on `<dimension>`.
+   */
+  private tooWide(col: number, ref: string): never {
+    const max = this.ctx.limits.maxColumns;
+    throw new LimitError("LIMIT_EXCEEDED", `Sheet "${excerpt(this.sheet.name)}" has a cell in column ${colLetters(col + 1)} (${col + 1}); maxColumns is ${max}.`, {
+      details: { limit: "maxColumns", value: col + 1, max, part: this.part, ref },
+    });
+  }
+
   private convert(p: PendingCell): Cell | undefined {
     const style = this.styles.style(p.s);
     let value: CellValue | undefined;
@@ -662,6 +675,9 @@ export class SheetParser implements XmlHandler {
         const sst = this.sharedStrings;
         const str = Number.isInteger(idx) && idx >= 0 ? sst[idx] : undefined;
         if (str === undefined) {
+          // The file places a cell here: counted toward maxColumns as on the deferred path
+          // (ReadOptions.maxRows), where it is kept before its string resolves (JSE-68 review).
+          if (p.col >= this.ctx.limits.maxColumns) this.tooWide(p.col, p.ref);
           this.ctx.warn("INVALID_SHARED_STRING", `Cell ${p.ref} refers to shared string ${excerpt(v)}, which does not exist; the cell was left empty.`, {
             part: this.part,
             sheet: this.sheet.name,
@@ -970,6 +986,7 @@ export class SheetParser implements XmlHandler {
     if (!link) return;
     const [r, c] = pos;
     if (r >= MAX_ROWS || c >= MAX_COLS) return;
+    if (c >= this.ctx.limits.maxColumns) this.tooWide(c, `${colLetters(c + 1)}${r + 1}`);
     let row = this.rows[r];
     if (!row) row = this.rows[r] = [];
     const cell = row[c] ?? (row[c] = { type: "empty" });

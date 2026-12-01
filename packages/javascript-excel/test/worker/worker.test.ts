@@ -151,6 +151,18 @@ describe("worker client over a MessageChannel", () => {
     expect(r.meta.droppedIssues).toEqual({ total: 2, byCode: { TYPE: 2 } });
   });
 
+  it("maxColumns and the dataset's maxCells cross the boundary (JSE-68)", async () => {
+    const { build } = await import("../read/build");
+    const { client } = pair();
+    const bytes = await build({ sheets: ['<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="D1"><v>2</v></c></row><row r="2"><c r="A2"><v>3</v></c></row></sheetData>'] });
+    await expect(client.read(bytes, { limits: { maxColumns: 3 } })).rejects.toMatchObject({ name: "LimitError", code: "LIMIT_EXCEEDED", details: { limit: "maxColumns", value: 4, max: 3, ref: "D1" } });
+    await expect(client.read(bytes, { limits: { maxColumns: 4 } })).resolves.toBeDefined();
+    await expect(client.parseCsv("a,b,c", { maxColumns: 2 })).rejects.toMatchObject({ details: { limit: "maxColumns", max: 2 } });
+    await expect(client.importDataset(bytes, { limits: { maxColumns: 3 } })).rejects.toMatchObject({ details: { limit: "maxColumns", max: 3 } });
+    await expect(client.importDataset("a,b,c\n1,2,3", { limits: { maxColumns: 2 } })).rejects.toMatchObject({ details: { limit: "maxColumns", max: 2 } });
+    await expect(client.importDataset("a,b,c,d\n1\n2", { limits: { maxCells: 5 } })).rejects.toMatchObject({ details: { limit: "maxCells", value: 6, max: 5 } });
+  });
+
   it("progress crosses the boundary, monotonic and ending at 1", { timeout: 60_000 }, async () => {
     const { client } = pair();
     const ratios: number[] = [];
