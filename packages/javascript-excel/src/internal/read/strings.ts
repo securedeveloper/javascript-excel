@@ -75,6 +75,31 @@ export function cellTextTooLong(max: number, details: Record<string, unknown> = 
 }
 
 /**
+ * Counts text the reader keeps outside cells (header and footer text, a
+ * defined name's formula, a document property's value) against
+ * maxCellTextLength as it streams in, so it is refused before it is held
+ * whole (JSE-58 review). This text is kept as written, so it is counted as
+ * written. `what` names it in the error message.
+ */
+export class TextBudget {
+  private n = 0;
+
+  constructor(
+    private readonly max: number,
+    private readonly what: string,
+  ) {}
+
+  add(s: string): void {
+    this.n += s.length;
+    if (this.n > this.max) {
+      throw new LimitError("LIMIT_EXCEEDED", `${this.what} is longer than maxCellTextLength (${this.max}) characters.`, {
+        details: { limit: "maxCellTextLength", value: this.max + 1, max: this.max },
+      });
+    }
+  }
+}
+
+/**
  * Collects one string item (<si> or <is>). Feed it the events between the
  * item's open and close; `value()` gives the string or rich text.
  */

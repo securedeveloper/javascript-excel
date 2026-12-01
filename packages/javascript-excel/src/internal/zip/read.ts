@@ -351,7 +351,7 @@ export function openZip(bytes: Uint8Array, options: OpenZipOptions = {}): ZipRea
   spans.sort((a, b) => a.start - b.start);
   for (let i = 1; i < spans.length; i++) {
     if (spans[i]!.start < spans[i - 1]!.end) {
-      throw invalid(`Entries ${spans[i - 1]!.name} and ${spans[i]!.name} overlap.`);
+      throw invalid(`Entries ${excerpt(spans[i - 1]!.name)} and ${excerpt(spans[i]!.name)} overlap.`);
     }
   }
 

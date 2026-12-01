@@ -176,8 +176,9 @@ export interface ReadLimits {
    * `DEFAULT_READ_LIMITS`), 32 times Excel's own limit of 32,767 characters
    * per cell. On a `LimitError`, `details.value` is `max + 1` ("more than
    * max"), `details.part` names the part and, for a sheet cell, `details.ref`
-   * the cell. `readSheetNames` reads no cell text; it accepts and checks the
-   * member like any other.
+   * the cell. The same limit bounds header and footer text, defined-name
+   * formulas and document property values, counted as written;
+   * `readSheetNames` applies it to defined names.
    *
    * Optional only so that a complete `ReadLimits` object written for 2.0 to
    * 2.2 still compiles; when it is left out the default applies.

@@ -39,3 +39,11 @@ describe("CSV maxCellTextLength", () => {
     expect(() => parseCsv("a", { maxCellTextLength: Number.NaN })).toThrow(TypeError);
   });
 });
+
+describe("CSV: maxFieldBytes is checked before maxCellTextLength (review)", () => {
+  it("with both defaults, a field of 1 Mi + 1 ASCII characters reports maxFieldBytes", () => {
+    expect(() => parseCsv(`${"x".repeat(1_048_577)},1`)).toThrow(
+      expect.objectContaining({ details: { limit: "maxFieldBytes", value: 1_048_577, max: 1_048_576, ref: "A1" } }),
+    );
+  });
+});

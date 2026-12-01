@@ -111,7 +111,7 @@ function openZipChecked(bytes: Uint8Array, limits: Required<ReadLimits>): Return
 
 async function parseWorkbook(pkg: Package, part: string): Promise<WorkbookParser> {
   const ctx = pkg.ctx;
-  const wb = new WorkbookParser(ctx.limits.maxSheets, part, () => ctx.checkAbort(), (n) => ctx.charge(n));
+  const wb = new WorkbookParser(ctx.limits.maxSheets, part, () => ctx.checkAbort(), (n) => ctx.charge(n), ctx.limits.maxCellTextLength);
   await ctx.parse(pkg.part(part)!, wb);
   return wb;
 }
@@ -467,13 +467,13 @@ async function readProperties(pkg: Package, ctx: ReadContext): Promise<DocProper
     const rel = rels.find((r) => (r.kind === kind || r.type.endsWith(`/${kind}`)) && !r.external);
     const entry = rel ? pkg.part(rel.target) : undefined;
     if (!entry) continue;
-    const handler: XmlHandler = new PropsParser(props);
+    const handler: XmlHandler = new PropsParser(props, ctx.limits.maxCellTextLength);
     await optional(ctx, entry.name, partKind, () => ctx.parse(entry, handler));
   }
   const customRel = rels.find((r) => r.kind === "custom-properties" && !r.external);
   const custom = customRel ? pkg.part(customRel.target) : undefined;
   if (custom) {
-    const cp = new CustomPropsParser((n) => ctx.charge(n));
+    const cp = new CustomPropsParser((n) => ctx.charge(n), ctx.limits.maxCellTextLength);
     if (await optional(ctx, custom.name, "customProperties", () => ctx.parse(custom, cp)) && cp.items.length) props.custom = cp.items;
   }
   return Object.keys(props).length ? props : undefined;

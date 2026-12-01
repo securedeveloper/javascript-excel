@@ -48,7 +48,8 @@ export interface ImportDatasetOptions {
   /**
    * Issues kept in `issues` (added in 2.3). Past it, an issue is counted in `meta.droppedIssues`
    * instead, unless it is the first of its code, so every kind of issue that occurred is listed at
-   * least once (and so is an `error` severity, if any). An integer of at least 1; default 100,000.
+   * least once (and so is an `error` severity, if any). An integer of at least 1, or `Infinity` for no
+   * cap; default 100,000.
    */
   maxIssues?: number | undefined;
   /**
@@ -197,7 +198,7 @@ export async function importDataset(input: string | BinaryInput, options: Import
   // Checked here so both formats name the option the caller passed (readCsv's own message says maxWarnings).
   if (o.limits?.maxWarnings !== undefined) checkMaxWarnings("limits.maxWarnings", o.limits.maxWarnings);
   checkCount("preview", o.preview, 0);
-  checkCount("maxIssues", o.maxIssues, 1);
+  if (o.maxIssues !== Number.POSITIVE_INFINITY) checkCount("maxIssues", o.maxIssues, 1);
   const maxText = o.limits?.maxCellTextLength;
   if (maxText !== undefined && (typeof maxText !== "number" || !(maxText > 0))) throw new TypeError("limits.maxCellTextLength must be a positive number");
   if (typeof o.header === "object" && o.header !== null) {
@@ -253,10 +254,12 @@ export async function importDataset(input: string | BinaryInput, options: Import
       encoding: o.encoding,
       maxRows: cap,
       maxWarnings: o.limits?.maxWarnings,
-      // One limit for both formats: with maxCellTextLength given, the byte limit follows it
-      // (at most 3 UTF-8 bytes per code unit), so a field it allows is not refused for its bytes.
       maxCellTextLength: maxText,
-      maxFieldBytes: maxText === undefined ? undefined : Math.max(DEFAULT_MAX_FIELD_BYTES, 3 * maxText),
+      // The CSV byte limit stays at its 1 MiB default unless maxCellTextLength asks for more
+      // characters than 1 MiB can ever hold; then it follows (at most 3 UTF-8 bytes per code
+      // unit), so a field the caller allowed is not refused for its bytes. A byte cap is never
+      // loosened otherwise (spreading DEFAULT_READ_LIMITS keeps 1 MiB).
+      maxFieldBytes: maxText !== undefined && maxText > DEFAULT_MAX_FIELD_BYTES ? 3 * maxText : undefined,
       signal: o.signal,
       inferTypes: false,
     });
@@ -357,8 +360,9 @@ export async function importDataset(input: string | BinaryInput, options: Import
   if (data.length === 0) issueCap.add({ row: 0, code: "EMPTY", message: "The file has a header but no data rows.", severity: "warning" });
 
   // The forced types and the mapping are decided before any issue is reported, so issues on columns
-  // the mapping drops are never kept (JSE-58). Both only read the columns, and throw on bad options
-  // in the same order as before.
+  // the mapping drops are never kept (JSE-58). Both only read the columns. The signal is consulted
+  // first, so an abort still wins over a bad types or mapping option, as in 2.2.
+  throwIfAborted(o.signal);
   const keyOf = (name: string): string => {
     const byKey = ds.columns.find((c) => c.key === name);
     if (byKey) return byKey.key;

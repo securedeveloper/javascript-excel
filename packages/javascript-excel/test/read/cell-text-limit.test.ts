@@ -210,3 +210,89 @@ describe("warnings quote an excerpt of file text, never the whole text (JSE-58)"
     expect((err as Error).message.length).toBeLessThan(400);
   });
 });
+
+describe("a number cell's <v> is counted as written: _xHHHH_ is not decoded there (review)", () => {
+  it("14 raw characters that would decode to 2 are refused at 13 and returned as written", async () => {
+    const bytes = await build({ sheets: [cellRow('<c r="A1"><v>_x0041__x0042_</v></c>')] });
+    await expect(read(bytes, { limits: { maxCellTextLength: 13 } })).rejects.toMatchObject({ details: { limit: "maxCellTextLength", max: 13, ref: "A1" } });
+    const { workbook } = await read(bytes, { limits: { maxCellTextLength: 14 } });
+    expect(workbook.sheets[0]!.rows[0]![0]!.value).toBe("_x0041__x0042_");
+  });
+});
+
+describe("non-cell text the reader keeps is bounded by maxCellTextLength too (review M1)", () => {
+  const ROOT_RELS_EXTRA = (extra: string) =>
+    `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>${extra}</Relationships>`;
+  const coreRel = '<Relationship Id="rC" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>';
+  const appRel = '<Relationship Id="rA" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>';
+  const customRel = '<Relationship Id="rU" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties" Target="docProps/custom.xml"/>';
+  const t10 = "abcdefghij";
+
+  const cases: Array<[string, string, () => Promise<Uint8Array>]> = [
+    ["header/footer text", "xl/worksheets/sheet1.xml", () => build({ sheets: [`<sheetData/><headerFooter><oddHeader>${t10}</oddHeader></headerFooter>`] })],
+    ["a defined name's formula", "xl/workbook.xml", () => build({ sheets: [cellRow("")], workbookExtra: `<definedNames><definedName name="N">${t10}</definedName></definedNames>` })],
+    [
+      "a core property (dc:title)",
+      "docProps/core.xml",
+      () =>
+        build({
+          sheets: [cellRow("")],
+          override: { "_rels/.rels": ROOT_RELS_EXTRA(coreRel) },
+          parts: { "docProps/core.xml": `<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>${t10}</dc:title></cp:coreProperties>` },
+        }),
+    ],
+    [
+      "an extended property (Company)",
+      "docProps/app.xml",
+      () =>
+        build({
+          sheets: [cellRow("")],
+          override: { "_rels/.rels": ROOT_RELS_EXTRA(appRel) },
+          parts: { "docProps/app.xml": `<?xml version="1.0"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Company>${t10}</Company></Properties>` },
+        }),
+    ],
+    [
+      "a custom property value",
+      "docProps/custom.xml",
+      () =>
+        build({
+          sheets: [cellRow("")],
+          override: { "_rels/.rels": ROOT_RELS_EXTRA(customRel) },
+          parts: {
+            "docProps/custom.xml": `<?xml version="1.0"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="P"><vt:lpwstr>${t10}</vt:lpwstr></property></Properties>`,
+          },
+        }),
+    ],
+  ];
+  for (const [label, part, make] of cases) {
+    it(`${label}: 10 characters read at 10 and are refused at 9, naming ${part}`, async () => {
+      const bytes = await make();
+      await expect(read(bytes, { limits: { maxCellTextLength: 10 } })).resolves.toBeDefined();
+      await expect(read(bytes, { limits: { maxCellTextLength: 9 } })).rejects.toMatchObject({
+        name: "LimitError",
+        code: "LIMIT_EXCEEDED",
+        details: { limit: "maxCellTextLength", max: 9, value: 10, part },
+      });
+    });
+  }
+
+  it("readSheetNames applies it to defined names", async () => {
+    const bytes = await build({ sheets: [cellRow("")], workbookExtra: `<definedNames><definedName name="N">${t10}</definedName></definedNames>` });
+    await expect(readSheetNames(bytes, { limits: { maxCellTextLength: 9 } })).rejects.toMatchObject({ details: { limit: "maxCellTextLength", part: "xl/workbook.xml" } });
+  });
+
+  it("header text is counted while it streams in: a 2,000,000-character header is refused by the default", async () => {
+    const bytes = await build({ sheets: [`<sheetData/><headerFooter><oddHeader>${letters(2_000_000)}</oddHeader></headerFooter>`] });
+    await expect(read(bytes)).rejects.toMatchObject({ details: { limit: "maxCellTextLength", max: 1_048_576, value: 1_048_577 } });
+  });
+
+  it("text in attributes (sheet names, hyperlink target, location, tooltip, display) is bounded by maxXmlTokenLength", async () => {
+    const long = "t".repeat(300);
+    const bytes = await build({
+      sheets: [`<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><hyperlinks><hyperlink ref="A1" r:id="rH" location="${long}" tooltip="${long}" display="${long}"/></hyperlinks>`],
+      sheetRels: { 0: [["rH", "hyperlink", `https://example.com/${long}`, true]] },
+    });
+    await expect(read(bytes, { limits: { maxXmlTokenLength: 1000 } })).resolves.toBeDefined();
+    await expect(read(bytes, { limits: { maxXmlTokenLength: 200 } })).rejects.toMatchObject({ details: { limit: "maxXmlTokenLength" } });
+  });
+});

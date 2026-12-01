@@ -2,6 +2,7 @@
 // and their number is bounded by maxIssues.
 import { describe, expect, it } from "vitest";
 import { coerceColumns, importDataset, type ImportIssue } from "../../src/import";
+import { DEFAULT_READ_LIMITS } from "../../src/read";
 import { build, letters } from "../read/build";
 
 const col = (i: number): string => String.fromCharCode(65 + i);
@@ -130,5 +131,44 @@ describe("limits.maxCellTextLength reaches the CSV parser through importDataset"
     await expect(importDataset(`a\n${big}`)).rejects.toMatchObject({ name: "LimitError" });
     const r = await importDataset(`a\n${big}`, { limits: { maxCellTextLength: 2_000_000 } });
     expect((r.data[0]!["a"] as string).length).toBe(1_500_000);
+  });
+});
+
+describe("review fixes", () => {
+  it("500,000 TYPE issues: 2.2.0 threw RangeError (call stack); now 100,000 are kept and the rest counted", { timeout: 120_000 }, async () => {
+    const csv = `n\n${"x\n".repeat(500_000)}`;
+    const r = await importDataset(csv, { types: { n: "number" } });
+    expect(r.issues).toHaveLength(100_000);
+    expect(r.meta.droppedIssues).toEqual({ total: 400_000, byCode: { TYPE: 400_000 } });
+  });
+
+  it("maxIssues: Infinity means no cap", async () => {
+    const r = await importDataset(`n\n${"x\n".repeat(30)}`, { types: { n: "number" }, maxIssues: Number.POSITIVE_INFINITY });
+    expect(r.issues).toHaveLength(30);
+  });
+
+  it("an abort raised in onProgress at 'dataset' wins over a bad types or mapping option, as in 2.2.0", async () => {
+    for (const bad of [{ types: { nope: "number" as const } }, { schema: { fields: { a: {} } }, mapping: { a: "nope" } }]) {
+      const ac = new AbortController();
+      const reason = new Error("stop");
+      const p = importDataset("a\n1", {
+        ...bad,
+        signal: ac.signal,
+        onProgress: (e) => {
+          if (e.phase === "dataset") ac.abort(reason);
+        },
+      });
+      await expect(p).rejects.toBe(reason);
+    }
+  });
+
+  it("CSV through importDataset: spreading DEFAULT_READ_LIMITS keeps the 1 MiB field-byte limit", async () => {
+    const big = letters(1_048_577);
+    await expect(importDataset(`a\n${big}`, { limits: { ...DEFAULT_READ_LIMITS } })).rejects.toMatchObject({ details: { limit: "maxFieldBytes", max: 1_048_576 } });
+    await expect(importDataset(`a\n${big}`, { limits: { maxCellTextLength: 1_048_576 } })).rejects.toMatchObject({ details: { limit: "maxFieldBytes", max: 1_048_576 } });
+  });
+
+  it("CSV through importDataset: a lower maxCellTextLength never raises the byte limit", async () => {
+    await expect(importDataset(`a\n${"é".repeat(600_000)}`, { limits: { maxCellTextLength: 700_000 } })).rejects.toMatchObject({ details: { limit: "maxFieldBytes", max: 1_048_576 } });
   });
 });

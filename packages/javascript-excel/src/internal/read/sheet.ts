@@ -12,7 +12,7 @@ import { isDateFormat } from "../../numfmt";
 import type { Relationship } from "./opc";
 import { serialToDate } from "../../dates";
 import { excerpt } from "../excerpt";
-import { cellTextTooLong, StringItem, XstringLength, decodeXstring } from "./strings";
+import { cellTextTooLong, StringItem, TextBudget, XstringLength, decodeXstring } from "./strings";
 import { bool, color, int, num, type StyleTable } from "./styles";
 import type { XmlAttrs, XmlControl, XmlHandler } from "./xml-reader";
 import { parseIsoDate } from "../csv/infer";
@@ -382,6 +382,7 @@ export class SheetParser implements XmlHandler {
       return;
     }
     if (!this.textTarget) return;
+    if (this.textTarget === "hf") this.hfBudget?.add(s);
     const len = this.textLength;
     if (len) {
       len.add(s);
@@ -397,6 +398,7 @@ export class SheetParser implements XmlHandler {
    * Header and footer text is not cell text.
    */
   private textLength: XstringLength | undefined;
+  private hfBudget: TextBudget | undefined;
 
   private endText(): void {
     const len = this.textLength;
@@ -414,6 +416,8 @@ export class SheetParser implements XmlHandler {
     this.buf = "";
     const t = this.cell?.t;
     this.textLength = target === "hf" ? undefined : new XstringLength(target === "f" || t === "str" || t === "inlineStr");
+    // Header and footer text is kept as written; it is bounded by the same limit (JSE-58 review).
+    this.hfBudget = target === "hf" ? new TextBudget(this.ctx.limits.maxCellTextLength, "Header or footer text") : undefined;
   }
 
   // ------------------------------------------------------------------- rows
