@@ -217,6 +217,12 @@ export interface InternalReadOptions {
    * them through unchanged. Counted against the zip limits like any read.
    */
   retainParts?: boolean;
+  /**
+   * "master": a cell that shares a formula carries the master's text, not its
+   * own shifted copy (JSE-62). Which cells have a formula, and the warnings,
+   * are unchanged. For importDataset, which uses only the values.
+   */
+  sharedFormulaText?: "shifted" | "master";
 }
 
 export interface InternalReadResult extends ReadResult {
@@ -315,6 +321,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
     const { entry, rel } = listed[i]!;
     const parser = new SheetParser(entry.name, entry.state, ctx, styles, {
       formulas: o.formulas !== false,
+      sharedFormulaText: internal?.sharedFormulaText ?? "shifted",
       dates: o.dates ?? "date",
       dateZone: o.dateZone ?? "local",
       richText: o.richText ?? "runs",
