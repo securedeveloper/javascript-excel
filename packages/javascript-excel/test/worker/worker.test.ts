@@ -121,6 +121,13 @@ describe("worker client over a MessageChannel", () => {
     await expect(client.importDataset(bytes, { sheet: "nope" })).rejects.toMatchObject({ code: "SHEET_NOT_FOUND" });
   });
 
+  it("importDataset: locale.twoDigitYearPivot crosses; an invalid one rejects with TypeError (JSE-57)", async () => {
+    const { client } = pair();
+    const r = await client.importDataset("d\n31.10.26", { locale: { dateOrder: "DMY", twoDigitYearPivot: 30 } });
+    expect(r.data[0]!["d"]).toEqual(new Date(2026, 9, 31));
+    await expect(client.importDataset("d\n31.10.26", { locale: { dateOrder: "DMY", twoDigitYearPivot: 101 } })).rejects.toBeInstanceOf(TypeError);
+  });
+
   it("importDataset: types with 'day' cross the boundary", async () => {
     const { importDataset } = await import("../../src/import");
     const { client } = pair();

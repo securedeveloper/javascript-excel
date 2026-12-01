@@ -5,13 +5,21 @@
 
 import { decodeRange } from "../../address";
 import type { CellInput, Sheet } from "../../model";
-import { dateParts, parseBoolean, parseNumber, type NumberGroup } from "./parse";
+import { checkTwoDigitYearPivot, dateFromParts, dateParts, parseBoolean, parseNumber, type NumberGroup } from "./parse";
 import { parseIsoDate } from "../csv/infer";
 
 export interface ImportLocale {
   decimal?: "." | "," | undefined;
   group?: NumberGroup | undefined;
   dateOrder?: "auto" | "YMD" | "DMY" | "MDY" | undefined;
+  /**
+   * Accept two-digit years in numeric dates such as 31.10.26 (DMY) or
+   * 10/31/26 (MDY): a year yy below the pivot is 20yy, from it on 19yy.
+   * An integer from 0 to 100; 30 is Excel's rule (00–29 → 2000s, 30–99 → 1900s).
+   * Needs an explicit DMY or MDY `dateOrder`; 'auto' leaves such columns text.
+   * Default undefined: two-digit years are not accepted.
+   */
+  twoDigitYearPivot?: number | undefined;
 }
 
 export interface DetectHeaderOptions {
@@ -59,8 +67,22 @@ function textKind(text: string, locale: ImportLocale): Kind {
   if (parseNumber(s, { decimal: locale.decimal ?? ".", group: locale.group ?? "" }) !== undefined) return 2;
   if (parseBoolean(s) !== undefined) return 2;
   if (s.length >= 10 && s.charCodeAt(4) === 45 && parseIsoDate(s, "utc")) return 2;
-  if (dateParts(s)) return 2;
+  if (s.length >= 8) {
+    if (dateParts(s)) return 2;
+  } else if (shortTwoDigitYearDate(s, locale)) return 2;
   return 1;
+}
+
+/**
+ * A 6- or 7-character text such as "1.3.26" is a date only as a valid
+ * two-digit-year date under the locale: a pivot and a DMY or MDY order.
+ */
+function shortTwoDigitYearDate(s: string, locale: ImportLocale): boolean {
+  const pivot = locale.twoDigitYearPivot;
+  const order = locale.dateOrder;
+  if (pivot === undefined || (order !== "DMY" && order !== "MDY")) return false;
+  const p = dateParts(s, true);
+  return p !== undefined && dateFromParts(p, order, "utc", pivot) !== undefined;
 }
 
 export function cellKind(c: CellInput | undefined, locale: ImportLocale): Kind {
@@ -81,6 +103,7 @@ export function detectHeader(sheet: Sheet<CellInput>, options: DetectHeaderOptio
   const maxScan = options.maxScan ?? DEFAULT_MAX_SCAN;
   if (!Number.isInteger(maxScan) || maxScan < 1) throw new TypeError(`maxScan must be a positive integer, got ${String(maxScan)}`);
   const locale = options.locale ?? {};
+  checkTwoDigitYearPivot("locale.twoDigitYearPivot", locale.twoDigitYearPivot);
   const rng = options.range ? decodeRange(options.range) : sheet.dimension ? decodeRange(sheet.dimension) : usedRange(sheet);
   if (!rng) return { rows: [0], confidence: "low" };
   const top = rng.start.row;

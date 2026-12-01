@@ -17,6 +17,7 @@ import { toBytes } from "../input";
 import { checkMaxWarnings } from "../warning-cap";
 import { DEFAULT_MAX_SCAN, detectHeader, type ImportLocale } from "./header";
 import { applyMappingDetailed, mapColumns, mappingPlan, type ColumnMapping, type ImportedColumn, type ImportSchema } from "./mapping";
+import { checkTwoDigitYearPivot } from "./parse";
 import { coerceInto, inferDetailed, type ColumnType, type ImportIssue, type ImportIssueCode, type InferredColumn } from "./types";
 
 export interface ImportProgress {
@@ -194,6 +195,7 @@ export async function importDataset(input: string | BinaryInput, options: Import
   checkEnum("dates", o.dates, ["date", "serial"]);
   checkEnum("dateZone", o.dateZone, ["local", "utc"]);
   checkEnum("locale.dateOrder", o.locale?.dateOrder, ["auto", "YMD", "DMY", "MDY"]);
+  checkTwoDigitYearPivot("locale.twoDigitYearPivot", o.locale?.twoDigitYearPivot);
   checkCount("maxRows", o.maxRows, 0);
   // Checked here so both formats name the option the caller passed (readCsv's own message says maxWarnings).
   if (o.limits?.maxWarnings !== undefined) checkMaxWarnings("limits.maxWarnings", o.limits.maxWarnings);
