@@ -1806,6 +1806,7 @@ if (lost.length) throw new Error(`Refused: ${[...new Set(lost.map((w) => w.code)
 - `limits: { maxCellTextLength: 32_767 }` (Excel's own cell limit) or lower where cells are known to be short;
 - `limits: { maxColumns: 256 }` or the widest sheet the app accepts (the default is Excel's 16,384 columns); the same option limits CSV records in `importDataset`, and `parseCsv`/`readCsv` take `maxColumns` directly;
 - `maxCells` at most 1,000,000 and `maxRows` (or `importDataset`'s `maxRows`/`preview`) to what the app accepts;
+- `limits: { maxItems: … }` well below its default of 10,000,000 (for example 1,000,000): hyperlink cells are built by the read before the dataset count can refuse them (measured: 5.1 million hyperlink cells in an 11.4 MB file reached about 1.7 GB before the refusal);
 - `maxIssues` around 1,000 for `importDataset`;
 - `formulas: false` on `read` when the formula text is not needed: cells that share a formula then cost no more than other cells (`importDataset` already reads them so);
 - `maxEntryBytes` 64 MiB and `maxTotalBytes` 128 MiB;
