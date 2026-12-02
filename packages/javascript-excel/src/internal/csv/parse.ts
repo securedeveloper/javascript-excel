@@ -27,6 +27,8 @@ export interface ParseConfig {
   maxColumns: number;
   dateZone: "local" | "utc";
   maxWarnings: number;
+  /** false: records are parsed and checked but not kept (JSE-73); `rows` stays empty. */
+  keepRows: boolean;
 }
 
 export interface ParseOutput {
@@ -62,6 +64,8 @@ type Newline = "\r\n" | "\n" | "\r";
 /** The resumable state of one parse. */
 export class CsvParser {
   readonly rows: CellValue[][] = [];
+  /** Records read so far, kept or not. */
+  private rowCount = 0;
   readonly warnings: ExcelWarning[];
   readonly delimiter: string;
   readonly bom: boolean;
@@ -111,12 +115,12 @@ export class CsvParser {
       const startLine = this.line;
       const fields = this.record();
       if (fields.length === 0 && cfg.skipEmptyLines) continue;
-      if (this.rows.length >= cfg.maxRows) {
+      if (this.rowCount >= cfg.maxRows) {
         this.warn("CSV_ROWS_TRUNCATED", `Stopped after maxRows (${cfg.maxRows}) rows; the rest of the input was not read.`, undefined, false);
         this.finish();
         return;
       }
-      const rowIndex = this.rows.length;
+      const rowIndex = this.rowCount++;
       if (fields.length > 0) {
         if (this.expectedFields === -1) this.expectedFields = fields.length;
         else if (fields.length !== this.expectedFields) {
@@ -127,7 +131,7 @@ export class CsvParser {
           );
         }
       }
-      this.rows.push(cfg.inferTypes ? fields.map((f) => (f.quoted ? f.text : inferValue(f.text, cfg.dateZone))) : fields.map((f) => f.text));
+      if (cfg.keepRows) this.rows.push(cfg.inferTypes ? fields.map((f) => (f.quoted ? f.text : inferValue(f.text, cfg.dateZone))) : fields.map((f) => f.text));
     }
   }
 
@@ -155,7 +159,7 @@ export class CsvParser {
     }
     for (;;) {
       const col = fields.length;
-      const row = this.rows.length;
+      const row = this.rowCount;
       let value: string;
       let quoted = false;
       if (text.charCodeAt(this.pos) === this.quoteCode) {
@@ -350,6 +354,7 @@ function validateConfig(cfg: ParseConfig): void {
   if (!(cfg.maxCellTextLength > 0)) throw new TypeError("maxCellTextLength must be a positive number");
   if (!(cfg.maxColumns > 0)) throw new TypeError("maxColumns must be a positive number");
   checkMaxWarnings("maxWarnings", cfg.maxWarnings);
+  if (typeof cfg.keepRows !== "boolean") throw new TypeError("keepRows must be a boolean");
 }
 
 /** A delimiter or quote: exactly one UTF-16 code unit, not CR or LF. */

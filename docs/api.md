@@ -940,10 +940,13 @@ export interface CsvParseOptions {
   maxCellTextLength?: number;          // default 1,048,576 characters (UTF-16 code units, after unquoting); a longer field throws LimitError (2.3)
   maxColumns?: number;                 // default 1,048,576 fields in one record; one more throws LimitError while the record is read (2.4)
   maxWarnings?: number;                // default 1,000; the warning cap, as ReadLimits.maxWarnings (§7.3)
+  keepRows?: boolean;                  // default true; false: parse and check every record, keep none (rows: []) (2.5)
 }
 
 export interface CsvReadOptions extends CsvParseOptions {
-  encoding?: string;                   // used without a BOM; any TextDecoder label; default 'utf-8'
+  encoding?: string | 'auto';          // used without a BOM; any TextDecoder label, or 'auto': UTF-8, then Windows-1252 (2.5); default 'utf-8'
+  rejectBinary?: boolean;              // default false; true: control characters text files lack throw CSV_BINARY_INPUT (2.5)
+  maxInputBytes?: number;              // default unlimited; more bytes throw LimitError, as ReadLimits.maxInputBytes (2.5)
   signal?: AbortSignalLike;            // a DOM or Node AbortSignal
 }
 
@@ -952,6 +955,7 @@ export interface CsvParseResult {
   delimiter: string;                   // the one used (detected or given)
   newline: '\r\n' | '\n' | '\r';       // the first one seen; '\r\n' when the input has none
   bom: boolean;                        // input started with a BOM (removed from the data)
+  encoding?: string;                   // readCsv with bytes: the encoding used, by its WHATWG name ('utf-8', 'utf-16le', 'windows-1252', …) (2.5)
   warnings: ExcelWarning[];            // CSV_UNTERMINATED_QUOTE, CSV_STRAY_QUOTE, CSV_FIELD_COUNT, CSV_INVALID_ENCODING, CSV_ROWS_TRUNCATED, WARNINGS_TRUNCATED
 }
 
@@ -978,8 +982,12 @@ export interface CsvWriteOptions {
 - **Delimiter detection:** over the first 20 records (at most 64 KiB), quote-aware. The candidate whose most common field count (above 1) covers the most records wins; ties go to the earlier of `, ; TAB |`. A single-column file gives `,`.
 - **`delimiterCandidates`** (from 2.1.0) replaces `, ; TAB |` with the caller's ordered list, and only those characters are considered. A candidate scores the number of sampled records that have as many fields as the first record, or 0 when it does not split the first record; the highest score wins, and an equal score (including no evidence at all, as in a single-column or empty file) goes to the earlier candidate. So with `[';', ',', '\t']`, `Betrag\n1,5\n2,5` stays one column with `;`, while `a,b,c\n1,2,3` still gives `,`. The first record decides: when a title line stands above the header (`Report\na;b\n1;2`), the title is taken as the header and the later records cannot outvote it, so no candidate has evidence and the first one wins; the built-in detection, which looks at the most common field count, handles such files. Each entry is one character (one UTF-16 code unit, as for `delimiter`) other than CR, LF and the quote, with no duplicates; a list that breaks this, or an empty list, throws `TypeError`. With a character as `delimiter` the list is ignored, but still validated. Without the option, detection is as above.
 - **Type inference** (`inferTypes`): numbers in plain decimal or exponent form (`-1.5`, `.5`, `1e3`), but not `007`, `1.`, `0x10`, `Infinity` or integers beyond 2^53, which stay text; `TRUE`/`FALSE`/`true`/`false`; ISO 8601 `YYYY-MM-DD` and `YYYY-MM-DDTHH:mm[:ss[.sss]]` (`T` or space) with optional `Z`, `±HH:mm` or `±HHmm`, validated (no 2023-02-29). Quoted and empty fields stay strings.
-- **Decoding** (`readCsv`): a UTF-8, UTF-16LE or UTF-16BE BOM wins. Otherwise `encoding` applies (any label `TextDecoder` accepts; an unknown label is a `TypeError`), default `'utf-8'`. Invalid bytes become U+FFFD with warning `CSV_INVALID_ENCODING` (strict mode: `CSV_MALFORMED`).
-- **Async:** `readCsv` parses in chunks of about 1M characters, yields to the event loop between them and checks `signal`; an abort rejects with `signal.reason`, as `fetch` does. `parseCsv` is synchronous.
+- **Decoding** (`readCsv`): a UTF-8, UTF-16LE or UTF-16BE BOM wins. Otherwise `encoding` applies (any label `TextDecoder` accepts; an unknown label is a `TypeError`), default `'utf-8'`. Invalid bytes become U+FFFD with warning `CSV_INVALID_ENCODING` (strict mode: `CSV_MALFORMED`). For bytes, the result's `encoding` names the encoding used by its WHATWG name: the BOM's, or the label's (`'latin1'` and `'iso-8859-1'` give `'windows-1252'`) (2.5).
+- **`encoding: 'auto'`** (2.5): a BOM still wins. Without one, the bytes are decoded as UTF-8 if they are valid UTF-8, else as Windows-1252 if none of the five bytes Windows-1252 leaves undefined (0x81, 0x8D, 0x8F, 0x90, 0x9D) occurs. Nothing is replaced: bytes that are neither, or bytes not valid after their BOM, throw `FormatError` `CSV_INVALID_ENCODING` in both modes, with `details: { encodings, byteOffset? }` (`encodings` lists what was tried; `byteOffset` is the first byte undefined in Windows-1252). UTF-16 without a BOM is not guessed: it is valid UTF-8 full of NULs, which `rejectBinary` refuses. Plain ASCII is reported as `'utf-8'`. Only the exact string `'auto'` selects this; before 2.5 it was an unknown label (`TypeError`).
+- **`rejectBinary`** (2.5, default false): after decoding, and before any record is parsed, the text is scanned once, in chunks that yield and check `signal`, and the first control character that text files do not contain throws `FormatError` `CSV_BINARY_INPUT`, with `details: { offset, byteOffset?, codePoint, encoding? }`: `offset` is the character (UTF-16 code unit) index in the decoded text after the BOM, `byteOffset` the index in the input where that is exact (UTF-8, UTF-16 and Windows-1252 decoded without replacements; BOM included), `encoding` as in the result. The message and details never contain file text. Refused: U+0000–U+0008 (NUL to BS), U+000E–U+001A, U+001C–U+001F and DEL (U+007F). Allowed: TAB, LF, CR, and also VT (FileMaker writes it for a line break inside a field), FF (page breaks in text exports) and ESC (terminal colour codes), which `file(1)` also counts as text. U+0080–U+009F (C1) are allowed in UTF-8 and UTF-16, where they occur in real text (NEL, and Windows-1252 text that was once decoded as Latin-1), and refused in text decoded as Windows-1252, where they can only come from its five undefined bytes. A string input is checked too (no `byteOffset`). Off by default, so files 2.4 read are still read; it is the check for "is this upload text?", together with `encoding: 'auto'` (a PNG, PDF or zip renamed `.csv` is refused at its first control byte).
+- **`maxInputBytes`** (2.5, default unlimited): binary input larger than this throws `LimitError` `LIMIT_EXCEEDED`, `details: { limit: 'maxInputBytes', value, max }`, the same error as `ReadLimits.maxInputBytes` for xlsx. A `Blob` is checked by its `size` before it is read; the count includes a BOM. A string is not checked. A non-negative number; anything else is a `TypeError`. `importDataset` passes `limits.maxInputBytes` to CSV input only when given, so CSV stays unlimited by default there too.
+- **`keepRows: false`** (2.5): every record is parsed and checked as usual (limits, `mode`, `maxRows`, warnings with the same `ref`s), but no record is kept and `rows` is `[]`. Memory is the input, its decoded text and one record, instead of all rows. To check an upload without importing it: `readCsv(file, { encoding: 'auto', rejectBinary: true, maxInputBytes, maxColumns, maxCellTextLength, keepRows: false, signal })`.
+- **Async:** `readCsv` parses (and with `rejectBinary` scans) in chunks of about 1M characters, yields to the event loop between them and checks `signal`; an abort rejects with `signal.reason`, as `fetch` does. `parseCsv` is synchronous.
 - **Options** that are not valid (a delimiter that is not one character, or is CR, LF or the quote; a bad `delimiterCandidates` list; an unknown enum value) throw `TypeError`.
 - **Serialising values:** numbers as `String(n)` (shortest round-trip, never locale-formatted; `NaN`/`±Infinity` throw `INVALID_NUMBER`), booleans as `TRUE`/`FALSE`, errors as their code, rich text as plain text, empty cells as empty fields, invalid `Date`s throw `INVALID_DATE`. A `Sheet` is serialised from `A1` to its last used cell as a rectangle (a cell is used when it has a value or a formula; style alone does not count); merges, styles and hyperlinks are dropped. A `CellInput[][]` is written as given, so ragged rows stay ragged.
 - **Formula-injection guard (on by default).** A **string** field that starts with `=`, `+`, `-`, `@`, TAB (`\t`) or CR (`\r`) is written with a leading `'`, so a spreadsheet app opening the CSV treats it as text. This covers plain strings, rich text, string cached values of formula cells, and formula text with `formulas: 'formula'`. Numbers, booleans and dates from the model are not strings and are never prefixed, so `-5` stays `-5`; the output of a custom `dates` function is not prefixed either. `escapeFormulas: false` turns the guard off. The guard is one-way: reading the file back gives the prefixed text. It applies to `toCsv` and `toCsvBlob` only; the xlsx writer does not need it, because xlsx cells have explicit types (§3.4).
@@ -1066,7 +1074,7 @@ export interface WorkerClient {
   write(wb: Workbook, options?: WriteOptions & TransferOption): Promise<Uint8Array>;
   read(input: BinaryInput, options?: ReadOptions & TransferOption): Promise<ReadResult>;
   toCsv(source: Sheet | CellInput[][], options?: CsvWriteOptions): Promise<string>;
-  parseCsv(input: string | BinaryInput, options?: CsvParseOptions & { encoding?: string; signal?: AbortSignalLike } & TransferOption): Promise<CsvParseResult>;
+  parseCsv(input: string | BinaryInput, options?: CsvParseOptions & Pick<CsvReadOptions, 'encoding' | 'signal' | 'rejectBinary' | 'maxInputBytes'> & TransferOption): Promise<CsvParseResult>;
   importDataset(input: string | BinaryInput, options?: ImportDatasetOptions & TransferOption): Promise<ImportDatasetResult>;  // §5.6
   terminate(): void;
 }
@@ -1115,7 +1123,8 @@ export interface ImportDatasetOptions {
   locale?: ImportLocale;
   delimiter?: string | 'auto';                 // CSV; default 'auto'
   delimiterCandidates?: readonly string[];     // CSV: what 'auto' chooses from, in order (§5.3)
-  encoding?: string;                           // CSV without a BOM; default 'utf-8'
+  encoding?: string | 'auto';                  // CSV without a BOM; default 'utf-8'; 'auto' as readCsv (§5.3, 2.5)
+  rejectBinary?: boolean;                      // CSV: refuse binary input, CSV_BINARY_INPUT (§5.3, 2.5); default false
   skipTotals?: 'auto' | boolean;               // default 'auto' (toDataset)
   errorCells?: 'null' | 'keep';                // default 'null'
   dates?: 'date' | 'serial';                   // xlsx; default 'date'
@@ -1125,7 +1134,7 @@ export interface ImportDatasetOptions {
   maxRows?: number;                            // data rows; more is LIMIT_EXCEEDED
   preview?: number;                            // read only the first N data rows; no mapping
   maxIssues?: number;                          // issues kept; default 100,000, Infinity: no cap; the rest counted in meta.droppedIssues (2.3)
-  limits?: Partial<ReadLimits>;                // xlsx limits; maxWarnings caps CSV warnings (§7.3), maxCellTextLength limits CSV fields, maxColumns CSV records; maxCells also bounds the dataset's empty fields (2.4)
+  limits?: Partial<ReadLimits>;                // xlsx limits; maxInputBytes (only when given, 2.5) limits CSV bytes, maxWarnings caps CSV warnings (§7.3), maxCellTextLength limits CSV fields, maxColumns CSV records; maxCells also bounds the dataset's empty fields (2.4)
   signal?: AbortSignalLike;
   onProgress?: (p: ImportProgress) => void;
   onWarning?: (w: ExcelWarning) => void;
@@ -1151,7 +1160,7 @@ export interface ImportMeta {
   header: { rows: number[]; detected: boolean; confidence?: 'high' | 'low' };  // zero-based sheet rows
   range: string;                               // what became the dataset, e.g. 'A3:H120'
   delimiter?: string;                          // CSV
-  encoding?: string;                           // CSV: from the BOM, else the encoding option
+  encoding?: string;                           // CSV: from the BOM, else the encoding option; with 'auto', the one chosen (2.5)
   bom?: boolean;                               // CSV
   totalsRowSkipped: boolean;
   truncated: boolean;                          // preview: more rows exist
@@ -1687,6 +1696,8 @@ Aborts are not `ExcelError`s: they reject with `signal.reason`, as `fetch` does.
 | `ZIP_INVALID` / `ZIP_UNSUPPORTED_METHOD` / `ZIP_ENCRYPTED` / `ZIP_CRC_MISMATCH` | Format | §6 |
 | `XML_MALFORMED` | Format | Not well-formed XML in a required part |
 | `XML_DTD_FORBIDDEN` | Format | Any `<!DOCTYPE` (§8) |
+| `CSV_BINARY_INPUT` | Format | `readCsv`/`importDataset` with `rejectBinary`: the text has a control character text files lack; `details: { offset, byteOffset?, codePoint, encoding? }` (§5.3, 2.5) |
+| `CSV_INVALID_ENCODING` | Format | `readCsv`/`importDataset` with `encoding: 'auto'`: neither UTF-8 nor Windows-1252, or invalid after its BOM; `details: { encodings, byteOffset? }` (§5.3, 2.5). Also a warning code (below) |
 | `SHEET_NOT_FOUND` | Validation | `importDataset`: the `sheet` name or index doesn't exist (§5.6) |
 | `VALIDATION_FAILED` | Validation | Reserved for react-data-import: row validation stopped at an invalid row; `details.issues` |
 | `LIMIT_EXCEEDED` | Limit | Any `ReadLimits` value, or `importDataset`'s `maxRows`; `details: { limit, value, max }` |
@@ -1796,6 +1807,7 @@ if (lost.length) throw new Error(`Refused: ${[...new Set(lost.map((w) => w.code)
 | **Prototype pollution** | Nothing read from a file becomes an object key. Lookups (styles, shared strings, relationships, defined names, custom properties) use `Map` or arrays. The only API that builds objects keyed by file content, `toDataset`, returns null-prototype objects (§4.3). `fromDataset` path accessors reject `__proto__`, `prototype` and `constructor`. |
 | **Formula execution** | Formulas are never evaluated; they come back as text. |
 | **Formula injection into CSV** | Guard on by default (§5.3). |
+| **Binary or oversized files uploaded as CSV** (an image, PDF or archive renamed `.csv`; a huge upload) | Opt-in, because 2.4 read such bytes as text and some real CSV contains odd controls: `rejectBinary` refuses decoded text with a control character text files lack (`CSV_BINARY_INPUT`, at the first one, linear), `encoding: 'auto'` accepts only UTF-8, UTF-16 with a BOM or strict Windows-1252 (`CSV_INVALID_ENCODING`), and `maxInputBytes` refuses large input, a `Blob` before it is read. `keepRows: false` checks a file without holding its rows (§5.3). |
 | **Malicious hyperlinks** | The writer allows only `http`, `https` and `mailto` by default, and rejects `javascript:`, `data:`, `vbscript:` and anything else not listed. The reader returns targets verbatim (it cannot know the consumer's policy): apps that render them, such as the viewer, must check the scheme. |
 | **External references** | External links, OLE objects, DDE and data connections are not read or followed. The reader resolves relationships only within the package. |
 | **ReDoS** | Hot paths (A1 parsing, number detection, CSV) use hand-written scanners or linear regexes with no nested quantifiers. Format codes are bounded by part size. |
@@ -1808,6 +1820,7 @@ if (lost.length) throw new Error(`Refused: ${[...new Set(lost.map((w) => w.code)
 - `maxCells` at most 1,000,000 and `maxRows` (or `importDataset`'s `maxRows`/`preview`) to what the app accepts;
 - `limits: { maxItems: … }` well below its default of 10,000,000 (for example 1,000,000): hyperlink cells are built by the read before the dataset count can refuse them (measured: 5.1 million hyperlink cells in an 11.4 MB file reached about 1.7 GB before the refusal);
 - `maxIssues` around 1,000 for `importDataset`;
+- for CSV uploads, `encoding: 'auto'`, `rejectBinary: true` and `maxInputBytes` on `readCsv` (`limits.maxInputBytes` for `importDataset`, which applies it to CSV only when given); `keepRows: false` to check a file without keeping its rows;
 - `formulas: false` on `read` when the formula text is not needed: cells that share a formula then cost no more than other cells (`importDataset` already reads them so);
 - `maxEntryBytes` 64 MiB and `maxTotalBytes` 128 MiB;
 - run imports of untrusted files in a worker thread with a memory limit (`resourceLimits` in Node) and a wall-clock timeout that terminates it. An `AbortSignal` is consulted between steps, but it cannot interrupt a synchronous step such as the conversion of a read sheet into a dataset.
