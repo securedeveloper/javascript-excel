@@ -165,25 +165,101 @@ describe("external targets elsewhere in the package", () => {
   });
 });
 
-describe("TargetMode, as the relationships parser reads it", () => {
+describe("TargetMode", () => {
   // The parser compares TargetMode case-insensitively and does not trim it.
   it.each([["External"], ["external"], ["EXTERNAL"], ["eXtErNaL"]])("%s is external: reported", async (mode) => {
     const w = await both(withDrawing([["rI", "image", "https://tracker.example/p.png", mode]]));
     expect(externalOf(w)?.parts).toEqual([DRAWING_RELS]);
   });
 
-  it.each([[" External"], ["External "], ["Internal"], [""]])("%j is not external: the target is a part name, and nothing is reported as externalTarget", async (mode) => {
-    const bytes = await build(withDrawing([["rI", "image", "https://tracker.example/p.png", mode]]));
+  it.each([["Internal"], ["internal"], ["INTERNAL"]])("%s with a part name as target: not reported", async (mode) => {
+    const w = await both(withDrawing([["rI", "image", "../media/image1.png", mode]], { parts: { "xl/media/image1.png": "png" } }));
+    expect(externalOf(w)).toBeUndefined();
+  });
+
+  // Fail closed (JSE-85 F1a): a TargetMode that is neither Internal nor External is reported, whatever the target.
+  it.each([[" External"], ["External "], ["\tExternal"], ["1"], ["Internal, External"], [""], ["Externa"]])("%j is neither: reported, although the model reads the target as a part name", async (mode) => {
+    const bytes = await build(withDrawing([["rI", "image", "../media/image1.png", mode]], { parts: { "xl/media/image1.png": "png" } }));
     const ctx = new ReadContext(openZip(bytes), DEFAULT_LIMITS, undefined, undefined, undefined);
     const pkg = new Package(ctx);
-    expect((await pkg.rels("xl/drawings/drawing1.xml"))[0]!.external).toBe(false);
-    const w = await both(withDrawing([["rI", "image", "https://tracker.example/p.png", mode]]));
+    const [rel] = await pkg.rels("xl/drawings/drawing1.xml");
+    expect(rel!.external).toBe(false);
+    expect(rel!.target).toBe("xl/media/image1.png");
+    const w = await both(withDrawing([["rI", "image", "../media/image1.png", mode]], { parts: { "xl/media/image1.png": "png" } }));
+    expect(externalOf(w)?.parts).toEqual([DRAWING_RELS]);
+  });
+
+  const raw = (attrs: string) => `<?xml version="1.0"?><Relationships xmlns="${PKG_REL}" xmlns:p="${PKG_REL}"><Relationship Id="rI" Type="${IMAGE}" ${attrs}/></Relationships>`;
+  const drawingWith = (attrs: string) => withDrawing([], { parts: { [DRAWING_RELS]: raw(attrs), "xl/media/image1.png": "png" } });
+
+  // F1c: the XML reader keeps every attribute; the parser uses the first unprefixed TargetMode and Target.
+  it.each([
+    ["a prefixed p:TargetMode", 'Target="../media/image1.png" p:TargetMode="External"'],
+    ["a prefixed TargetMode next to TargetMode=Internal", 'Target="../media/image1.png" TargetMode="Internal" p:TargetMode="External"'],
+    ["a second TargetMode (the parser keeps the first)", 'Target="../media/image1.png" TargetMode="Internal" TargetMode="External"'],
+    ["a TargetMode in another letter case", 'Target="../media/image1.png" targetMode="External"'],
+    ["a second Target that points outside", 'Target="../media/image1.png" Target="https://tracker.example/p.png"'],
+    ["a prefixed Target that points outside", 'Target="../media/image1.png" p:Target="\\\\host\\s\\p.png"'],
+  ])("%s: reported", async (_, attrs) => {
+    const w = await both(drawingWith(attrs));
+    expect(externalOf(w)?.parts).toEqual([DRAWING_RELS]);
+  });
+
+  it("an xmlns declaration named TargetMode is not an attribute: not reported", async () => {
+    const w = await both(drawingWith('Target="../media/image1.png" xmlns:TargetMode="urn:x"'));
     expect(externalOf(w)).toBeUndefined();
   });
 });
 
-describe("not reported as externalTarget", () => {
-  it("hyperlinks, on a sheet and on a drawing (transitional and strict types, any case)", async () => {
+describe("internal targets that point outside (JSE-85 F1b)", () => {
+  it.each([
+    ["http:", "http://tracker.example/p.png"],
+    ["https:", "https://tracker.example/p.png"],
+    ["file:", "file:///C:/p.png"],
+    ["ftp:", "ftp://host/p.png"],
+    ["any RFC 3986 scheme", "x-y.z+1:anything"],
+    ["a drive letter", "C:/Users/p.png"],
+    ["a scheme after leading spaces", "  https://tracker.example/p.png"],
+    ["a network-path reference", "//host/share/p.png"],
+    ["a UNC path", "\\\\host\\share\\p.png"],
+    ["a backslash anywhere", "../media\\image1.png"],
+  ])("%s, without TargetMode: reported", async (_, target) => {
+    const w = await both(withDrawing([["rI", "image", target]]));
+    expect(externalOf(w)?.parts).toEqual([DRAWING_RELS]);
+  });
+
+  it("with TargetMode=Internal: reported", async () => {
+    const w = await both(withDrawing([["rI", "image", "https://tracker.example/p.png", "Internal"]]));
+    expect(externalOf(w)?.parts).toEqual([DRAWING_RELS]);
+  });
+
+  it.each([
+    ["relative", "../media/image1.png"],
+    ["absolute", "/xl/media/image1.png"],
+    ["percent-encoded", "../media/image%31.png"],
+    ["a colon after the first segment", "../media/a:b.png"],
+    ["a colon after a ./ segment", "./a:b.png"],
+  ])("%s part names are not reported", async (_, target) => {
+    const w = await both(withDrawing([["rI", "image", target]], { parts: { "xl/media/image1.png": "png", "xl/media/a:b.png": "png", "xl/drawings/a:b.png": "png" } }));
+    expect(externalOf(w)).toBeUndefined();
+  });
+
+  it("a hyperlink with a URL target and no TargetMode, or an odd one, is exempt as before", async () => {
+    const w = await both({
+      sheets: [CELL],
+      override: {
+        "xl/worksheets/_rels/sheet1.xml.rels": rels([
+          ["rH", "hyperlink", "https://example.com/"],
+          ["rJ", "hyperlink", "\\\\host\\s", " External"],
+        ]),
+      },
+    });
+    expect(externalOf(w)).toBeUndefined();
+  });
+});
+
+describe("hyperlinks are never reported", () => {
+  it("on a sheet and on a drawing (transitional and strict types, any case)", async () => {
     const w = await both(
       withDrawing(
         [
@@ -208,55 +284,40 @@ describe("not reported as externalTarget", () => {
     const w = await both(withDrawing([["rH", "http://example.com/x/hyperlink", "https://tracker.example/h", "External"]]));
     expect(externalOf(w)!.relationshipTypes).toEqual(["http://example.com/x/hyperlink"]);
   });
+});
 
-  it("a linked OLE object keeps its kind, 'oleObject', and is not reported twice", async () => {
-    const w = await both({ sheets: [CELL], sheetRels: { 0: [["rO", "oleObject", "file:///C:/data.xlsx", true]] } });
-    expect(kinds(w)).toEqual([["oleObject", "xl/worksheets/sheet1.xml"]]);
+describe("external relationships of kinds already reported get 'externalTarget' too (fail closed)", () => {
+  it("a linked OLE object: 'oleObject' and 'externalTarget'", async () => {
+    const w = await both({ sheets: [CELL], sheetRels: { 0: [["rO", "oleObject", "\\\\host\\s\\x", true]] } });
+    expect(kinds(w)).toEqual([["oleObject", "xl/worksheets/sheet1.xml"], ["externalTarget", "xl/worksheets/_rels/sheet1.xml.rels"]]);
+    expect(externalOf(w)!.relationshipTypes).toEqual([`${REL}/oleObject`]);
   });
 
-  it("an external OLE object on a chart (linked chart data) keeps 'oleObject'", async () => {
+  it("an external OLE object on a chart (linked chart data)", async () => {
     const w = await both(
       withDrawing([["rC", "chart", "../charts/chart1.xml"]], {
         parts: { "xl/charts/chart1.xml": "<c:chartSpace/>", "xl/charts/_rels/chart1.xml.rels": rels([["rO", "oleObject", "file:///C:/book.xlsx", "External"]]) },
       }),
     );
-    expect(kinds(w)).toEqual([["drawing", "xl/drawings/drawing1.xml"], ["oleObject", "xl/charts/chart1.xml"]]);
+    expect(kinds(w)).toEqual([["drawing", "xl/drawings/drawing1.xml"], ["oleObject", "xl/charts/chart1.xml"], ["externalTarget", "xl/charts/_rels/chart1.xml.rels"]]);
+  });
+
+  it.each([["connections"], ["queryTable"], ["control"], ["package"], ["image"]])("an external %s relationship on a sheet", async (type) => {
+    const w = await both({ sheets: [CELL], sheetRels: { 0: [["rX", type, "https://tracker.example/x", true]] } });
+    expect(externalOf(w)?.parts).toEqual(["xl/worksheets/_rels/sheet1.xml.rels"]);
   });
 
   it.each([
     ["externalLinkPath", "externalLinkPath"],
     ["xlPathMissing", "http://schemas.microsoft.com/office/2006/relationships/xlExternalLinkPath/xlPathMissing"],
     ["xlStartup", "http://schemas.microsoft.com/office/2006/relationships/xlExternalLinkPath/xlStartup"],
-    ["xlAlternateStartup", "http://schemas.microsoft.com/office/2006/relationships/xlExternalLinkPath/xlAlternateStartup"],
-    ["xlLibrary", "http://schemas.microsoft.com/office/2006/relationships/xlExternalLinkPath/xlLibrary"],
-  ])("an external link's own path (%s) is the external link: 'externalLink' only", async (_, type) => {
+  ])("an external link's own path (%s): 'externalLink' and 'externalTarget'", async (_, type) => {
     const w = await both({
       sheets: [CELL],
       workbookRels: [["rL", "externalLink", "externalLinks/externalLink1.xml"]],
       parts: { "xl/externalLinks/externalLink1.xml": "<externalLink/>", "xl/externalLinks/_rels/externalLink1.xml.rels": rels([["rId1", type, "\\\\host\\share\\other.xlsx", "External"]]) },
     });
-    expect(kinds(w)).toEqual([["externalLink", "xl/externalLinks/externalLink1.xml"]]);
-  });
-
-  it("an external link path anywhere but under an external link is an external target", async () => {
-    const w = await both(withDrawing([["rP", "externalLinkPath", "\\\\host\\share\\other.xlsx", "External"]]));
-    expect(kinds(w)).toEqual([["drawing", "xl/drawings/drawing1.xml"], ["externalTarget", DRAWING_RELS]]);
-  });
-
-  it("an external link with a picture under it: both kinds", async () => {
-    const w = await both({
-      sheets: [CELL],
-      workbookRels: [["rL", "externalLink", "externalLinks/externalLink1.xml"]],
-      parts: {
-        "xl/externalLinks/externalLink1.xml": "<externalLink/>",
-        "xl/externalLinks/_rels/externalLink1.xml.rels": rels([
-          ["rId1", "externalLinkPath", "other.xlsx", "External"],
-          ["rId2", "image", "https://tracker.example/p.png", "External"],
-        ]),
-      },
-    });
     expect(kinds(w)).toEqual([["externalLink", "xl/externalLinks/externalLink1.xml"], ["externalTarget", "xl/externalLinks/_rels/externalLink1.xml.rels"]]);
-    expect(externalOf(w)!.relationshipTypes).toEqual([IMAGE]);
   });
 
   it("workbooks this library writes, hyperlinks included, have none", async () => {

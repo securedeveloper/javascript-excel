@@ -191,8 +191,8 @@ export function warnUnsupportedParts(ctx: Pick<ReadContext, "checkAbort" | "warn
  * After the sheets (JSE-72): the kinds in REPORTED_ANYWHERE that the
  * workbook's and the read sheets' relationships did not already report,
  * wherever the package scan found them, then one `externalTarget` warning
- * for all relationships to targets outside the package that no other kind
- * covers (JSE-85), one `invalidPartName` warning
+ * for all non-hyperlink relationships that point, or may point, outside the
+ * package, whatever their kind (JSE-85), one `invalidPartName` warning
  * for all names OPC forbids and one `unreferencedPart` warning for all parts
  * no relationship reaches, each listing every name in `parts`.
  */

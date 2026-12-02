@@ -140,13 +140,6 @@ const HYPERLINK_TYPES: ReadonlySet<string> = new Set([
 ]);
 const HYPERLINK_TYPE_LENGTH = Math.max(...[...HYPERLINK_TYPES].map((t) => t.length));
 
-/**
- * Relationship kinds (lower case) that give an external link's source file:
- * under a part reported as `externalLink` they are that external link, not a
- * separate external target.
- */
-const EXTERNAL_LINK_PATHS: ReadonlySet<string> = new Set(["externallinkpath", "xlpathmissing", "xlstartup", "xlalternatestartup", "xllibrary"]);
-
 /** At most this many distinct relationship types are listed for external targets (each excerpted). */
 export const MAX_EXTERNAL_TYPES = 16;
 
@@ -185,9 +178,11 @@ export interface PackageScan {
    */
   forbidden: string[];
   /**
-   * Relationships with TargetMode="External" that no other kind covers
-   * (JSE-85): not a hyperlink, not of a kind in REPORTED_ANYWHERE, and not
-   * the source path of a part found as an external link. `count` is how many
+   * Relationships that are not hyperlinks and are external
+   * (TargetMode="External") or may point outside the package
+   * (Relationship.outside), whatever their kind, so also those reported as
+   * another kind (a linked OLE object, an external link's path) (JSE-85).
+   * `count` is how many
    * there are; `parts` the relationships parts (zip entry names) that hold
    * them, each once, in walk order, so at most maxEntries; `types` the first
    * MAX_EXTERNAL_TYPES distinct relationship types (compared without regard
@@ -291,15 +286,13 @@ export async function scanPackageParts(pkg: Package): Promise<PackageScan> {
       const malformed = pkg.malformedRels.get(relsEntry.name) ?? [];
       if (malformed.length) forbidden.add(relsEntry.name);
       const all = malformed.length ? [...rels, ...malformed] : rels;
-      // A part found as an external link (it was found before its relationships are read: breadth first).
-      const ofExternalLink = foundKeys.has(`externalLink\u0000${partKey(source)}`);
       let externalHere = false;
       for (let i = 0; i < all.length; i++) {
         if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
         const rel = all[i]!;
         if (rel.forbidden) forbidden.add(relsEntry.name);
         classify(rel, source, relsEntry.name);
-        if (rel.external && isExternalTarget(rel, ofExternalLink)) {
+        if ((rel.external || rel.outside) && !isHyperlink(rel)) {
           external.count++;
           if (!externalHere) {
             externalHere = true;
@@ -343,15 +336,7 @@ export async function scanPackageParts(pkg: Package): Promise<PackageScan> {
   return { found, unreferenced, forbidden: [...forbidden], external };
 }
 
-/**
- * Whether an external relationship is reported as `externalTarget`: not when
- * its own kind is reported wherever it sits (a linked OLE object is
- * `oleObject`), when it is a hyperlink, or when it is the source path of a
- * part found as an external link. Every other type, known or not, is.
- */
-function isExternalTarget(rel: Relationship, ofExternalLink: boolean): boolean {
-  const kind = relationshipKindOf(rel);
-  if (kind !== undefined && REPORTED_ANYWHERE.has(kind)) return false;
-  if (rel.type.length <= HYPERLINK_TYPE_LENGTH && HYPERLINK_TYPES.has(rel.type.toLowerCase())) return false;
-  return !(ofExternalLink && EXTERNAL_LINK_PATHS.has(rel.kind.toLowerCase()));
+/** A hyperlink relationship (HYPERLINK_TYPES): never reported as `externalTarget`. */
+function isHyperlink(rel: Relationship): boolean {
+  return rel.type.length <= HYPERLINK_TYPE_LENGTH && HYPERLINK_TYPES.has(rel.type.toLowerCase());
 }

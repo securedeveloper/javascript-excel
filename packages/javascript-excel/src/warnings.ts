@@ -43,9 +43,11 @@ export type ExcelWarningCode =
  * `'embeddedPackage'` (embedded files), `'customUI'` (ribbon customisation),
  * `'webExtension'` (Office web add-ins), `'invalidPartName'` (a part name,
  * relationship target, Override PartName or relationship OPC forbids) and `'unreferencedPart'` (a part no relationship reaches).
- * `'externalTarget'` (since 2.6) is a relationship with `TargetMode="External"`
- * that no other kind covers and is not a hyperlink, such as a linked picture
- * Excel fetches when the file is opened. Kinds may be added in a minor
+ * `'externalTarget'` (since 2.6) is any relationship that is not a hyperlink
+ * and is external, or may be read as external (an odd or duplicate
+ * TargetMode, an internal target with a URI scheme, `//` or a backslash),
+ * whatever its kind, such as a linked picture Excel fetches when the file
+ * is opened. Kinds may be added in a minor
  * release, so a `switch` over it needs a `default` branch.
  */
 export type ExcelPartKind =
