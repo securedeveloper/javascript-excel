@@ -221,7 +221,7 @@ function refText(r: Ref, dRow: number, dCol: number): string {
 }
 
 /** Whether every relative reference of `c` stays on the sheet when shifted by (dRow, dCol). Constant time. */
-export function canShift(c: CompiledFormula, dRow: number, dCol: number): boolean {
+export function canShift(c: Pick<CompiledFormula, "rowMin" | "rowMax" | "colMin" | "colMax">, dRow: number, dCol: number): boolean {
   if (dRow === 0 && dCol === 0) return true;
   if (c.rowMin !== Infinity && (c.rowMin + dRow < 1 || c.rowMax + dRow > MAX_ROW)) return false;
   if (c.colMin !== Infinity && (c.colMin + dCol < 1 || c.colMax + dCol > MAX_COL)) return false;
@@ -250,6 +250,213 @@ export function shiftCompiled(c: CompiledFormula, dRow: number, dCol: number, ma
   return out;
 }
 
+/** The length of a copy shifted by (dRow, dCol), from formulaShape's `fixed` and partsOf's records; the offset must pass `canShift`. */
+export function shiftedLength(fixed: number, parts: ArrayLike<number>, dRow: number, dCol: number): number {
+  let n = fixed;
+  for (let i = 0; i < parts.length; i += 3) {
+    const v = parts[i + 1]! + (parts[i] ? dRow : dCol);
+    n += parts[i + 2]! * (parts[i] ? digitCount(v) : v <= 26 ? 1 : v <= 702 ? 2 : 3);
+  }
+  return n;
+}
+
+function digitCount(v: number): number {
+  let d = 1;
+  while (v >= 10) {
+    v = Math.floor(v / 10);
+    d++;
+  }
+  return d;
+}
+
+/** What a lean shared-formula master keeps (JSE-71): see formulaShape. */
+export interface FormulaShape {
+  rowMin: number;
+  rowMax: number;
+  colMin: number;
+  colMax: number;
+  /** The shortest and longest text a shifted copy can have: a relative column takes 1 to 3 letters, a relative row 1 to 7 digits. */
+  min: number;
+  max: number;
+  /** The copy's characters that never change; with partsOf(keys), its exact length per offset (shiftedLength). */
+  fixed: number;
+  /** Relative parts as keys (value * 2 + isRow), with collectParts; else empty. */
+  keys: number[];
+}
+
+/**
+ * One pass over a master's text (JSE-71), allocating nothing per reference:
+ * the relative bounds as compileFormula gives them, the range of a copy's
+ * length and the characters that never change (the tests compute both from
+ * the compiled formula too); with `collectParts`, the relative parts. It walks the text as
+ * compileFormula does and recognises references as parseRef does (the tests
+ * compare the two on seeded formulas), so a copy's text is the original's
+ * with each reference re-printed as refText prints it.
+ */
+export function formulaShape(formula: string, collectParts: boolean): FormulaShape {
+  let rowMin = Infinity;
+  let rowMax = -Infinity;
+  let colMin = Infinity;
+  let colMax = -Infinity;
+  let fixed = formula.length;
+  let relCols = 0;
+  let relRows = 0;
+  const keys: number[] = [];
+  const col = (anchored: boolean, v: number): void => {
+    if (anchored) fixed += 1 + (v <= 26 ? 1 : v <= 702 ? 2 : 3);
+    else {
+      relCols++;
+      if (v < colMin) colMin = v;
+      if (v > colMax) colMax = v;
+      if (collectParts) keys.push(v * 2);
+    }
+  };
+  const row = (anchored: boolean, v: number): void => {
+    if (anchored) fixed += 1 + digitCount(v);
+    else {
+      relRows++;
+      if (v < rowMin) rowMin = v;
+      if (v > rowMax) rowMax = v;
+      if (collectParts) keys.push(v * 2 + 1);
+    }
+  };
+  const n = formula.length;
+  let i = 0;
+  while (i < n) {
+    const code = formula.charCodeAt(i);
+    if (code === 34 || code === 39) {
+      let j = i + 1;
+      for (; j < n; j++) {
+        if (formula.charCodeAt(j) === code) {
+          if (formula.charCodeAt(j + 1) === code) j++;
+          else break;
+        }
+      }
+      i = j + 1;
+      continue;
+    }
+    if (code === 91) {
+      let depth = 0;
+      let j = i;
+      for (; j < n; j++) {
+        const c = formula.charCodeAt(j);
+        if (c === 91) depth++;
+        else if (c === 93 && --depth === 0) break;
+      }
+      i = j + 1;
+      continue;
+    }
+    const prev = i > 0 ? formula.charCodeAt(i - 1) : -1;
+    if ((code === 36 || isAlnumCode(code)) && !isWordCode(prev) && prev !== 36) {
+      const end = refAt(formula, i);
+      if (end >= 0) {
+        fixed -= end - i;
+        const r = REF;
+        if (r.kind === COLS_REF) {
+          col(r.aAnchored, r.a);
+          col(r.bAnchored, r.b);
+          fixed += 1;
+        } else if (r.kind === ROWS_REF) {
+          row(r.aAnchored, r.a);
+          row(r.bAnchored, r.b);
+          fixed += 1;
+        } else {
+          col(r.aAnchored, r.a);
+          row(r.bAnchored, r.b);
+        }
+        i = end;
+        continue;
+      }
+      let j = i + 1;
+      while (j < n && isWordCode(formula.charCodeAt(j))) j++;
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return { rowMin, rowMax, colMin, colMax, min: fixed + relCols + relRows, max: fixed + 3 * relCols + 7 * relRows, fixed, keys };
+}
+
+/** refAt's result, reused (formulaShape reads it before the next call). */
+const REF = { kind: CELL_REF as number, aAnchored: false, a: 0, bAnchored: false, b: 0 };
+
+/** parseRef without allocating: the reference at `i` into REF and the index after it, or -1. */
+function refAt(f: string, i: number): number {
+  const n = f.length;
+  const aAnchored = f.charCodeAt(i) === 36;
+  const p = i + (aAnchored ? 1 : 0);
+  let la = 0;
+  while (la < 3 && p + la < n && isLetterCode(f.charCodeAt(p + la))) la++;
+  let da = 0;
+  if (la === 0) while (da < 7 && p + da < n && isDigitCode(f.charCodeAt(p + da))) da++;
+  const first = la || da;
+  if (first > 0 && f.charCodeAt(p + first) === 58) {
+    const q = p + first + 1;
+    const bAnchored = q < n && f.charCodeAt(q) === 36;
+    const r = q + (bAnchored ? 1 : 0);
+    let second = 0;
+    if (la) while (second < 3 && r + second < n && isLetterCode(f.charCodeAt(r + second))) second++;
+    else while (second < 7 && r + second < n && isDigitCode(f.charCodeAt(r + second))) second++;
+    if (second > 0 && isEnd(f, r + second)) {
+      if (la) {
+        const a = colAt(f, p, la);
+        const b = colAt(f, r, second);
+        if (a > MAX_COL || b > MAX_COL) return -1;
+        return setRef(COLS_REF, aAnchored, a, bAnchored, b, r + second);
+      }
+      return setRef(ROWS_REF, aAnchored, digitsAt(f, p, da), bAnchored, digitsAt(f, r, second), r + second);
+    }
+  }
+  if (la > 0) {
+    const q = p + la;
+    const bAnchored = f.charCodeAt(q) === 36;
+    const r = q + (bAnchored ? 1 : 0);
+    let digits = 0;
+    while (digits < 7 && r + digits < n && isDigitCode(f.charCodeAt(r + digits))) digits++;
+    if (digits > 0 && isEnd(f, r + digits)) {
+      const c = colAt(f, p, la);
+      if (c > MAX_COL) return -1;
+      return setRef(CELL_REF, aAnchored, c, bAnchored, digitsAt(f, r, digits), r + digits);
+    }
+  }
+  return -1;
+}
+
+function setRef(kind: number, aAnchored: boolean, a: number, bAnchored: boolean, b: number, end: number): number {
+  REF.kind = kind;
+  REF.aAnchored = aAnchored;
+  REF.a = a;
+  REF.bAnchored = bAnchored;
+  REF.b = b;
+  return end;
+}
+
+/** formulaShape's keys as records: triples (isRow, value, count), one per distinct relative part. */
+/** partsOf's sort buffer, reused so that sorting allocates nothing. */
+let sortScratch = new Int32Array(256);
+
+export function partsOf(list: number[]): number[] {
+  if (sortScratch.length < list.length) sortScratch = new Int32Array(Math.max(list.length, 2 * sortScratch.length));
+  const keys = sortScratch.subarray(0, list.length);
+  keys.set(list);
+  keys.sort();
+  let distinct = 0;
+  for (let i = 0; i < keys.length; i++) if (i === 0 || keys[i] !== keys[i - 1]) distinct++;
+  // A plain array: on the JavaScript heap (a worker's heap cap counts it), and smaller than a typed array for a few records.
+  const out: number[] = new Array<number>(distinct * 3).fill(0);
+  let o = -3;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    if (i === 0 || k !== keys[i - 1]) {
+      o += 3;
+      out[o] = k & 1;
+      out[o + 1] = Math.floor(k / 2);
+    }
+    out[o + 2] = out[o + 2]! + 1;
+  }
+  return out;
+}
+
 /** `formula` shifted by (dRow, dCol), or undefined when a reference would leave the sheet. */
 export function shiftFormula(formula: string, dRow: number, dCol: number): string | undefined {
   if (dRow === 0 && dCol === 0) return formula;
@@ -258,6 +465,20 @@ export function shiftFormula(formula: string, dRow: number, dCol: number): strin
 }
 
 /** Whether a reference may end before `end`: no word character, `(`, `!` or `$` follows. */
+/** colNumber(f.slice(at, at + n)) without the slice; `n` ASCII letters. */
+function colAt(f: string, at: number, n: number): number {
+  let v = 0;
+  for (let k = 0; k < n; k++) v = v * 26 + ((f.charCodeAt(at + k) & ~32) - 64);
+  return v;
+}
+
+/** Number(f.slice(at, at + n)) without the slice; `n` (at most 7) ASCII digits. */
+function digitsAt(f: string, at: number, n: number): number {
+  let v = 0;
+  for (let k = 0; k < n; k++) v = v * 10 + (f.charCodeAt(at + k) - 48);
+  return v;
+}
+
 function isEnd(f: string, end: number): boolean {
   if (end >= f.length) return true;
   const c = f.charCodeAt(end);

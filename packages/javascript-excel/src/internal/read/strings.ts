@@ -216,6 +216,8 @@ export class StringItem {
 /** Handler for sharedStrings.xml. */
 export class SharedStringsParser implements XmlHandler {
   readonly strings: Array<string | RichText> = [];
+  /** Items decoded so far; with `keep` false, the only record of them (inspect, JSE-71). */
+  count = 0;
   private item: StringItem | undefined;
   private depth = 0;
   private control: XmlControl | undefined;
@@ -231,6 +233,8 @@ export class SharedStringsParser implements XmlHandler {
     private readonly charge: (n: number) => void = () => {},
     /** maxCellTextLength (JSE-58). */
     private readonly maxText: number = Infinity,
+    /** false: decode and check every item, but keep none of them, only `count` (inspect, JSE-71). */
+    private readonly keep: boolean = true,
   ) {}
 
   attach(control: XmlControl): void {
@@ -241,8 +245,10 @@ export class SharedStringsParser implements XmlHandler {
   /** True once stopAfter items were decoded and the rest of the part is skipped. */
   stopped = false;
 
-  private pushed(): void {
-    if (this.strings.length >= this.stopAfter && !this.stopped && this.control) {
+  private push(item: string | RichText): void {
+    if (this.keep) this.strings.push(item);
+    this.count++;
+    if (this.count >= this.stopAfter && !this.stopped && this.control) {
       this.stopped = true;
       this.control.skipToEndOf(1);
     }
@@ -261,15 +267,13 @@ export class SharedStringsParser implements XmlHandler {
       return;
     }
     if (name === "si") {
-      if (this.strings.length >= this.max) {
+      if (this.count >= this.max) {
         throw new LimitError("LIMIT_EXCEEDED", `More than maxSharedStrings (${this.max}) shared strings.`, {
-          details: { limit: "maxSharedStrings", value: this.strings.length + 1, max: this.max },
+          details: { limit: "maxSharedStrings", value: this.count + 1, max: this.max },
         });
       }
-      if (empty) {
-        this.strings.push("");
-        this.pushed();
-      } else {
+      if (empty) this.push("");
+      else {
         this.item = new StringItem(this.charge, this.maxText);
         this.depth = 0;
       }
@@ -279,9 +283,9 @@ export class SharedStringsParser implements XmlHandler {
   close(name: string): void {
     if (!this.item) return;
     if (this.depth === 0 && name === "si") {
-      this.strings.push(this.item.value(this.mode));
+      const value = this.item.value(this.mode);
       this.item = undefined;
-      this.pushed();
+      this.push(value);
       return;
     }
     this.depth--;

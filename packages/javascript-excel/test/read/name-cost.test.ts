@@ -89,15 +89,19 @@ describe("cost of decoding part names", () => {
     }
     const whole = await best(bytes);
     // A signal that reads as aborted from 1 ms after the start: checked inside synchronous steps too.
-    let start = 0;
-    const signal = {
-      get aborted() {
-        return performance.now() - start > 1;
-      },
-      reason: new Error("stop"),
-    } as unknown as AbortSignal;
-    start = performance.now();
-    const t = await timed(bytes, signal);
+    // Best of three, like the times it is compared with (a single run is at the mercy of other test files).
+    let t = Infinity;
+    for (let k = 0; k < 3; k++) {
+      let start = 0;
+      const signal = {
+        get aborted() {
+          return performance.now() - start > 1;
+        },
+        reason: new Error("stop"),
+      } as unknown as AbortSignal;
+      start = performance.now();
+      t = Math.min(t, await timed(bytes, signal));
+    }
     expect(t).toBeLessThan(zipTime + Math.max(30, (whole - zipTime) / 2));
   }, 60_000);
 });

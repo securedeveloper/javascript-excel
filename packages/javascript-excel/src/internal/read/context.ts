@@ -31,7 +31,7 @@ export interface ProgressInfo {
   ratio: number;
 }
 
-interface TextDecoderLike {
+export interface TextDecoderLike {
   decode(input?: Uint8Array, options?: { stream?: boolean }): string;
 }
 type TextDecoderCtor = new (label?: string, options?: { fatal?: boolean }) => TextDecoderLike;
@@ -61,6 +61,16 @@ export class ReadContext {
   }
 
   private readonly onProgress: ((p: ProgressInfo) => void) | undefined;
+  /** Sees every warning before the cap applies (inspect collects UNSUPPORTED_PART with it, JSE-71). */
+  tap: ((w: ExcelWarning) => void) | undefined;
+  /**
+   * inspect (JSE-71): for every part parsed as XML, a sniffer that sees its
+   * inflated bytes (however the inflater splits them) and, from the tokenizer,
+   * every processing instruction whose target is `xml` in any case.
+   */
+  sniff: ((part: string) => PartSniffer | undefined) | undefined;
+  /** inspect (JSE-71): sees every relationship part the package parses, with its relationships. */
+  relsParsed: ((part: string, rels: ReadonlyArray<{ kind: string; target: string; external: boolean; altTarget?: string | undefined; tooLong?: boolean | undefined }>) => void) | undefined;
   /** Returns to the event loop about every 16 ms between chunks, so a big read does not freeze the page (JSE-24). */
   private readonly pause = createYielder();
 
@@ -76,6 +86,7 @@ export class ReadContext {
     if (where?.ref !== undefined) w.ref = where.ref;
     if (where?.partKind !== undefined) w.partKind = where.partKind;
     if (where?.parts !== undefined) w.parts = where.parts;
+    this.tap?.(w);
     const kept = this.cap.add(w, (dropped) => {
       const t: ExcelWarning = { code: "WARNINGS_TRUNCATED", message: `More than maxWarnings (${this.limits.maxWarnings}) warnings; later ones were dropped.`, dropped };
       this.cap.warnings.push(t);
@@ -146,10 +157,12 @@ export class ReadContext {
    */
   async parse(entry: ZipEntryInfo, handler: XmlHandler, onChunk?: (bytes: number) => void): Promise<void> {
     this.consumed.add(entry.name);
-    const tok = new XmlTokenizer(handler, this.limits.maxXmlDepth, this.limits.maxXmlTokenLength);
+    const sniffer = this.sniff?.(entry.name);
+    const tok = new XmlTokenizer(handler, this.limits.maxXmlDepth, this.limits.maxXmlTokenLength, sniffer && ((pi) => sniffer.pi(pi)));
     let decoder: TextDecoderLike | undefined;
     try {
       for await (const chunk of this.zip.stream(entry, this.signal)) {
+        sniffer?.feed(chunk);
         let bytes = chunk;
         if (!decoder) {
           decoder = newDecoder(chunk);
@@ -181,10 +194,18 @@ export class ReadContext {
       }
       if (decoder) tok.feed(decoder.decode());
       tok.end();
+      sniffer?.end();
     } catch (err) {
       throw withPart(err, entry.name);
     }
   }
+}
+
+/** What inspect (JSE-71) sees of a part read parses: every inflated chunk in order, every `<?xml` processing instruction, and the end. */
+export interface PartSniffer {
+  feed(chunk: Uint8Array): void;
+  pi(text: string): void;
+  end(): void;
 }
 
 export function withPart(err: unknown, part: string): unknown {
@@ -198,7 +219,7 @@ export function withPart(err: unknown, part: string): unknown {
   return err;
 }
 
-function newDecoder(first: Uint8Array): TextDecoderLike {
+export function newDecoder(first: Uint8Array): TextDecoderLike {
   const Ctor = (globalThis as unknown as { TextDecoder: TextDecoderCtor }).TextDecoder;
   // OOXML parts are UTF-8 or UTF-16 (with a BOM).
   if (first[0] === 0xff && first[1] === 0xfe) return new Ctor("utf-16le");

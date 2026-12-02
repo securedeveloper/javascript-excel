@@ -149,6 +149,12 @@ export class XmlTokenizer implements XmlControl {
     private readonly handler: XmlHandler,
     private readonly maxDepth: number,
     private readonly maxToken: number = DEFAULT_LIMITS.maxXmlTokenLength,
+    /**
+     * Given each processing instruction whose target is `xml` in any case,
+     * whole, wherever it is: inspect (JSE-71) allows only the declaration at
+     * the very start.
+     */
+    private readonly onDeclaration?: (pi: string) => void,
   ) {
     handler.attach?.(this);
   }
@@ -306,6 +312,7 @@ export class XmlTokenizer implements XmlControl {
         const e = buf.indexOf("?>", i + 2);
         if (e === -1) return this.unfinished(buf, i, final, "Unterminated processing instruction.", Wait.Delim, "?>", i + 2);
         this.checkToken(e + 2 - i);
+        if (this.onDeclaration && /^<\?xml(?:[ \t\r\n?]|$)/i.test(buf.slice(i, i + 6))) this.onDeclaration(buf.slice(i, e + 2));
         i = e + 2;
         continue;
       }

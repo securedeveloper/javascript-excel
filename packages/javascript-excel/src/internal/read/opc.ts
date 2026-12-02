@@ -255,6 +255,7 @@ export class Package {
       text: () => {},
     });
     if (malformed.length) this.malformedRels.set(entry.name, malformed);
+    this.ctx.relsParsed?.(entry.name, out);
     return out;
   }
 }

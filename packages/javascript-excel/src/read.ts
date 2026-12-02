@@ -14,11 +14,12 @@
 import type { BinaryInput } from "./binary";
 import { toBytes } from "./internal/input";
 import { DEFAULT_LIMITS } from "./internal/read/limits";
+import { inspectImpl } from "./internal/read/inspect";
 import { detectFormatImpl, readImpl, readSheetNamesImpl } from "./internal/read/reader";
 import type { Cell, Workbook } from "./model";
 import type { AbortSignalLike } from "./signal";
 import type { Progress } from "./write";
-import type { ExcelWarning } from "./warnings";
+import type { ExcelPartKind, ExcelWarning } from "./warnings";
 
 export type { BinaryInput, BlobLike, BlobType } from "./binary";
 export type { AbortSignalLike } from "./signal";
@@ -248,4 +249,58 @@ export async function readSheetNames(
 export async function read(input: BinaryInput, options?: ReadOptions): Promise<ReadResult> {
   const { workbook, warnings } = await readImpl(input, options);
   return { workbook, warnings };
+}
+
+/** Options for `inspect`: the limits and the signal, as for `read`. */
+export interface InspectOptions {
+  limits?: Partial<ReadLimits> | undefined;
+  /** Rejects with `signal.reason` when aborted. */
+  signal?: AbortSignalLike | undefined;
+}
+
+/** The formats `inspect` (like `read`) accepts. */
+export type InspectFormat = "xlsx" | "xlsm" | "xltx" | "xltm";
+
+/** A worksheet as `inspect` found it. */
+export interface InspectedSheet {
+  name: string;
+  /** Position among the worksheets, as in `readSheetNames` and `read`'s `workbook.sheets`. */
+  index: number;
+  state: "visible" | "hidden" | "veryHidden";
+  /** The sheet's part; left out when the part is missing (`read` gives an empty sheet). */
+  part?: string;
+  /** Cells as `maxCells` counts them: each `<c>` kept with a value, formula or style (a cell written twice counts twice; hyperlink-only cells are not counted). */
+  cells: number;
+  /** The used range of those cells, as `read` sets `sheet.dimension`; left out for a sheet without cells. */
+  dimension?: string;
+}
+
+/** Result of `inspect`. */
+export interface InspectResult {
+  format: InspectFormat;
+  /** The worksheets in book order (chart, dialog and macro sheets are part kinds, not worksheets). */
+  sheets: InspectedSheet[];
+  /** The kinds of the `warnings`, each once, in the order found. */
+  partKinds: ExcelPartKind[];
+  /** The `UNSUPPORTED_PART` warnings `read` gives for this file, the same objects (no other warnings, and not capped by `maxWarnings`). */
+  warnings: ExcelWarning[];
+  /** Parts in the package (zip entries that are not folders). */
+  parts: number;
+  /** Bytes inflated, counted as `maxTotalBytes` counts them (a part read twice counts twice). */
+  inflatedBytes: number;
+  /** Cells of all worksheets together, as `maxCells` counts them (the sum of `sheets[].cells`). */
+  cells: number;
+  /** Items in the shared strings table. */
+  sharedStrings: number;
+}
+
+/**
+ * Checks an .xlsx, .xlsm, .xltx or .xltm file part by part without building
+ * its cells: every part `read` parses is parsed with the same checks and
+ * limits (every sheet to its end), every other part is inflated and its
+ * bytes searched for a DOCTYPE, and XML parts must be UTF-8 or UTF-16. Throws what `read` throws for any file
+ * `read` refuses under the same limits (docs/api.md §5.2.1).
+ */
+export async function inspect(input: BinaryInput, options?: InspectOptions): Promise<InspectResult> {
+  return inspectImpl(await toBytes(input, "inspect"), options);
 }
