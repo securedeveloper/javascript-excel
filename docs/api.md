@@ -75,7 +75,7 @@ One npm package, `javascript-excel`, with subpath exports. `package.json` declar
 | Entry | Exports | Pulls in | Tree-shaking intent |
 |---|---|---|---|
 | `javascript-excel` | Model types; address, date, colour and style helpers; `fromDataset`, `fromDatasets`, `toDataset`; xlsx writer: `toUint8Array`, `toBlob`; error classes and `isExcelError` | Zip writer, XML writer | The default "build a file" path. No reader, no CSV, no DOM. |
-| `javascript-excel/read` | `read`, `readSheetNames`, `detectFormat`, `ReadOptions`, `ReadLimits`, `DEFAULT_READ_LIMITS` | Zip reader, XML pull tokenizer | Only apps that open files pay for the reader. |
+| `javascript-excel/read` | `read`, `readSheetNames`, `detectFormat`, `inspect`, `ReadOptions`, `ReadLimits`, `DEFAULT_READ_LIMITS`, `InspectOptions`, `InspectResult` | Zip reader, XML pull tokenizer | Only apps that open files pay for the reader. |
 | `javascript-excel/csv` | `parseCsv`, `readCsv`, `toCsv`, `toCsvBlob`, option types | Nothing from the xlsx code | CSV-only apps ship a few kB of CSV code and the model types. |
 | `javascript-excel/dom` | `fromTable`, `download` | DOM APIs, called only inside functions | The only module that touches `document`. Safe to import during SSR; calling it without a DOM throws `ENVIRONMENT_UNSUPPORTED`. |
 | `javascript-excel/worker` | `exposeWorker` (worker side), `createWorkerClient` (main-thread side) | Writer and reader, inside the worker only | Moves big jobs off the main thread. Main-thread code that imports only `createWorkerClient` does not ship the engine. |
@@ -781,6 +781,7 @@ export type BinaryInput = Uint8Array | ArrayBuffer | BlobType;   // Node Buffer 
 export function read(input: BinaryInput, options?: ReadOptions): Promise<ReadResult>;
 export function readSheetNames(input: BinaryInput, options?: Pick<ReadOptions, 'limits' | 'signal'>): Promise<SheetInfo[]>;
 export function detectFormat(input: BinaryInput): Promise<DetectedFormat>;   // never throws for unreadable input
+export function inspect(input: BinaryInput, options?: InspectOptions): Promise<InspectResult>;   // §5.2.1 (2.5)
 
 export interface SheetInfo { name: string; index: number; state: 'visible' | 'hidden' | 'veryHidden' }
 export type DetectedFormat = 'xlsx' | 'xlsm' | 'xltx' | 'xltm' | 'xlsb' | 'ods' | 'cfb' | 'zip' | 'unknown'; // 'cfb' = .xls or an encrypted OOXML file
@@ -908,6 +909,71 @@ How the reader works, as far as the API is concerned:
 - Column widths: the file stores characters plus padding (ECMA-376 §18.3.1.13); the reader converts back to the characters Excel's UI shows, the unit `ColumnWidth` uses, so a width of 20 written by the writer reads back as 20. Files from tools that store the UI value directly (openpyxl writes `30` for 30) read as Excel shows them (29.29).
 - Print setup: the `_xlnm.Print_Area` and `_xlnm.Print_Titles` defined names become `sheet.print.printArea` and `printTitles` and are not repeated in `definedNames`; `_xlnm._FilterDatabase` is implied by `sheet.autoFilter` and dropped.
 - **Yielding** (JSE-24). As with the writer (§5.1), a read on the main thread used to be one long task in Chromium: for 100k and 300k rows of 7 columns in Chromium 150 that was about 535 and 1,580 ms with no frame rendered, and no timer, input or abort ran until the read finished. There were two causes. Awaiting the decompressor and the part parsers only runs microtasks. And each zip entry was written to `DecompressionStream` in one piece, which Chromium inflates in batches of up to about 50 ms. Now `read` (and `client.read` inside a worker) returns to the event loop between XML chunks of every streamed part (sheets, shared strings, styles, theme) once about 16 ms have passed, using the writer's mechanism (`setImmediate`, else `MessageChannel`, else `setTimeout(0)`). It also feeds compressed data to the decompressor in 256 KB slices. In `bench/browser/read-yield.bench.test.ts`, no task is over 50 ms, the longest gap between frames is 18 ms, and total time is within noise (+0.4 % to +2.3 %). The model is deep-equal to before on the conformance corpus and the read fixtures under five option sets, and on a 300k-row file. A read inside a worker takes the same time as before. The budget is internal, not an option. `readCsv` already yields between 1M-character chunks and is unchanged (17 ms frame gaps at 300k rows). Since 2.2 (JSE-52) the signal is also consulted while the workbook part is parsed (at least every 256 sheet entries), for every entry of the sheet list and every defined name (these steps also yield on the same budget), and between 256 KB slices of a stored (uncompressed) part, which the zip reader hands over in one piece. `readSheetNames` gets the same checks. Some steps are synchronous and consult the signal without yielding: building the relationship map and the unsupported-part warnings (every 4,096 relationships), attaching a sheet's hyperlinks when it is finished (every 4,096 hyperlinks, bounded by `maxItems`), filling in deferred shared strings with `maxRows` (every 4,096 cells, bounded by `maxCells`) and the CRC-32 of a stored entry before its first byte is used (every 1 MiB, bounded by `maxEntryBytes`). The zip central directory is read in one synchronous step bounded by `maxEntries`, and building a sheet's column objects in one step of at most 16,384 per sheet. So a long-running phase cannot outrun an abort, but at the default limits a single step can still take a few hundred milliseconds on a hostile file (about 0.5 s for 1M hyperlinks or relationships on an Apple-silicon laptop).
+
+### 5.2.1 Inspect (`inspect`, added in 2.5)
+
+`inspect` checks a file the way `read` does, part by part, without building its cells. It is for a server or browser that must decide whether an upload is a real, safe workbook before (or instead of) reading it into the model: `read` of a 20 MiB `.xlsx` can hold well over a gigabyte of heap, and `maxRows` skips the rest of a sheet without checking it.
+
+```ts
+export function inspect(input: BinaryInput, options?: InspectOptions): Promise<InspectResult>;
+
+export interface InspectOptions {
+  limits?: Partial<ReadLimits>;        // the same limits as read, the same defaults
+  signal?: AbortSignalLike;
+}
+
+export type InspectFormat = 'xlsx' | 'xlsm' | 'xltx' | 'xltm';
+
+export interface InspectResult {
+  format: InspectFormat;
+  sheets: InspectedSheet[];            // the worksheets, in book order (as read's workbook.sheets)
+  partKinds: ExcelPartKind[];          // the kinds of `warnings`, each once, in the order found
+  warnings: ExcelWarning[];            // read's UNSUPPORTED_PART warnings for the file; no other warnings; not capped
+  parts: number;                       // parts in the package (zip entries that are not folders)
+  inflatedBytes: number;               // bytes inflated, as maxTotalBytes counts them
+  cells: number;                       // all worksheets, as maxCells counts them
+  sharedStrings: number;               // items in the shared strings table
+}
+
+export interface InspectedSheet {
+  name: string;
+  index: number;
+  state: 'visible' | 'hidden' | 'veryHidden';
+  part?: string;                       // left out when the sheet's part is missing
+  cells: number;                       // cells read would return with a value, formula or style
+  dimension?: string;                  // read's sheet.dimension; left out for a sheet without cells
+}
+```
+
+**The guarantee.** Under the same `limits`, every file `read` (with its default options) refuses, `inspect` refuses with the same error: the same class, `code` and `details`. Every `UNSUPPORTED_PART` warning `read` gives for a file, `inspect` returns (the same warning, with the same `partKind`), so a part kind `read` reports is in `partKinds`. Read options that read less (`sheets`, `styles: false`, `formulas: false`, `richText`, `dates`, `dateZone`, `rawText`) refuse no file that `inspect` accepts. `maxRows` is not covered: a capped read counts a cell whose shared string index is past the table toward `maxCells` before the strings are decoded, so with a tight `maxCells` it can refuse a file that the full read and `inspect` accept.
+
+How it is kept: `inspect` is `read`'s own code path with every check in the same order. The sheet and shared-string parsers run in a mode that converts, checks and counts each cell and string as `read` does and then drops it. So whatever `read` checks or reports in a later version, `inspect` checks and reports too. Tests hold it: a differential test over the repository's fixtures, the conformance corpus and generated hostile files (a `DOCTYPE` in each kind of part, zip and ratio bombs in read and unread parts, every zip and reader limit, encrypted, CFB, ODS, `.xlsb`, a zip that is not a workbook, truncated and corrupted archives, VBA, macro sheets, external links, connections, OLE objects, query tables), under the default limits, a tight set and each file's own limits; and a seeded fuzz of 3,000 mutated workbooks (their parts' text, their part list and relationships, their zipped bytes, random tight limits).
+
+**What it checks beyond read.** So `inspect` can refuse files `read` accepts:
+
+- Every zip entry is inflated to its end, including parts `read` never opens (images, VBA projects, OLE objects, drawings, comments, unreferenced parts): `maxEntryBytes`, `maxRatio` and the CRC-32 apply to each, and `maxTotalBytes` to all of them together.
+- Every XML part `read` does not parse, and every optional part `read` stops parsing at malformed XML (the theme and the document properties, `BROKEN_OPTIONAL_PART`), is searched for a document type declaration and refused with `XML_DTD_FORBIDDEN` (`details.part` names it): parts whose content type ends in `xml` or `+xml`, or whose name ends in `.xml`, `.rels`, `.vml` or `.svg`, in UTF-8 or UTF-16. So an SVG image that carries a `<!DOCTYPE svg …>` (as some editors export them) is refused. Such parts are not checked for well-formedness, because `read` does not parse them and Excel's own VML is not well-formed XML; binary parts are checked at the zip level only, and nested archives are never opened.
+
+**What it holds.** No cells, no shared strings, no merges, selections or row properties, and a hyperlink only when its cell could be past `maxColumns`. It still holds the input, the styles table, the relationship lists, the defined names, the warnings `read` would keep (bounded by `maxWarnings`), and for the sheet being checked its column definitions and shared-formula masters. Measured with a 1,000,000-cell sheet (Node 26, Apple M2, peak heap while it runs): `read` about 120 MB, `inspect` about 30 MB, the same as for 100,000 cells (most of it is garbage the young generation collects). The time is about `read`'s: every part is parsed and every cell converted.
+
+**The signal** is consulted as in `read` (§5.2, Yielding), between the parts `read` does not parse, and between 256 KB pieces of each XML part searched; the event loop gets a turn on the same budget.
+
+`inspect` reports no warnings other than `UNSUPPORTED_PART`: missing parts, broken optional parts and damaged cells are found by `read`, which keeps the cells they concern.
+
+```ts
+import { isExcelError } from 'javascript-excel';
+import { inspect } from 'javascript-excel/read';
+
+const limits = { maxColumns: 256, maxCells: 1_000_000, maxEntryBytes: 64 * 1024 * 1024, maxTotalBytes: 128 * 1024 * 1024 };
+try {
+  const report = await inspect(upload, { limits, signal: AbortSignal.timeout(10_000) });
+  if (report.partKinds.includes('vbaProject') || report.partKinds.includes('externalLink')) refuse('active content');
+  else accept(report.sheets.map((s) => `${s.name}: ${s.cells} cells`));
+} catch (err) {
+  if (isExcelError(err)) refuse(err.code);   // LIMIT_EXCEEDED, XML_DTD_FORBIDDEN, ZIP_ENCRYPTED, UNSUPPORTED_FORMAT, NOT_XLSX, ...
+  else throw err;                            // the signal's reason
+}
+```
 
 ### 5.3 CSV (`javascript-excel/csv`)
 
@@ -1800,6 +1866,7 @@ if (lost.length) throw new Error(`Refused: ${[...new Set(lost.map((w) => w.code)
 | **External references** | External links, OLE objects, DDE and data connections are not read or followed. The reader resolves relationships only within the package. |
 | **ReDoS** | Hot paths (A1 parsing, number detection, CSV) use hand-written scanners or linear regexes with no nested quantifiers. Format codes are bounded by part size. |
 | **Encrypted, legacy and macro content** | CFB containers (`.xls`, encrypted OOXML) throw `UNSUPPORTED_FORMAT`; VBA parts are dropped, never executed. |
+| **Checking an upload without reading it** | `inspect` (§5.2.1) refuses every file `read` refuses under the same limits, with the same error, and returns the part kinds `read` reports (VBA, macro sheets, external links, connections, OLE objects, …), without building cells. It also inflates every part `read` leaves unopened and refuses a `DOCTYPE` in any XML part. |
 
 **Server guidance for untrusted uploads.** The defaults are sized for real workbooks in a browser tab. A server that reads files from strangers should tighten them and isolate the work:
 
@@ -1810,6 +1877,7 @@ if (lost.length) throw new Error(`Refused: ${[...new Set(lost.map((w) => w.code)
 - `maxIssues` around 1,000 for `importDataset`;
 - `formulas: false` on `read` when the formula text is not needed: cells that share a formula then cost no more than other cells (`importDataset` already reads them so);
 - `maxEntryBytes` 64 MiB and `maxTotalBytes` 128 MiB;
+- to accept or refuse an upload without reading it into the model, `inspect` with the same limits (§5.2.1);
 - run imports of untrusted files in a worker thread with a memory limit (`resourceLimits` in Node) and a wall-clock timeout that terminates it. An `AbortSignal` is consulted between steps, but it cannot interrupt a synchronous step such as the conversion of a read sheet into a dataset.
 
 Writer-side hygiene: all text and attributes are XML-escaped, and invalid XML characters are encoded (§3.4). A string that starts with `=` is text, never a formula. Sheet names and defined names are validated, and sheet names are quoted correctly in generated references (`'It''s'!A1`).
