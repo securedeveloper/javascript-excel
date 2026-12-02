@@ -269,7 +269,7 @@ export interface InspectedSheet {
   state: "visible" | "hidden" | "veryHidden";
   /** The sheet's part; left out when the part is missing (`read` gives an empty sheet). */
   part?: string;
-  /** Cells `read` would return with values, formulas or styles, as `maxCells` counts them (hyperlink-only cells are not counted). */
+  /** Cells as `maxCells` counts them: each `<c>` kept with a value, formula or style (a cell written twice counts twice; hyperlink-only cells are not counted). */
   cells: number;
   /** The used range of those cells, as `read` sets `sheet.dimension`; left out for a sheet without cells. */
   dimension?: string;
@@ -288,7 +288,7 @@ export interface InspectResult {
   parts: number;
   /** Bytes inflated, counted as `maxTotalBytes` counts them (a part read twice counts twice). */
   inflatedBytes: number;
-  /** Cells of all worksheets together (the sum of `sheets[].cells`). */
+  /** Cells of all worksheets together, as `maxCells` counts them (the sum of `sheets[].cells`). */
   cells: number;
   /** Items in the shared strings table. */
   sharedStrings: number;
@@ -297,8 +297,8 @@ export interface InspectResult {
 /**
  * Checks an .xlsx, .xlsm, .xltx or .xltm file part by part without building
  * its cells: every part `read` parses is parsed with the same checks and
- * limits (every sheet to its end), every other part is inflated and, when it
- * is XML, searched for a DOCTYPE. Throws what `read` throws for any file
+ * limits (every sheet to its end), every other part is inflated and its
+ * bytes searched for a DOCTYPE, and XML parts must be UTF-8 or UTF-16. Throws what `read` throws for any file
  * `read` refuses under the same limits (docs/api.md §5.2.1).
  */
 export async function inspect(input: BinaryInput, options?: InspectOptions): Promise<InspectResult> {

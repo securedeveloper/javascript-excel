@@ -250,6 +250,55 @@ export function shiftCompiled(c: CompiledFormula, dRow: number, dCol: number, ma
   return out;
 }
 
+/**
+ * The shortest and longest text `c` can have when shifted by any offset that
+ * `canShift` allows: a relative column takes 1 to 3 letters, a relative row 1
+ * to 7 digits. So a copy's length is known to fit maxCellTextLength (or not)
+ * without the formula's text whenever the limit is outside this range (JSE-71).
+ */
+export function shiftedLengthRange(c: CompiledFormula): [number, number] {
+  let min = c.literalLength;
+  let max = c.literalLength;
+  const col = (anchor: string, v: number): void => {
+    if (anchor === "$") {
+      const n = letters(v).length + 1;
+      min += n;
+      max += n;
+    } else {
+      min += 1;
+      max += 3;
+    }
+  };
+  const row = (anchor: string, v: number): void => {
+    if (anchor === "$") {
+      const n = String(v).length + 1;
+      min += n;
+      max += n;
+    } else {
+      min += 1;
+      max += 7;
+    }
+  };
+  for (const u of c.slots) {
+    const r = c.uniq[u]!;
+    if (r.kind === COLS_REF) {
+      col(r.aAnchor, r.a);
+      col(r.bAnchor, r.b);
+      min += 1;
+      max += 1;
+    } else if (r.kind === ROWS_REF) {
+      row(r.aAnchor, r.a);
+      row(r.bAnchor, r.b);
+      min += 1;
+      max += 1;
+    } else {
+      col(r.aAnchor, r.a);
+      row(r.bAnchor, r.b);
+    }
+  }
+  return [min, max];
+}
+
 /** `formula` shifted by (dRow, dCol), or undefined when a reference would leave the sheet. */
 export function shiftFormula(formula: string, dRow: number, dCol: number): string | undefined {
   if (dRow === 0 && dCol === 0) return formula;

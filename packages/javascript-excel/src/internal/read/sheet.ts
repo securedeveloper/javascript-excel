@@ -8,7 +8,7 @@
 import type { Cell, CellValue, ColumnProps, Hyperlink, PrintSetup, RichText, RowProps, Sheet, SheetView } from "../../model";
 import { LimitError } from "../../errors";
 import type { ReadContext } from "./context";
-import { canShift, colLetters, colNumber, compileFormula, MAX_SHARED_FORMULA_LENGTH, shiftCompiled, type CompiledFormula } from "./formula";
+import { canShift, colLetters, colNumber, compileFormula, MAX_SHARED_FORMULA_LENGTH, shiftCompiled, shiftedLengthRange, type CompiledFormula } from "./formula";
 import { isDateFormat } from "../../numfmt";
 import type { Relationship } from "./opc";
 import { serialToDate } from "../../dates";
@@ -104,6 +104,28 @@ interface PendingCell {
   inline: string | RichText | undefined;
 }
 
+/** Shared by every lean master's bounds (they hold no segments or references). */
+const NONE: string[] = [];
+const NO_SLOTS: number[] = [];
+const NO_REFS: CompiledFormula["uniq"] = [];
+
+/** A shared formula's master, as a sheet keeps it until the sheet ends. */
+interface SharedMaster {
+  /** The text; "" for a lean master, whose copies' text is never built. */
+  formula: string;
+  length: number;
+  row: number;
+  col: number;
+  ref: string;
+  compiled: CompiledFormula | undefined;
+  /**
+   * Lean masters only (keepCells false, JSE-71): whether every shifted copy
+   * fits maxCellTextLength. Undefined for a kept master, and for a lean one
+   * whose copies may or may not fit (it keeps its text, as read does).
+   */
+  fits: boolean | undefined;
+}
+
 interface RawHyperlink {
   ref: string;
   relId: string | undefined;
@@ -194,7 +216,7 @@ export class SheetParser implements XmlHandler {
   private readonly merges: string[] = [];
   private readonly hyperlinks: RawHyperlink[] = [];
   /** Shared formula masters by `si`; compiled when the first cell that shares one needs it. */
-  private readonly shared = new Map<string, { formula: string; row: number; col: number; ref: string; compiled: CompiledFormula | undefined }>();
+  private readonly shared = new Map<string, SharedMaster>();
   private view: SheetView | undefined;
   private print: PrintSetup | undefined;
   private fitToPage = false;
@@ -824,16 +846,16 @@ export class SheetParser implements XmlHandler {
     if (p.f === undefined || !this.opts.formulas) return undefined;
     if (p.fType === "shared" && p.fSi !== undefined) {
       if (p.f !== "") {
-        this.shared.set(p.fSi, { formula: p.f, row: p.row, col: p.col, ref: p.ref, compiled: undefined });
+        this.shared.set(p.fSi, this.keep ? { formula: p.f, length: p.f.length, row: p.row, col: p.col, ref: p.ref, compiled: undefined, fits: undefined } : this.leanMaster(p));
         return { text: p.f };
       }
       const master = this.shared.get(p.fSi);
       // importDataset ("master"): the cell carries the master's text, so no copy is built and the
       // result is the same as 2.3.0's for every master; only whether it resolves is decided.
       const masterText = this.opts.sharedFormulaText === "master";
-      if (master && !masterText && master.formula.length > MAX_SHARED_FORMULA_LENGTH) {
+      if (master && !masterText && master.length > MAX_SHARED_FORMULA_LENGTH) {
         // Longer than Excel allows: not expanded into every cell that shares it (JSE-62).
-        this.unresolved(p, `: its master formula in cell ${master.ref} has ${master.formula.length} characters, more than Excel's limit of ${MAX_SHARED_FORMULA_LENGTH}`);
+        this.unresolved(p, `: its master formula in cell ${master.ref || `${colLetters(master.col + 1)}${master.row + 1}`} has ${master.length} characters, more than Excel's limit of ${MAX_SHARED_FORMULA_LENGTH}`);
         return undefined;
       }
       const dRow = master ? p.row - master.row : 0;
@@ -848,6 +870,12 @@ export class SheetParser implements XmlHandler {
       // Each shifted copy is cell text: one longer than maxCellTextLength is not built, and the
       // cell keeps its cached value, as for an over-long master (the read goes on, as in 2.3.0).
       const max = this.ctx.limits.maxCellTextLength;
+      if (master.fits !== undefined) {
+        // A lean master (keepCells false): the length range already decided it for every offset.
+        if (master.fits) return { text: "" };
+        this.unresolved(p, `: shifted, it would have more than maxCellTextLength (${max}) characters`);
+        return undefined;
+      }
       const text = shiftCompiled(compiled, dRow, dCol, max);
       if (typeof text === "number") {
         this.unresolved(p, `: shifted, it would have ${text} characters, more than maxCellTextLength (${max})`);
@@ -859,6 +887,27 @@ export class SheetParser implements XmlHandler {
     if (p.f === "") return undefined;
     if (p.fType === "array" && p.fRef) return { text: p.f, arrayRef: cleanRange(p.fRef) };
     return { text: p.f };
+  }
+
+  /**
+   * keepCells false (JSE-71): a master without its text, so that a sheet of
+   * many long masters does not hold them all. Kept: the length, the position
+   * and the relative bounds (canShift); and whether a copy fits
+   * maxCellTextLength, from the range of lengths a copy can have. Only when
+   * the limit falls inside that range is the text kept, to decide per copy.
+   */
+  private leanMaster(p: PendingCell): SharedMaster {
+    const f = p.f!;
+    // The ref is only for a warning message; a lean master rebuilds it from row and col (masterRef).
+    const base = { length: f.length, row: p.row, col: p.col, ref: "" };
+    // Longer than Excel allows: never expanded, whatever is kept (formula()).
+    if (f.length > MAX_SHARED_FORMULA_LENGTH) return { ...base, formula: "", compiled: undefined, fits: false };
+    const full = compileFormula(f);
+    const [min, max] = shiftedLengthRange(full);
+    const limit = this.ctx.limits.maxCellTextLength;
+    if (min <= limit && max > limit) return { ...base, formula: f, compiled: full, fits: undefined };
+    const bounds: CompiledFormula = { source: "", segs: NONE, slots: NO_SLOTS, uniq: NO_REFS, literalLength: 0, rowMin: full.rowMin, rowMax: full.rowMax, colMin: full.colMin, colMax: full.colMax };
+    return { ...base, formula: "", compiled: bounds, fits: max <= limit };
   }
 
   private unresolved(p: PendingCell, why: string): void {

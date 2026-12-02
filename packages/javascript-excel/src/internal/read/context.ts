@@ -63,6 +63,8 @@ export class ReadContext {
   private readonly onProgress: ((p: ProgressInfo) => void) | undefined;
   /** Sees every warning before the cap applies (inspect collects UNSUPPORTED_PART with it, JSE-71). */
   tap: ((w: ExcelWarning) => void) | undefined;
+  /** Sees the first inflated bytes of every part parsed as XML (inspect checks their encoding, JSE-71). */
+  sniff: ((part: string, first: Uint8Array) => void) | undefined;
   /** Returns to the event loop about every 16 ms between chunks, so a big read does not freeze the page (JSE-24). */
   private readonly pause = createYielder();
 
@@ -154,6 +156,7 @@ export class ReadContext {
       for await (const chunk of this.zip.stream(entry, this.signal)) {
         let bytes = chunk;
         if (!decoder) {
+          this.sniff?.(entry.name, chunk);
           decoder = newDecoder(chunk);
           bytes = stripBom(chunk);
         }
