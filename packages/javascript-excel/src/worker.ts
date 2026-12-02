@@ -61,7 +61,7 @@ export interface WorkerClient {
   write(wb: Workbook, options?: WriteOptions & TransferOption): Promise<Uint8Array>;
   read(input: BinaryInput, options?: ReadOptions & TransferOption): Promise<ReadResult>;
   toCsv(source: Sheet | CellInput[][], options?: CsvWriteOptions): Promise<string>;
-  parseCsv(input: string | BinaryInput, options?: (CsvParseOptions & Pick<CsvReadOptions, "encoding" | "signal">) & TransferOption): Promise<CsvParseResult>;
+  parseCsv(input: string | BinaryInput, options?: (CsvParseOptions & Pick<CsvReadOptions, "encoding" | "signal" | "rejectBinary" | "maxInputBytes">) & TransferOption): Promise<CsvParseResult>;
   /** Runs javascript-excel/import's `importDataset` in the worker (docs/api.md §5.6). */
   importDataset(input: string | BinaryInput, options?: ImportDatasetOptions & TransferOption): Promise<ImportDatasetResult>;
   /** Terminates the worker. Calls still in flight reject with an `AbortError`. */

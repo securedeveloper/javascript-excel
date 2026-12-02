@@ -10,9 +10,9 @@
  */
 
 import type { BinaryInput, BlobType } from "./binary";
-import { CsvError, EnvironmentError } from "./errors";
-import { decodeBytes } from "./internal/csv/decode";
-import { toBytes } from "./internal/input";
+import { CsvError, EnvironmentError, FormatError } from "./errors";
+import { byteOffsetOf, decodeAuto, decodeBytes, findBinary, type Decoded } from "./internal/csv/decode";
+import { checkBlobSize, inputTooLarge, toBytes } from "./internal/input";
 import { CsvParser, DEFAULT_MAX_CELL_TEXT_LENGTH, DEFAULT_MAX_COLUMNS, DEFAULT_MAX_FIELD_BYTES, MAX_WARNINGS, type ParseConfig } from "./internal/csv/parse";
 import { serialize, type WriteConfig } from "./internal/csv/write";
 import type { CellInput, CellValue, Sheet } from "./model";
@@ -92,12 +92,45 @@ export interface CsvParseOptions {
    * A positive number; default 1,000.
    */
   maxWarnings?: number | undefined;
+  /**
+   * Default true. false: every record is parsed and checked (limits, `mode`, warnings) but none
+   * is kept, and `rows` is `[]` (added in 2.5). For checking that a file is readable CSV without
+   * holding its rows: memory stays at the input and its decoded text, plus one record. `null` is
+   * the default.
+   */
+  keepRows?: boolean | undefined;
 }
 
 /** Options for `readCsv`. */
 export interface CsvReadOptions extends CsvParseOptions {
-  /** Used when the bytes have no BOM. Any label `TextDecoder` accepts. Default `'utf-8'`. */
-  encoding?: string | undefined;
+  /**
+   * Used when the bytes have no BOM. Any label `TextDecoder` accepts. Default `'utf-8'`.
+   * `'auto'` (added in 2.5): a UTF-8, UTF-16LE or UTF-16BE BOM still wins; otherwise strict
+   * UTF-8, then strict Windows-1252 (its five undefined bytes 0x81, 0x8D, 0x8F, 0x90, 0x9D are
+   * not text). Bytes that are neither, or not valid after their BOM, throw `FormatError`
+   * (`CSV_INVALID_ENCODING`) in both modes, instead of being replaced. UTF-16 without a BOM is
+   * not guessed. The result's `encoding` says which one was used. Windows-1252 input costs three
+   * linear passes over the bytes (failed UTF-8 decode, undefined-byte scan, decode).
+   */
+  encoding?: string | "auto" | undefined;
+  /**
+   * Default false. true: text containing a control character that text files do not contain
+   * throws `FormatError` (`CSV_BINARY_INPUT`) before any record is parsed, with
+   * `details: { offset, byteOffset?, codePoint, encoding? }`, never the content (added in 2.5).
+   * Refused: U+0000..U+0008, U+000E..U+001A, U+001C..U+001F and U+007F; allowed: TAB, LF,
+   * VT, FF, CR and ESC. U+0080..U+009F are refused only in text decoded as Windows-1252, where
+   * they come from its undefined bytes. Applies to strings too. `null` is the default. It only
+   * answers "does this decode to text?": HTML, script or polyglot content is text and passes.
+   */
+  rejectBinary?: boolean | undefined;
+  /**
+   * Largest binary input, in bytes (a BOM included); a bigger one throws `LimitError`
+   * (`LIMIT_EXCEEDED`, `details: { limit: 'maxInputBytes', value, max }`), as for `read`. A
+   * `Blob` is checked by its `size` before it is read. Does not apply to string input. Default
+   * unlimited; as for `read`, any value but `undefined` must be a positive number (`null` is a
+   * `TypeError`) (added in 2.5).
+   */
+  maxInputBytes?: number | undefined;
   /** Rejects with `signal.reason` when aborted. */
   signal?: AbortSignalLike | undefined;
 }
@@ -112,6 +145,12 @@ export interface CsvParseResult {
   newline: "\r\n" | "\n" | "\r";
   /** The input started with a BOM (removed from the data). */
   bom: boolean;
+  /**
+   * `readCsv` with bytes: the encoding the text was decoded with, by its WHATWG name
+   * (`'utf-8'`, `'utf-16le'`, `'utf-16be'`, `'windows-1252'`, …; `'latin1'` gives
+   * `'windows-1252'`). Absent for a string and for `parseCsv` (added in 2.5).
+   */
+  encoding?: string | undefined;
   /** `CSV_UNTERMINATED_QUOTE`, `CSV_STRAY_QUOTE`, `CSV_FIELD_COUNT`, `CSV_INVALID_ENCODING`, `CSV_ROWS_TRUNCATED`, then `WARNINGS_TRUNCATED` if the cap dropped any (see `maxWarnings`). */
   warnings: ExcelWarning[];
 }
@@ -160,6 +199,7 @@ function parseConfig(options: CsvParseOptions | undefined): ParseConfig {
     maxColumns: o.maxColumns === undefined ? DEFAULT_MAX_COLUMNS : o.maxColumns,
     dateZone: o.dateZone ?? "local",
     maxWarnings: o.maxWarnings === undefined ? MAX_WARNINGS : o.maxWarnings, // null is rejected, as read does
+    keepRows: o.keepRows ?? true,
   };
 }
 
@@ -170,13 +210,14 @@ function checkMode(options: CsvParseOptions | undefined): void {
   if (zone !== undefined && zone !== "local" && zone !== "utc") throw new TypeError(`dateZone must be 'local' or 'utc'`);
 }
 
-function result(p: CsvParser, bom: boolean, extra: ExcelWarning[]): CsvParseResult {
+function result(p: CsvParser, bom: boolean, extra: ExcelWarning[], encoding?: string): CsvParseResult {
   return {
     rows: p.rows,
     delimiter: p.delimiter,
     newline: p.newline ?? "\r\n",
     bom: bom || p.bom,
     warnings: extra.length ? [...extra, ...p.warnings] : p.warnings,
+    ...(encoding === undefined ? {} : { encoding }),
   };
 }
 
@@ -195,18 +236,27 @@ export function parseCsv(text: string, options?: CsvParseOptions): CsvParseResul
  */
 export async function readCsv(input: string | BinaryInput, options?: CsvReadOptions): Promise<CsvParseResult> {
   checkMode(options);
+  const rejectBinary = options?.rejectBinary ?? false;
+  if (typeof rejectBinary !== "boolean") throw new TypeError("rejectBinary must be a boolean");
+  // As limits.maxInputBytes for read: undefined is the default, anything else must be a positive number.
+  const maxInputBytes = options?.maxInputBytes === undefined ? Number.POSITIVE_INFINITY : options.maxInputBytes;
+  if (typeof maxInputBytes !== "number" || !(maxInputBytes > 0)) throw new TypeError("maxInputBytes must be a positive number");
+  const config = parseConfig(options);
   const signal = options?.signal;
   throwIfAborted(signal);
   let text: string;
   let bom = false;
+  let decoded: Decoded | undefined;
   const extra: ExcelWarning[] = [];
   if (typeof input === "string") {
     text = input;
   } else {
+    checkBlobSize(input, maxInputBytes); // a Blob is checked before it is read into memory
     const bytes = await toBytes(input, "readCsv", "a string, ");
+    if (bytes.length > maxInputBytes) throw inputTooLarge(bytes.length, maxInputBytes);
     throwIfAborted(signal);
     const label = options?.encoding ?? "utf-8";
-    const decoded = decodeBytes(bytes, label);
+    decoded = label === "auto" ? decodeAuto(bytes) : decodeBytes(bytes, label);
     text = decoded.text;
     bom = decoded.bom;
     if (decoded.invalid) {
@@ -217,7 +267,18 @@ export async function readCsv(input: string | BinaryInput, options?: CsvReadOpti
       extra.push({ code: "CSV_INVALID_ENCODING", message });
     }
   }
-  const p = new CsvParser(text, parseConfig(options));
+  if (rejectBinary) {
+    const c1 = decoded?.canonical === "windows-1252";
+    for (let from = 0; from < text.length; from += CHUNK_CHARS) {
+      const at = findBinary(text, from, from + CHUNK_CHARS, c1);
+      if (at >= 0) throw binaryInput(text, at, decoded);
+      if (from + CHUNK_CHARS < text.length) {
+        await yieldToEventLoop();
+        throwIfAborted(signal);
+      }
+    }
+  }
+  const p = new CsvParser(text, config);
   while (!p.done) {
     p.run(p.position + CHUNK_CHARS);
     if (!p.done) {
@@ -225,7 +286,16 @@ export async function readCsv(input: string | BinaryInput, options?: CsvReadOpti
       throwIfAborted(signal);
     }
   }
-  return result(p, bom, extra);
+  return result(p, bom, extra, decoded?.canonical);
+}
+
+function binaryInput(text: string, offset: number, decoded: Decoded | undefined): FormatError {
+  const codePoint = text.charCodeAt(offset);
+  const byteOffset = decoded === undefined ? undefined : byteOffsetOf(decoded, offset);
+  const hex = codePoint.toString(16).toUpperCase().padStart(4, "0");
+  return new FormatError("CSV_BINARY_INPUT", `The input is not text: control character U+${hex} at character ${offset}${byteOffset === undefined ? "" : ` (byte ${byteOffset})`}.`, {
+    details: { offset, ...(byteOffset === undefined ? {} : { byteOffset }), codePoint, ...(decoded === undefined ? {} : { encoding: decoded.canonical }) },
+  });
 }
 
 /** Serializes a sheet (A1 to its last used cell) or an array of rows to CSV text. */

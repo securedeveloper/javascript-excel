@@ -15,7 +15,7 @@ import type { ExcelWarning } from "../../warnings";
 import { DEFAULT_MAX_FIELD_BYTES } from "../csv/parse";
 import { excerpt } from "../excerpt";
 import { DEFAULT_LIMITS } from "../read/limits";
-import { toBytes } from "../input";
+import { checkBlobSize, toBytes } from "../input";
 import { checkMaxWarnings } from "../warning-cap";
 import { DEFAULT_MAX_SCAN, detectHeader, type ImportLocale } from "./header";
 import { applyMappingDetailed, mapColumns, mappingPlan, type ColumnMapping, type ImportedColumn, type ImportSchema } from "./mapping";
@@ -39,7 +39,10 @@ export interface ImportDatasetOptions {
   delimiter?: string | undefined;
   /** CSV: the delimiters `'auto'` chooses from, in order of preference (see `CsvParseOptions`). */
   delimiterCandidates?: readonly string[] | undefined;
-  encoding?: string | undefined;
+  /** CSV without a BOM: any `TextDecoder` label, or `'auto'` (UTF-8, then Windows-1252; see `CsvReadOptions`). Default `'utf-8'`. */
+  encoding?: string | "auto" | undefined;
+  /** CSV: refuse text with control characters text files do not contain (`CSV_BINARY_INPUT`; see `CsvReadOptions`). Default false. */
+  rejectBinary?: boolean | undefined;
   skipTotals?: "auto" | boolean | undefined;
   errorCells?: "null" | "keep" | undefined;
   dates?: "date" | "serial" | undefined;
@@ -56,7 +59,8 @@ export interface ImportDatasetOptions {
    */
   maxIssues?: number | undefined;
   /**
-   * Reader limits for xlsx. For a CSV file, `maxWarnings` caps its warnings,
+   * Reader limits for xlsx. For a CSV file, `maxInputBytes` (when given) limits its bytes,
+   * `maxWarnings` caps its warnings,
    * `maxCellTextLength` limits its fields (raising CSV's 1 MiB `maxFieldBytes` to match)
    * and `maxColumns` the fields of one record. For both formats, `maxCells` also bounds
    * the empty fields the dataset pads short rows with (since 2.4; docs/api.md §5.6).
@@ -207,6 +211,9 @@ export async function importDataset(input: string | BinaryInput, options: Import
   if (o.maxIssues !== Number.POSITIVE_INFINITY) checkCount("maxIssues", o.maxIssues, 1);
   const maxText = o.limits?.maxCellTextLength;
   if (maxText !== undefined && (typeof maxText !== "number" || !(maxText > 0))) throw new TypeError("limits.maxCellTextLength must be a positive number");
+  // JSE-73: maxInputBytes, when given, also limits CSV bytes; validated here for both formats, as read does.
+  const maxInputBytes = o.limits?.maxInputBytes;
+  if (maxInputBytes !== undefined && (typeof maxInputBytes !== "number" || !(maxInputBytes > 0))) throw new TypeError("limits.maxInputBytes must be a positive number");
   // JSE-68: maxColumns also limits CSV records (read checks it for xlsx).
   const maxColumns = o.limits?.maxColumns;
   if (maxColumns !== undefined && (typeof maxColumns !== "number" || !(maxColumns > 0))) throw new TypeError("limits.maxColumns must be a positive number");
@@ -236,6 +243,8 @@ export async function importDataset(input: string | BinaryInput, options: Import
   let format: ImportMeta["format"];
   if (typeof input === "string") format = "csv";
   else {
+    // A Blob over a given maxInputBytes is refused before it is read, whatever its format (JSE-73).
+    if (maxInputBytes !== undefined) checkBlobSize(input, maxInputBytes);
     bytes = await toBytes(input, "importDataset", "a string, ");
     if (o.format === "csv") format = "csv";
     else if (o.format === "xlsx") format = "xlsx";
@@ -261,6 +270,9 @@ export async function importDataset(input: string | BinaryInput, options: Import
       delimiter: o.delimiter ?? "auto",
       delimiterCandidates: o.delimiterCandidates,
       encoding: o.encoding,
+      rejectBinary: o.rejectBinary,
+      // Only when given: CSV has no input-size limit by default (the xlsx default is 256 MiB).
+      maxInputBytes,
       maxRows: cap,
       maxWarnings: o.limits?.maxWarnings,
       maxCellTextLength: maxText,
@@ -281,7 +293,7 @@ export async function importDataset(input: string | BinaryInput, options: Import
     sheet = { name: "CSV", rows: r.rows };
     meta.delimiter = r.delimiter;
     meta.bom = r.bom;
-    if (bytes) meta.encoding = bomEncoding(bytes) ?? (o.encoding ?? "utf-8").toLowerCase();
+    if (bytes) meta.encoding = o.encoding === "auto" ? r.encoding : (bomEncoding(bytes) ?? (o.encoding ?? "utf-8").toLowerCase());
   } else {
     const sheets = await readSheetNames(bytes!, { limits: o.limits, signal: o.signal });
     const want = o.sheet ?? "first-visible";
