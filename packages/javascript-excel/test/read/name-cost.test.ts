@@ -11,10 +11,13 @@ const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships
 const rels = (target: string) =>
   `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rS1" Type="${REL}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rX" Type="${REL}/image" Target="${target}"/></Relationships>`;
 
+/** Limits wide enough for the big inputs here (the defaults refuse a 96 MB relationships part). */
+const BIG = { maxEntryBytes: 256 * 1024 * 1024, maxRatio: 1e7 };
+
 async function timed(bytes: Uint8Array, signal?: AbortSignal): Promise<number> {
   const t0 = performance.now();
   try {
-    await read(bytes, { signal, limits: { maxEntryBytes: 64 * 1024 * 1024 } });
+    await read(bytes, { signal, limits: BIG });
   } catch (e) {
     if ((e as Error).message !== "stop") throw e;
   }
@@ -46,6 +49,32 @@ describe("cost of decoding part names", () => {
     const t = await best(hostile);
     expect(t).toBeLessThan(5 * base + 500);
   }, 60_000);
+
+  // Review 3: targets longer than any zip entry name (65,535 bytes) are never canonicalised.
+  const manyRels = (target: string, n: number) =>
+    `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rS1" Type="${REL}/worksheet" Target="worksheets/sheet1.xml"/>${Array.from({ length: n }, (_, i) => `<Relationship Id="r${i}" Type="${REL}/image" Target="${target}"/>`).join("")}</Relationships>`;
+
+  it("24 relationship targets of 4 MB of '%' cost about what plain ones do", async () => {
+    const hostile = await build({ sheets: [CELL], override: { "xl/_rels/workbook.xml.rels": manyRels("%".repeat(4_000_000), 24) } });
+    const plain = await build({ sheets: [CELL], override: { "xl/_rels/workbook.xml.rels": manyRels("a".repeat(4_000_000), 24) } });
+    const base = await best(plain);
+    const t = await best(hostile);
+    expect(t).toBeLessThan(3 * base + 500);
+    const r = await read(hostile, { limits: BIG });
+    expect(r.warnings.map((w) => w.partKind)).toContain("invalidPartName");
+  }, 120_000);
+
+  it("one 16 MB target of '%': about the plain cost, and an abort lands promptly", async () => {
+    const hostile = await build({ sheets: [CELL], override: { "xl/_rels/workbook.xml.rels": manyRels("%".repeat(16_000_000), 1) } });
+    const plain = await build({ sheets: [CELL], override: { "xl/_rels/workbook.xml.rels": manyRels("a".repeat(16_000_000), 1) } });
+    const base = await best(plain);
+    expect(await best(hostile)).toBeLessThan(3 * base + 500);
+    let start = 0;
+    const signal = { get aborted() { return performance.now() - start > 5; }, reason: new Error("stop") } as unknown as AbortSignal;
+    start = performance.now();
+    const t = await timed(hostile, signal);
+    expect(t).toBeLessThan(Math.max(100, base / 2));
+  }, 120_000);
 
   it("an abort is honoured promptly while the zip's part names are indexed", async () => {
     const parts = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`x${i}/${"%E4".repeat(20_000)}`, "x"]));

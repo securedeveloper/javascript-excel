@@ -7,7 +7,7 @@
 
 import { FormatError } from "../../errors";
 import type { ExcelPartKind } from "../../warnings";
-import { partKey, type Package, type Relationship } from "./opc";
+import { partKey, relsOwner, type Package, type Relationship } from "./opc";
 import { ABORT_EVERY } from "./sheet";
 
 /**
@@ -206,49 +206,82 @@ export async function scanPackageParts(pkg: Package): Promise<PackageScan> {
   const found: ScannedPart[] = [];
   const foundKeys = new Set<string>();
   const forbidden = new Set<string>(pkg.forbiddenNames);
-  /** partKey of the parts accounted for. */
+  /** partKey of the parts accounted for (reached from the package root). */
   const reached = new Set<string>([partKey("[Content_Types].xml")]);
-  const queue: string[] = [""];
-  const visit = (target: string): void => {
+  /** partKey of the parts whose relationships are queued: a part reached as a target is queued even if it was accounted for otherwise (a relationships part, [Content_Types].xml). */
+  const queued = new Set<string>([""]);
+  /** Relationships parts parsed, by partKey. */
+  const parsed = new Set<string>();
+  // Sources to read, with whether what they reach counts as reached.
+  const queue: Array<{ source: string; counts: boolean }> = [{ source: "", counts: true }];
+  const visit = (target: string, counts: boolean): void => {
     const entry = pkg.part(target);
     if (!entry) return;
     const key = pkg.keyOf(entry);
-    if (reached.has(key)) return;
-    reached.add(key);
-    queue.push(entry.name);
+    if (counts) reached.add(key);
+    if (queued.has(key)) return;
+    queued.add(key);
+    queue.push({ source: entry.name, counts });
   };
-  for (let q = 0; q < queue.length; q++) {
-    const pause = ctx.step();
-    if (pause) await pause;
-    const source = queue[q]!;
-    let rels: Relationship[];
-    try {
-      rels = await pkg.rels(source, { peek: true });
-    } catch (err) {
-      if (err instanceof FormatError && err.code === "XML_MALFORMED") continue;
-      throw err;
+  const classify = (rel: Relationship, source: string, relsPart: string): void => {
+    const targets = rel.external || rel.tooLong || rel.target === "" ? [] : rel.altTarget === undefined ? [rel.target] : [rel.target, rel.altTarget];
+    for (const target of targets.length ? targets : [undefined]) {
+      const kind = partKindOf(rel, target === undefined ? [] : pkg.contentTypes(target));
+      if (!kind) continue;
+      const part = target ?? (rel.external ? source || relsPart : relsPart);
+      const key = `${kind}\u0000${partKey(part)}`;
+      if (foundKeys.has(key)) continue;
+      foundKeys.add(key);
+      found.push({ kind, part, source, external: rel.external });
     }
-    const relsPart = pkg.part(pkg.relsPartOf(source));
-    if (relsPart) reached.add(pkg.keyOf(relsPart));
-    for (let i = 0; i < rels.length; i++) {
-      if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
-      const rel = rels[i]!;
-      if (rel.forbidden && relsPart) forbidden.add(relsPart.name);
-      const targets = rel.external ? [] : rel.literalTarget === undefined ? [rel.target] : [rel.target, rel.literalTarget];
-      for (const target of rel.external ? [undefined] : targets) {
-        const kind = partKindOf(rel, target === undefined ? [] : pkg.contentTypes(target));
-        if (!kind) continue;
-        const part = target ?? (source || pkg.relsPartOf(source));
-        const key = `${kind}\u0000${partKey(part)}`;
-        if (foundKeys.has(key)) continue;
-        foundKeys.add(key);
-        found.push({ kind, part, source, external: rel.external });
+  };
+  const drain = async (): Promise<void> => {
+    for (let q = 0; q < queue.length; q++) {
+      const pause = ctx.step();
+      if (pause) await pause;
+      const { source, counts } = queue[q]!;
+      const relsEntry = pkg.part(pkg.relsPartOf(source));
+      if (!relsEntry) continue;
+      const relsKey = pkg.keyOf(relsEntry);
+      if (parsed.has(relsKey)) continue;
+      parsed.add(relsKey);
+      let rels: Relationship[];
+      try {
+        rels = await pkg.rels(source, { peek: true });
+      } catch (err) {
+        if (err instanceof FormatError && err.code === "XML_MALFORMED") continue;
+        throw err;
       }
-      for (const t of targets) visit(t);
+      if (counts) reached.add(relsKey);
+      const malformed = pkg.malformedRels.get(relsEntry.name) ?? [];
+      if (malformed.length) forbidden.add(relsEntry.name);
+      const all = malformed.length ? [...rels, ...malformed] : rels;
+      for (let i = 0; i < all.length; i++) {
+        if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
+        const rel = all[i]!;
+        if (rel.forbidden) forbidden.add(relsEntry.name);
+        classify(rel, source, relsEntry.name);
+        if (rel.external || rel.tooLong) continue;
+        visit(rel.target, counts);
+        if (rel.altTarget !== undefined) visit(rel.altTarget, counts);
+      }
     }
+    queue.length = 0;
+  };
+  await drain();
+  // Every relationships part is read as its owner's, even if nothing reaches the owner, so nothing
+  // listed in one escapes classification. What only these reach is not accounted for.
+  const entries = ctx.zip.entries;
+  for (let i = 0; i < entries.length; i++) {
+    if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
+    const e = entries[i]!;
+    if (e.name.endsWith("/") || parsed.has(pkg.keyOf(e))) continue;
+    const owner = relsOwner(e.name);
+    if (owner === undefined) continue;
+    queue.push({ source: owner, counts: false });
+    await drain();
   }
   const unreferenced: string[] = [];
-  const entries = ctx.zip.entries;
   for (let i = 0; i < entries.length; i++) {
     if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
     const e = entries[i]!;

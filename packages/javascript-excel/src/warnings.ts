@@ -41,8 +41,8 @@ export type ExcelWarningCode =
  * in camelCase for the document-property parts. The kinds the package scan
  * adds are named for what they are: `'activeX'` (ActiveX controls),
  * `'embeddedPackage'` (embedded files), `'customUI'` (ribbon customisation),
- * `'webExtension'` (Office web add-ins), `'invalidPartName'` (a part name or
- * relationship target OPC forbids) and `'unreferencedPart'` (a part no relationship reaches). Kinds may be added in a minor
+ * `'webExtension'` (Office web add-ins), `'invalidPartName'` (a part name,
+ * relationship target, Override PartName or relationship OPC forbids) and `'unreferencedPart'` (a part no relationship reaches). Kinds may be added in a minor
  * release, so a `switch` over it needs a `default` branch.
  */
 export type ExcelPartKind =

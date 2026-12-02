@@ -12,7 +12,8 @@ import { readImpl } from "../../src/internal/read/reader";
 import { scanPackageParts } from "../../src/internal/read/scan";
 import { openZip } from "../../src/internal/zip/read";
 import { importDataset } from "../../src/import";
-import { read, type ReadOptions } from "../../src/read";
+import { detectFormat, read, type ReadOptions } from "../../src/read";
+import { writeZip } from "../../src/internal/zip/write";
 import type { ExcelWarning } from "../../src/warnings";
 import { ALL } from "../conformance/corpus";
 import { build, type BuildOptions } from "./build";
@@ -315,6 +316,91 @@ describe("names OPC forbids (partKind 'invalidPartName')", () => {
     const r = await read(bytes);
     expect(r.workbook.sheets[0]!.rows[0]![0]!.value).toBe(1);
     expect(unsupported(r.warnings)).toEqual([["invalidPartName", "xl/_rels/workbook.xml.rels"]]);
+  });
+});
+
+describe("review 3: nothing listed in any relationships part escapes the scan", () => {
+  const OLE_AND_PKG = (prefix: string) => rels([["rO", "oleObject", `${prefix}embeddings/ole.bin`], ["rP", "package", `${prefix}embeddings/doc.docx`]]);
+  const BIN_OCTET = contentTypes({ bin: "application/octet-stream" });
+
+  it("a relationship to a relationships part: that part's own relationships are read, and the target is invalidPartName", async () => {
+    const r = await readOf({
+      sheets: [CELL],
+      sheetRels: { 0: [["rD", "drawing", "../_rels/workbook.xml.rels"], ["rX", "customXml", "../_rels/_rels/workbook.xml.rels.rels"], ["rI", "image", "../embeddings/ole.bin"]] },
+      parts: { "xl/_rels/_rels/workbook.xml.rels.rels": OLE_AND_PKG("../"), "xl/embeddings/ole.bin": "o", "xl/embeddings/doc.docx": "d" },
+      override: { "[Content_Types].xml": BIN_OCTET },
+    });
+    const kinds = unsupported(r.warnings).map((w) => w[0]);
+    expect(kinds).toEqual(expect.arrayContaining(["oleObject", "embeddedPackage", "invalidPartName"]));
+    expect(r.warnings.find((w) => w.partKind === "invalidPartName")!.parts).toEqual(["xl/worksheets/_rels/sheet1.xml.rels"]);
+  });
+
+  it("a relationship to [Content_Types].xml: its relationships part is read too", async () => {
+    const r = await readOf({
+      sheets: [CELL],
+      sheetRels: { 0: [["rD", "drawing", "/[Content_Types].xml"]] },
+      parts: { "_rels/[Content_Types].xml.rels": OLE_AND_PKG("/xl/"), "xl/embeddings/ole.bin": "o", "xl/embeddings/doc.docx": "d" },
+    });
+    expect(unsupported(r.warnings).map((w) => w[0])).toEqual(expect.arrayContaining(["oleObject", "embeddedPackage", "invalidPartName"]));
+  });
+
+  it("a relationships part whose owner nothing reaches is still classified; its targets stay unreferenced", async () => {
+    const r = await readOf({
+      sheets: [CELL],
+      parts: { "xl/ghost/_rels/ghost.xml.rels": OLE_AND_PKG("/xl/"), "xl/embeddings/ole.bin": "o", "xl/embeddings/doc.docx": "d" },
+    });
+    expect(unsupported(r.warnings).map((w) => w[0])).toEqual(["oleObject", "embeddedPackage", "unreferencedPart"]);
+    expect(r.warnings.at(-1)!.parts).toEqual(["xl/ghost/_rels/ghost.xml.rels", "xl/embeddings/ole.bin", "xl/embeddings/doc.docx"]);
+  });
+
+  it("a relationship without an Id is classified and reported; the model still ignores it", async () => {
+    const r = await readOf({
+      sheets: [CELL],
+      parts: { "xl/vbaProject.bin": "v" },
+      override: {
+        "xl/_rels/workbook.xml.rels": `<Relationships xmlns="${PKG_REL}"><Relationship Id="rS1" Type="${REL}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/><Relationship Id="rX" Type="${REL}/customXml" Target="vbaProject.bin"/></Relationships>`,
+      },
+    });
+    expect(unsupported(r.warnings)).toEqual([["vbaProject", "xl/vbaProject.bin"], ["invalidPartName", "xl/_rels/workbook.xml.rels"]]);
+    expect(r.workbook.sheets.map((s) => s.name)).toEqual(["Sheet1"]);
+  });
+
+  it("a relationship without a Target is classified by its type and reported", async () => {
+    const r = await readOf({ sheets: [CELL], sheetRels: { 0: [] }, override: { "xl/worksheets/_rels/sheet1.xml.rels": `<Relationships xmlns="${PKG_REL}"><Relationship Id="rO" Type="${REL}/oleObject"/></Relationships>` } });
+    expect(unsupported(r.warnings)).toEqual([["oleObject", "xl/worksheets/_rels/sheet1.xml.rels"], ["invalidPartName", "xl/worksheets/_rels/sheet1.xml.rels"]]);
+  });
+
+  it.each([["/xl/x/%2E%2E/o.bin"], ["/xl/x/../o.bin"]])("an Override PartName %s: invalidPartName, and its type applies under both readings", async (partName) => {
+    const r = await readOf({
+      sheets: [CELL],
+      sheetRels: { 0: [["rI", "image", "../o.bin"]] },
+      parts: { "xl/o.bin": "o" },
+      override: { "[Content_Types].xml": contentTypes({}, { [partName]: "application/vnd.openxmlformats-officedocument.oleObject" }) },
+    });
+    expect(unsupported(r.warnings)).toEqual([["image", "xl/o.bin"], ["oleObject", "xl/o.bin"], ["invalidPartName", "[Content_Types].xml"]]);
+  });
+
+  it("a target with a malformed escape is read as 2.4.0 read it (kept raw, not decoded)", async () => {
+    const name = "xl/%2f/%3%%\u00e9.xml";
+    const bytes = await build({
+      sheets: [CELL],
+      override: {
+        "xl/_rels/workbook.xml.rels": rels([["rS1", "worksheet", `/${JSON.parse(`"${name}"`)}`]]),
+        "xl/worksheets/sheet1.xml": null,
+        [JSON.parse(`"${name}"`)]: `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${CELL}</worksheet>`,
+      },
+    });
+    const r = await read(bytes);
+    expect(r.workbook.sheets[0]!.rows[0]![0]!.value).toBe(1);
+    expect(unsupported(r.warnings).map((w) => w[0])).toEqual(["invalidPartName"]);
+  });
+
+  it("detectFormat without package relationships: duplicate Overrides, the last wins (as 2.4.0)", async () => {
+    const bytes = await writeZip([
+      { name: "[Content_Types].xml", data: `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>` },
+      { name: "xl/workbook.xml", data: "<workbook/>" },
+    ]);
+    expect(await detectFormat(bytes)).toBe("xlsx");
   });
 });
 

@@ -28,18 +28,44 @@ export interface Relationship {
    * `.%2E`), or a segment other than `.` and `..` that ends in a dot.
    */
   forbidden?: boolean;
-  /** For a forbidden target, the part it names when escapes are taken literally, if that differs from `target`. */
-  literalTarget?: string;
+  /** For a forbidden target, the part it names under the other reading (see resolveTarget), if that differs from `target`. */
+  altTarget?: string;
+  /**
+   * The target is longer than any part name a zip entry can carry (TOO_LONG):
+   * it was not resolved, `target` is '' and matches no part.
+   */
+  tooLong?: boolean;
   external: boolean;
 }
+
+/**
+ * A zip entry name has at most 65,535 bytes, and each character of a target
+ * stands for at least a third of a byte once decoded (`%XX` is one byte), so a
+ * target or PartName longer than this cannot name any part. It is never
+ * canonicalised (that would cost time for nothing) and counts as forbidden.
+ */
+export const TOO_LONG: number = 3 * 65_535;
 
 export class Package {
   /** partKey(name) -> entry. */
   private readonly parts = new Map<string, ZipEntryInfo>();
   /** entry -> partKey(entry.name), computed once. */
   private readonly keys = new Map<ZipEntryInfo, string>();
-  /** Zip entries whose names OPC forbids (see `forbiddenName`), in zip order. */
+  /**
+   * Names OPC forbids, in the order found: zip entries (see `forbiddenName`),
+   * then `[Content_Types].xml` when one of its PartNames is forbidden.
+   */
   readonly forbiddenNames: string[] = [];
+  /**
+   * Relationships that are not well-formed, by relationships part (entry
+   * name): an element without `Id` (or with an empty one) or without
+   * `Target`. They are left out of `rels()`, so the model ignores them as
+   * 2.4.0 did, but the package scan classifies them. One without `Type` is
+   * listed with type '' (nothing to classify).
+   */
+  readonly malformedRels: Map<string, Relationship[]> = new Map();
+  /** 2.4.0's override table (raw lower-case PartName, last wins), for format detection only. */
+  private readonly legacyOverrides = new Map<string, string>();
   /** partKey(part name) -> content types, in the order [Content_Types].xml lists them. */
   private readonly overrides = new Map<string, string[]>();
   /** Extension (lower case) -> content types. */
@@ -78,6 +104,7 @@ export class Package {
   }
 
   part(name: string): ZipEntryInfo | undefined {
+    if (name.length > TOO_LONG) return undefined; // cannot name a part (TOO_LONG)
     return this.parts.get(partKey(name));
   }
 
@@ -88,6 +115,7 @@ export class Package {
   async loadContentTypes(): Promise<void> {
     const entry = this.part("[Content_Types].xml");
     if (!entry) return;
+    let badPartName = false;
     await this.ctx.parse(entry, {
       open: (name, a) => {
         if (name === "Default") {
@@ -97,12 +125,24 @@ export class Package {
         } else if (name === "Override") {
           const part = a.get("PartName");
           const type = a.get("ContentType");
-          if (part && type) push(this.overrides, partKey(part), type);
+          if (!part || !type) return;
+          this.legacyOverrides.set(stripSlash(part).toLowerCase(), type);
+          if (part.length > TOO_LONG) {
+            badPartName = true;
+            return;
+          }
+          if (forbiddenName(part, false)) badPartName = true;
+          // Under both readings, so a type given through a forbidden spelling still applies.
+          const key = partKey(part);
+          push(this.overrides, key, type);
+          const decoded = partKey(resolveTarget("", part));
+          if (decoded !== key) push(this.overrides, decoded, type);
         }
       },
       close: () => {},
       text: () => {},
     });
+    if (badPartName) this.forbiddenNames.push(entry.name);
   }
 
   /** The content type of a part: the last Override for an equivalent name, else the last Default for its extension (as 2.4.0). */
@@ -116,6 +156,7 @@ export class Package {
    * scan checks each, so a later passive entry cannot hide an active one.
    */
   contentTypes(name: string): string[] {
+    if (name.length > TOO_LONG) return [];
     const key = partKey(name);
     const o = this.overrides.get(key);
     if (o) return o;
@@ -124,9 +165,9 @@ export class Package {
     return (dot > slash ? this.defaults.get(key.slice(dot + 1)) : undefined) ?? [];
   }
 
-  /** Content types of all overrides (for format detection). */
+  /** Content types of the overrides for format detection: one per raw PartName, the last given, exactly as 2.4.0. */
   get overrideTypes(): string[] {
-    return [...this.overrides.values()].flat();
+    return [...this.legacyOverrides.values()];
   }
 
   /** The relationships part of `source` ('' for the package), whether or not it exists. */
@@ -170,27 +211,68 @@ export class Package {
     const slash = src.lastIndexOf("/");
     const dir = slash === -1 ? "" : src.slice(0, slash + 1);
     const out: Relationship[] = [];
+    const malformed: Relationship[] = [];
     await this.ctx.parse(entry, {
       open: (name, a: XmlAttrs) => {
         if (name !== "Relationship") return;
         const id = a.get("Id");
-        const type = a.get("Type");
+        const type = a.get("Type") ?? "";
         const target = a.get("Target");
-        if (!id || !type || target === undefined) return;
         const external = (a.get("TargetMode") ?? "").toLowerCase() === "external";
-        const rel: Relationship = { id, type, kind: type.slice(type.lastIndexOf("/") + 1), target: external ? target : resolveTarget(dir, target), external };
-        if (!external && forbiddenName(stripFragment(target), true)) {
-          rel.forbidden = true;
-          const literal = resolveTargetLiteral(dir, target);
-          if (partKey(literal) !== partKey(rel.target)) rel.literalTarget = literal;
+        const rel: Relationship = { id: id ?? "", type, kind: type.slice(type.lastIndexOf("/") + 1), target: "", external };
+        if (target === undefined) {
+          malformed.push(rel); // classified by its type alone
+          return;
         }
-        out.push(rel);
+        if (external) rel.target = target;
+        else if (target.trim().length > TOO_LONG) {
+          rel.tooLong = true;
+          rel.forbidden = true;
+        } else {
+          const readings = resolveReadings(dir, target);
+          rel.target = readings.target;
+          const key = partKey(rel.target);
+          if (forbiddenName(stripFragment(target), true) || isPackageMetadata(key)) rel.forbidden = true;
+          if (readings.alt !== undefined) {
+            const altKey = partKey(readings.alt);
+            if (altKey !== key) {
+              rel.altTarget = readings.alt;
+              if (isPackageMetadata(altKey)) rel.forbidden = true;
+            }
+          }
+        }
+        if (!id || !type) malformed.push(rel);
+        else out.push(rel);
       },
       close: () => {},
       text: () => {},
     });
+    if (malformed.length) this.malformedRels.set(entry.name, malformed);
     return out;
   }
+}
+
+/**
+ * A relationships part (`…/_rels/<name>.rels`) or `[Content_Types].xml`, by
+ * part key: package metadata that OPC forbids as a relationship target.
+ */
+export function isPackageMetadata(key: string): boolean {
+  if (key === "[content_types].xml") return true;
+  if (!key.endsWith(".rels")) return false;
+  const slash = key.lastIndexOf("/");
+  const parent = key.slice(0, slash === -1 ? 0 : slash);
+  return parent === "_rels" || parent.endsWith("/_rels");
+}
+
+/** The owner of a relationships part (`a/_rels/b.xml.rels` -> `a/b.xml`, `_rels/.rels` -> ''), or undefined if `name` is not one. */
+export function relsOwner(name: string): string | undefined {
+  const slash = name.lastIndexOf("/");
+  const file = name.slice(slash + 1);
+  if (slash === -1 || !/\.rels$/i.test(file)) return undefined;
+  const parent = name.slice(0, slash);
+  const parentSlash = parent.lastIndexOf("/");
+  if (parent.slice(parentSlash + 1).toLowerCase() !== "_rels") return undefined;
+  return parent.slice(0, parentSlash + 1) + file.slice(0, -5);
 }
 
 function stripSlash(name: string): string {
@@ -286,16 +368,10 @@ export function canonicalPartName(name: string): string {
     }
     if (b === 0x25 || b === 0x2f || b === 0x5c || b >= 0x80) {
       // Kept encoded unless it starts a valid UTF-8 sequence.
-      const len = b >= 0xc2 && b <= 0xdf ? 2 : b >= 0xe0 && b <= 0xef ? 3 : b >= 0xf0 && b <= 0xf4 ? 4 : 0;
-      let cp = len === 2 ? b & 0x1f : len === 3 ? b & 0x0f : b & 0x07;
-      let ok = len > 0;
-      for (let k = 1; ok && k < len; k++) {
-        const cb = hexByte(name, i + 3 * k);
-        if (cb < 0 || (cb & 0xc0) !== 0x80) ok = false;
-        else if (k === 1 && ((b === 0xe0 && cb < 0xa0) || (b === 0xed && cb > 0x9f) || (b === 0xf0 && cb < 0x90) || (b === 0xf4 && cb > 0x8f))) ok = false;
-        else cp = (cp << 6) | (cb & 0x3f);
-      }
-      if (ok) {
+      const len = b >= 0x80 ? utf8Length(name, i, b) : 0;
+      if (len) {
+        let cp = len === 2 ? b & 0x1f : len === 3 ? b & 0x0f : b & 0x07;
+        for (let k = 1; k < len; k++) cp = (cp << 6) | (hexByte(name, i + 3 * k) & 0x3f);
         emit(i, String.fromCodePoint(cp), i + 3 * len);
         i += 3 * len;
       } else {
@@ -312,6 +388,21 @@ export function canonicalPartName(name: string): string {
 }
 
 const HEX: readonly string[] = Array.from({ length: 256 }, (_, b) => `%${b.toString(16).toUpperCase().padStart(2, "0")}`);
+
+/**
+ * The length in bytes of the valid UTF-8 sequence whose lead byte `b` is the
+ * escape at `i` (its continuation bytes are the escapes that follow), or 0.
+ * Rejects overlong forms, surrogates and code points above U+10FFFF.
+ */
+function utf8Length(name: string, i: number, b: number): number {
+  const len = b >= 0xc2 && b <= 0xdf ? 2 : b >= 0xe0 && b <= 0xef ? 3 : b >= 0xf0 && b <= 0xf4 ? 4 : 0;
+  for (let k = 1; k < len; k++) {
+    const cb = hexByte(name, i + 3 * k);
+    if (cb < 0 || (cb & 0xc0) !== 0x80) return 0;
+    if (k === 1 && ((b === 0xe0 && cb < 0xa0) || (b === 0xed && cb > 0x9f) || (b === 0xf0 && cb < 0x90) || (b === 0xf4 && cb > 0x8f))) return 0;
+  }
+  return len;
+}
 
 /** The byte of the escape `%XX` at `i`, or -1. */
 function hexByte(s: string, i: number): number {
@@ -340,6 +431,51 @@ export function partKey(name: string): string {
  * OPC allows this is the only reading; for others, see resolveTargetLiteral.
  */
 export function resolveTarget(baseDir: string, target: string): string {
+  return resolveReadings(baseDir, target).target;
+}
+
+/**
+ * Both readings of a relationship target. `target` is the one `read` uses,
+ * as 2.4.0 resolved it: decoded (resolveTargetDecoded), or, when the target
+ * has an escape that is not valid UTF-8 or a `%` that starts no escape (2.4.0's
+ * decodeURIComponent threw and the target was kept raw), literal
+ * (resolveTargetLiteral). `alt` is the other reading, when the target has
+ * an escape that can change its structure (`%2F`, `%5C`, `%2E`).
+ */
+export function resolveReadings(baseDir: string, target: string): { target: string; alt?: string } {
+  const t = stripFragment(target);
+  const structural = /%(2f|5c|2e)/i.test(t);
+  if (malformedEscapes(t)) {
+    const literal = resolveTargetLiteral(baseDir, t);
+    return structural ? { target: literal, alt: resolveTargetDecoded(baseDir, t) } : { target: literal };
+  }
+  const decoded = resolveTargetDecoded(baseDir, t);
+  return structural ? { target: decoded, alt: resolveTargetLiteral(baseDir, t) } : { target: decoded };
+}
+
+/** True when decodeURIComponent would throw: a `%` that starts no escape, or escapes that are not valid UTF-8. Linear. */
+export function malformedEscapes(name: string): boolean {
+  let i = name.indexOf("%");
+  while (i !== -1) {
+    const b = hexByte(name, i);
+    if (b < 0) return true;
+    if (b < 0x80) i += 3;
+    else {
+      const len = utf8Length(name, i, b);
+      if (!len) return true;
+      i += 3 * len;
+    }
+    i = name.indexOf("%", i);
+  }
+  return false;
+}
+
+/**
+ * The decoder's reading: `/`, `\`, `%2F` and `%5C` separate segments, and a
+ * segment that is `.` or `..` once `%2E` is decoded is a dot segment. Each
+ * other segment is put in canonical form once.
+ */
+export function resolveTargetDecoded(baseDir: string, target: string): string {
   const t = stripFragment(target).replace(/%2f|%5c|\\/gi, "/");
   const segments = t.startsWith("/") ? [] : baseDir.split("/").filter((s) => s !== "");
   for (const seg of t.split("/")) {
