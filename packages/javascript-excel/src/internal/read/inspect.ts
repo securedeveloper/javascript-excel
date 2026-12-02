@@ -16,7 +16,7 @@
  *   bytes searched for `<!DOCTYPE`, whatever its name or content type.
  */
 
-import { FormatError } from "../../errors";
+import { FormatError, LimitError } from "../../errors";
 import type { InspectedSheet, InspectFormat, InspectOptions, InspectResult } from "../../read";
 import type { ExcelPartKind } from "../../warnings";
 import { excerpt } from "../excerpt";
@@ -65,16 +65,13 @@ function isXmlByName(pkg: Package, name: string): boolean {
   return /[+/]xml\s*(;|$)/.test(type) || type.endsWith("vmldrawing") || /\.(xml|rels|vml|svg)$/i.test(name);
 }
 
-/** Bytes looked at for the encoding: the byte order mark and the XML declaration. */
-const HEAD = 1024;
-
 /**
- * The encoding of an XML part's first bytes when OPC does not allow it
- * (ECMA-376 Part 2: UTF-8 or UTF-16), else undefined: UTF-32 (with or
- * without a byte order mark), UTF-7, EBCDIC, or a declaration naming any
- * other encoding.
+ * The encoding a part's first four bytes show when OPC does not allow it
+ * (ECMA-376 Part 2: UTF-8 or UTF-16), else undefined: a UTF-32 or UCS-4 byte
+ * order mark or `<`, the EBCDIC bytes of `<?xml`, the UTF-7 signature
+ * (`+/v`) or a UTF-7 `<` (`+ADw`).
  */
-export function forbiddenEncoding(b: Uint8Array): string | undefined {
+export function signatureEncoding(b: Uint8Array): string | undefined {
   const [b0, b1, b2, b3] = [b[0], b[1], b[2], b[3]];
   if (b0 === 0x00 && b1 === 0x00 && b2 === 0xfe && b3 === 0xff) return "UTF-32BE";
   if (b0 === 0xff && b1 === 0xfe && b2 === 0x00 && b3 === 0x00) return "UTF-32LE";
@@ -83,15 +80,26 @@ export function forbiddenEncoding(b: Uint8Array): string | undefined {
   if ((b0 === 0x00 && b1 === 0x00 && b2 === 0x3c && b3 === 0x00) || (b0 === 0x00 && b1 === 0x3c && b2 === 0x00 && b3 === 0x00)) return "UCS-4";
   if (b0 === 0x4c && b1 === 0x6f && b2 === 0xa7 && b3 === 0x94) return "EBCDIC";
   if (b0 === 0x2b && b1 === 0x2f && b2 === 0x76) return "UTF-7";
-  const text = newDecoder(b).decode(b.subarray(0, HEAD));
-  if (/^﻿?\s*\+AD[wx]/.test(text)) return "UTF-7";
-  const decl = /^﻿?\s*<\?xml\s[^>]*?\bencoding\s*=\s*(["'])([^"']*)\1/.exec(text);
-  if (decl && !/^utf-?(8|16(le|be)?)$/i.test(decl[2]!.trim())) return decl[2]!.trim();
+  if (b0 === 0x2b && b1 === 0x41 && b2 === 0x44 && (b3 === 0x77 || b3 === 0x78)) return "UTF-7";
   return undefined;
 }
 
+/** The encoding a whole XML declaration names when it is not UTF-8 or UTF-16, cleaned for `details`; else undefined. */
+export function declaredEncoding(declaration: string): string | undefined {
+  const m = /\bencoding\s*=\s*(["'])([^"']*)\1/.exec(declaration);
+  if (!m) return undefined;
+  const name = m[2]!.trim();
+  return /^utf-?(8|16(le|be)?)$/i.test(name) ? undefined : printable(name);
+}
+
+/** File text for `details`: printable ASCII only, at most 40 characters. */
+function printable(s: string): string {
+  const clean = s.replace(/[^\x20-\x7e]/g, "?");
+  return clean.length > 40 ? `${clean.slice(0, 37)}...` : clean;
+}
+
 function encodingError(part: string, encoding: string): FormatError {
-  return new FormatError("XML_MALFORMED", `${excerpt(part)}: the part is encoded in ${excerpt(encoding)}; XML parts must be UTF-8 or UTF-16.`, {
+  return new FormatError("XML_MALFORMED", `${excerpt(part)}: the part is encoded in ${encoding}; XML parts must be UTF-8 or UTF-16.`, {
     details: { part, encoding },
   });
 }
@@ -101,23 +109,30 @@ function doctype(): FormatError {
 }
 
 export async function inspectImpl(bytes: Uint8Array, options?: InspectOptions): Promise<InspectResult> {
+  // Parts read parses: their encoding is refused only once the read has succeeded, so read's own errors come first.
   let badEncoding: { part: string; encoding: string } | undefined;
+  const note = (part: string, encoding: string | undefined): void => {
+    if (encoding !== undefined && !badEncoding) badEncoding = { part, encoding };
+  };
+  const xmlTargets = new Set<string>();
+  const relsDone = new Set<string>();
   const sink: InspectSink = {
     unsupported: [],
     broken: new Set(),
     sharedStrings: 0,
     sheets: [],
-    // Parts read parses: their encoding is refused only once the read has succeeded, so read's own errors come first.
-    sniff: (part, first) => {
-      if (badEncoding) return;
-      const encoding = forbiddenEncoding(first);
-      if (encoding !== undefined) badEncoding = { part, encoding };
+    sniff: (part, first) => note(part, signatureEncoding(first)),
+    declared: (part, declaration) => note(part, declaredEncoding(declaration)),
+    // Relationship parts read parses are used as they are, not parsed (and counted toward maxTotalBytes) again.
+    relsParsed: (part, rels) => {
+      relsDone.add(part);
+      for (const r of rels) if (!r.external && !BINARY_KINDS.has(r.kind)) xmlTargets.add(r.target.toLowerCase());
     },
   };
   const { workbook } = await readImpl(bytes, { limits: options?.limits, signal: options?.signal }, { inspect: sink });
   const ctx = sink.ctx!;
   const pkg = sink.pkg!;
-  const xmlTargets = await relationshipTargets(ctx, pkg, sink);
+  await relationshipTargets(ctx, pkg, sink, relsDone);
   if (badEncoding) throw encodingError(badEncoding.part, badEncoding.encoding);
   for (const entry of ctx.zip.entries) {
     if (ctx.consumed.has(entry.name) && !sink.broken.has(entry.name)) continue;
@@ -153,16 +168,15 @@ export async function inspectImpl(bytes: Uint8Array, options?: InspectOptions): 
  * does not need and that is not well-formed is left to the byte search (as a
  * broken part), not refused, as read would not refuse it.
  */
-async function relationshipTargets(ctx: ReadContext, pkg: Package, sink: InspectSink): Promise<Set<string>> {
-  const out = new Set<string>();
+async function relationshipTargets(ctx: ReadContext, pkg: Package, sink: InspectSink, done: ReadonlySet<string>): Promise<void> {
   for (const name of pkg.partNames) {
     const m = /^(.*?)_rels\/([^/]+)\.rels$/i.exec(name);
-    if (!m) continue;
+    if (!m || done.has(name)) continue;
     const pause = ctx.step();
     if (pause) await pause;
-    let rels;
     try {
-      rels = await pkg.rels(`${m[1]}${m[2]}`);
+      // Its relationships reach the targets through sink.relsParsed.
+      await pkg.rels(`${m[1]}${m[2]}`);
     } catch (err) {
       if (err instanceof FormatError && err.code === "XML_MALFORMED") {
         sink.broken.add(name);
@@ -170,9 +184,7 @@ async function relationshipTargets(ctx: ReadContext, pkg: Package, sink: Inspect
       }
       throw err;
     }
-    for (const r of rels) if (!r.external && !BINARY_KINDS.has(r.kind)) out.add(r.target.toLowerCase());
   }
-  return out;
 }
 
 /**
@@ -184,19 +196,12 @@ async function relationshipTargets(ctx: ReadContext, pkg: Package, sink: Inspect
  */
 async function scanPart(ctx: ReadContext, entry: ZipEntryInfo, xml: boolean): Promise<void> {
   let tail = "";
-  let head: Uint8Array | undefined = xml ? new Uint8Array(0) : undefined;
+  const decl = xml ? new DeclarationReader(ctx.limits.maxXmlTokenLength) : undefined;
   try {
     for await (const chunk of ctx.zip.stream(entry, ctx.signal)) {
-      if (head) {
-        // The encoding is decided on the first bytes, before they are searched.
-        const more = new Uint8Array(Math.min(HEAD, head.length + chunk.length));
-        more.set(head);
-        more.set(chunk.subarray(0, more.length - head.length), head.length);
-        head = more;
-        const encoding = forbiddenEncoding(head);
-        if (encoding !== undefined) throw encodingError(entry.name, encoding);
-        if (head.length >= HEAD) head = undefined;
-      }
+      // The encoding is decided on the first bytes and the whole declaration, before they are searched.
+      const encoding = decl?.feed(chunk);
+      if (encoding !== undefined) throw encodingError(entry.name, encoding);
       for (let at = 0; at < chunk.length; ) {
         const piece = chunk.subarray(at, at + PARSE_SLICE);
         at += piece.length;
@@ -211,7 +216,98 @@ async function scanPart(ctx: ReadContext, entry: ZipEntryInfo, xml: boolean): Pr
       const pause = ctx.step();
       if (pause) await pause;
     }
+    const encoding = decl?.end();
+    if (encoding !== undefined) throw encodingError(entry.name, encoding);
   } catch (err) {
     throw withPart(err, entry.name);
+  }
+}
+
+/**
+ * Reads the start of a part that read does not parse, however it is chunked:
+ * its first four bytes (signatureEncoding), then, decoded as UTF-8 or UTF-16
+ * by its byte order mark as read decodes, its XML declaration up to `?>`,
+ * bounded like any token by maxXmlTokenLength. `feed` and `end` return a
+ * forbidden encoding once one is known. Linear: each chunk is decoded and
+ * searched once.
+ */
+class DeclarationReader {
+  private pending: Uint8Array[] = [];
+  private pendingLength = 0;
+  private decoder: ReturnType<typeof newDecoder> | undefined;
+  private text = "";
+  private searched = 0;
+  private done = false;
+
+  constructor(private readonly maxToken: number) {}
+
+  feed(chunk: Uint8Array): string | undefined {
+    if (this.done) return undefined;
+    if (!this.decoder) {
+      this.pending.push(chunk);
+      this.pendingLength += chunk.length;
+      if (this.pendingLength < 4) return undefined;
+      return this.start();
+    }
+    return this.more(this.decoder.decode(chunk, { stream: true }));
+  }
+
+  end(): string | undefined {
+    if (this.done) return undefined;
+    if (!this.decoder) {
+      const found = this.start();
+      if (found !== undefined || this.done) return found;
+    }
+    return this.more(this.decoder!.decode(), true);
+  }
+
+  private start(): string | undefined {
+    const head = new Uint8Array(this.pendingLength);
+    let at = 0;
+    for (const p of this.pending) {
+      head.set(p, at);
+      at += p.length;
+    }
+    this.pending = [];
+    const sig = signatureEncoding(head);
+    if (sig !== undefined) {
+      this.done = true;
+      return sig;
+    }
+    this.decoder = newDecoder(head);
+    return this.more(this.decoder.decode(head, { stream: true }));
+  }
+
+  private more(text: string, final = false): string | undefined {
+    this.text += text;
+    const t = this.text;
+    // Before the declaration: a byte order mark (dropped by the decoder) and nothing else; leading space is let through.
+    const lead = t.length - t.trimStart().length;
+    const rest = t.slice(lead, lead + 6);
+    // Too short to tell yet: what has come is the start of "<?xml" (the sixth character, a space or "?", decides).
+    if (rest.length < 6 && !final && "<?xml".startsWith(rest.toLowerCase())) return this.bound();
+    if (!/^<\?xml(?![^\s?])/i.test(rest)) {
+      this.done = true;
+      return undefined;
+    }
+    const close = t.indexOf("?>", Math.max(lead, this.searched - 1));
+    if (close === -1) {
+      this.searched = t.length;
+      if (final) this.done = true;
+      return final ? undefined : this.bound();
+    }
+    this.done = true;
+    if (close + 2 - lead > this.maxToken) this.bound(true);
+    return declaredEncoding(t.slice(lead, close + 2));
+  }
+
+  /** A declaration (with the space before it) longer than maxXmlTokenLength is refused, as the tokenizer refuses a token. */
+  private bound(over = false): undefined {
+    if (over || this.text.length > this.maxToken) {
+      throw new LimitError("LIMIT_EXCEEDED", `An XML tag, comment, CDATA section or processing instruction is longer than maxXmlTokenLength (${this.maxToken}).`, {
+        details: { limit: "maxXmlTokenLength", value: this.maxToken + 1, max: this.maxToken },
+      });
+    }
+    return undefined;
   }
 }

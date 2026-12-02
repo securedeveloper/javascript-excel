@@ -299,6 +299,68 @@ export function shiftedLengthRange(c: CompiledFormula): [number, number] {
   return [min, max];
 }
 
+/**
+ * What the exact length of every shifted copy of `c` depends on, without its
+ * text (JSE-71): the characters that never change (`fixed`: the literal text,
+ * `$` anchors, `:` and anchored parts) and, for each distinct relative part,
+ * whether it is a row, its value and how many times the copy holds it, as
+ * triples in `parts`. `shiftedLength` gives the same length as
+ * `shiftCompiled`, for any offset `canShift` allows.
+ */
+export function lengthParts(c: CompiledFormula): { fixed: number; parts: Int32Array } {
+  let fixed = c.literalLength;
+  const counts = new Map<number, number>(); // (value << 1 | isRow) -> count
+  const part = (anchor: string, v: number, isRow: boolean): void => {
+    if (anchor === "$") fixed += 1 + (isRow ? String(v).length : letters(v).length);
+    else {
+      const key = v * 2 + (isRow ? 1 : 0);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+  };
+  for (const u of c.slots) {
+    const r = c.uniq[u]!;
+    if (r.kind === COLS_REF) {
+      part(r.aAnchor, r.a, false);
+      part(r.bAnchor, r.b, false);
+      fixed += 1;
+    } else if (r.kind === ROWS_REF) {
+      part(r.aAnchor, r.a, true);
+      part(r.bAnchor, r.b, true);
+      fixed += 1;
+    } else {
+      part(r.aAnchor, r.a, false);
+      part(r.bAnchor, r.b, true);
+    }
+  }
+  const parts = new Int32Array(counts.size * 3);
+  let i = 0;
+  for (const [key, n] of counts) {
+    parts[i++] = key & 1;
+    parts[i++] = Math.floor(key / 2);
+    parts[i++] = n;
+  }
+  return { fixed, parts };
+}
+
+/** The length of a copy shifted by (dRow, dCol), from `lengthParts`; the offset must pass `canShift`. */
+export function shiftedLength(fixed: number, parts: Int32Array, dRow: number, dCol: number): number {
+  let n = fixed;
+  for (let i = 0; i < parts.length; i += 3) {
+    const v = parts[i + 1]! + (parts[i] ? dRow : dCol);
+    n += parts[i + 2]! * (parts[i] ? digitCount(v) : v <= 26 ? 1 : v <= 702 ? 2 : 3);
+  }
+  return n;
+}
+
+function digitCount(v: number): number {
+  let d = 1;
+  while (v >= 10) {
+    v = Math.floor(v / 10);
+    d++;
+  }
+  return d;
+}
+
 /** `formula` shifted by (dRow, dCol), or undefined when a reference would leave the sheet. */
 export function shiftFormula(formula: string, dRow: number, dCol: number): string | undefined {
   if (dRow === 0 && dCol === 0) return formula;

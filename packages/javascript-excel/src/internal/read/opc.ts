@@ -109,6 +109,7 @@ export class Package {
       close: () => {},
       text: () => {},
     });
+    this.ctx.relsParsed?.(entry.name, out);
     return out;
   }
 }

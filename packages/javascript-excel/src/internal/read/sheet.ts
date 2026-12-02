@@ -8,7 +8,7 @@
 import type { Cell, CellValue, ColumnProps, Hyperlink, PrintSetup, RichText, RowProps, Sheet, SheetView } from "../../model";
 import { LimitError } from "../../errors";
 import type { ReadContext } from "./context";
-import { canShift, colLetters, colNumber, compileFormula, MAX_SHARED_FORMULA_LENGTH, shiftCompiled, shiftedLengthRange, type CompiledFormula } from "./formula";
+import { canShift, colLetters, colNumber, compileFormula, lengthParts, MAX_SHARED_FORMULA_LENGTH, shiftCompiled, shiftedLength, shiftedLengthRange, type CompiledFormula } from "./formula";
 import { isDateFormat } from "../../numfmt";
 import type { Relationship } from "./opc";
 import { serialToDate } from "../../dates";
@@ -121,9 +121,11 @@ interface SharedMaster {
   /**
    * Lean masters only (keepCells false, JSE-71): whether every shifted copy
    * fits maxCellTextLength. Undefined for a kept master, and for a lean one
-   * whose copies may or may not fit (it keeps its text, as read does).
+   * whose copies may or may not fit: that one has `lengths` instead.
    */
   fits: boolean | undefined;
+  /** A lean master whose copies may or may not fit: what each copy's exact length depends on (formula.ts lengthParts). */
+  lengths?: { fixed: number; parts: Int32Array } | undefined;
 }
 
 interface RawHyperlink {
@@ -244,6 +246,8 @@ export class SheetParser implements XmlHandler {
   private readonly keep: boolean;
   /** Cells kept (or, without keepCells, that would have been), as maxCells counts them. */
   cellCount = 0;
+  /** Without keepCells: reference records kept for shared formulas on this sheet (leanMaster). */
+  private lengthRecords = 0;
   /** Without keepCells: the rows that had properties, one bit per row (for counting each once, as `rowProps` does). */
   private rowPropSeen: Uint8Array | undefined;
 
@@ -870,9 +874,10 @@ export class SheetParser implements XmlHandler {
       // Each shifted copy is cell text: one longer than maxCellTextLength is not built, and the
       // cell keeps its cached value, as for an over-long master (the read goes on, as in 2.3.0).
       const max = this.ctx.limits.maxCellTextLength;
-      if (master.fits !== undefined) {
-        // A lean master (keepCells false): the length range already decided it for every offset.
-        if (master.fits) return { text: "" };
+      if (master.fits !== undefined || master.lengths) {
+        // A lean master (keepCells false): decided by the length range, or per copy from its reference records.
+        const fits = master.lengths ? shiftedLength(master.lengths.fixed, master.lengths.parts, dRow, dCol) <= max : master.fits;
+        if (fits) return { text: "" };
         this.unresolved(p, `: shifted, it would have more than maxCellTextLength (${max}) characters`);
         return undefined;
       }
@@ -893,8 +898,11 @@ export class SheetParser implements XmlHandler {
    * keepCells false (JSE-71): a master without its text, so that a sheet of
    * many long masters does not hold them all. Kept: the length, the position
    * and the relative bounds (canShift); and whether a copy fits
-   * maxCellTextLength, from the range of lengths a copy can have. Only when
-   * the limit falls inside that range is the text kept, to decide per copy.
+   * maxCellTextLength, from the range of lengths a copy can have. When the
+   * limit falls inside that range, the records each copy's exact length
+   * depends on (one per distinct relative row or column) are kept instead,
+   * counted against maxItems together with what the read built besides cells
+   * (sharedFormulaReferences): so no formula text is held under any limit.
    */
   private leanMaster(p: PendingCell): SharedMaster {
     const f = p.f!;
@@ -905,8 +913,18 @@ export class SheetParser implements XmlHandler {
     const full = compileFormula(f);
     const [min, max] = shiftedLengthRange(full);
     const limit = this.ctx.limits.maxCellTextLength;
-    if (min <= limit && max > limit) return { ...base, formula: f, compiled: full, fits: undefined };
     const bounds: CompiledFormula = { source: "", segs: NONE, slots: NO_SLOTS, uniq: NO_REFS, literalLength: 0, rowMin: full.rowMin, rowMax: full.rowMax, colMin: full.colMin, colMax: full.colMax };
+    if (min <= limit && max > limit) {
+      const lengths = lengthParts(full);
+      this.lengthRecords += lengths.parts.length / 3;
+      const most = this.ctx.limits.maxItems;
+      if (this.ctx.items + this.lengthRecords > most) {
+        throw new LimitError("LIMIT_EXCEEDED", `Sheet "${excerpt(this.sheet.name)}": the shared formulas need more than maxItems (${most}) reference records, with the items the read built besides cells, to check their copies' length against maxCellTextLength.`, {
+          details: { limit: "maxItems", value: most + 1, max: most, part: this.part, ref: p.ref, sharedFormulaReferences: this.lengthRecords },
+        });
+      }
+      return { ...base, formula: "", compiled: bounds, fits: undefined, lengths };
+    }
     return { ...base, formula: "", compiled: bounds, fits: max <= limit };
   }
 
