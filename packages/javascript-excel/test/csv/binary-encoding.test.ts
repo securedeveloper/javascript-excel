@@ -119,8 +119,9 @@ describe("readCsv rejectBinary", () => {
     );
   });
 
-  it("is validated", async () => {
+  it("is validated; null is the default, as undefined", async () => {
     await expect(readCsv("a", { rejectBinary: "yes" as unknown as boolean })).rejects.toThrow(TypeError);
+    expect((await readCsv("a\u0000", { rejectBinary: null as unknown as boolean })).rows).toEqual([["a\u0000"]]);
   });
 });
 
@@ -234,12 +235,31 @@ describe("readCsv maxInputBytes", () => {
     expect((await readCsv("abcdef", { maxInputBytes: 1 })).rows).toEqual([["abcdef"]]);
   });
 
-  it("default unlimited; validated", async () => {
+  it("default unlimited; validated as the xlsx reader validates limits.maxInputBytes (null, 0 and negatives are TypeErrors)", async () => {
     expect((await readCsv(new Uint8Array(1000).fill(0x61))).rows[0]![0]).toHaveLength(1000);
-    for (const bad of [-1, Number.NaN, "10"]) {
+    expect((await readCsv(new Uint8Array(1000).fill(0x61), { maxInputBytes: undefined })).rows[0]![0]).toHaveLength(1000);
+    for (const bad of [null, 0, -1, Number.NaN, "10"]) {
       await expect(readCsv(enc("a"), { maxInputBytes: bad as number })).rejects.toThrow(TypeError);
     }
     expect((await readCsv(enc("a"), { maxInputBytes: Number.POSITIVE_INFINITY })).rows).toEqual([["a"]]);
+  });
+
+  it("importDataset checks a Blob's size against limits.maxInputBytes before reading it", async () => {
+    let read = false;
+    const blob = {
+      size: 100,
+      type: "text/csv",
+      name: "upload.csv",
+      arrayBuffer: () => {
+        read = true;
+        return Promise.resolve(new ArrayBuffer(100));
+      },
+    };
+    for (const format of ["csv", "xlsx", "auto"] as const) {
+      await expect(importDataset(blob as unknown as Blob, { format, limits: { maxInputBytes: 50 } })).rejects.toEqual(limit(100, 50));
+    }
+    expect(read).toBe(false);
+    await expect(importDataset("a\n1\n", { limits: { maxInputBytes: null as unknown as number } })).rejects.toThrow(TypeError);
   });
 
   it("importDataset applies limits.maxInputBytes to CSV bytes when given", async () => {
@@ -298,5 +318,6 @@ describe("readCsv keepRows: false (a check that keeps no rows)", () => {
 
   it("is validated", () => {
     expect(() => parseCsv("a", { keepRows: 0 as unknown as boolean })).toThrow(TypeError);
+    expect(parseCsv("a", { keepRows: null as unknown as boolean }).rows).toEqual([["a"]]);
   });
 });

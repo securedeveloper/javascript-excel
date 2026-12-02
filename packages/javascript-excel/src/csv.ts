@@ -10,9 +10,9 @@
  */
 
 import type { BinaryInput, BlobType } from "./binary";
-import { CsvError, EnvironmentError, FormatError, LimitError } from "./errors";
+import { CsvError, EnvironmentError, FormatError } from "./errors";
 import { byteOffsetOf, decodeAuto, decodeBytes, findBinary, type Decoded } from "./internal/csv/decode";
-import { toBytes } from "./internal/input";
+import { checkBlobSize, inputTooLarge, toBytes } from "./internal/input";
 import { CsvParser, DEFAULT_MAX_CELL_TEXT_LENGTH, DEFAULT_MAX_COLUMNS, DEFAULT_MAX_FIELD_BYTES, MAX_WARNINGS, type ParseConfig } from "./internal/csv/parse";
 import { serialize, type WriteConfig } from "./internal/csv/write";
 import type { CellInput, CellValue, Sheet } from "./model";
@@ -95,7 +95,8 @@ export interface CsvParseOptions {
   /**
    * Default true. false: every record is parsed and checked (limits, `mode`, warnings) but none
    * is kept, and `rows` is `[]` (added in 2.5). For checking that a file is readable CSV without
-   * holding its rows: memory stays at the input and its decoded text, plus one record.
+   * holding its rows: memory stays at the input and its decoded text, plus one record. `null` is
+   * the default.
    */
   keepRows?: boolean | undefined;
 }
@@ -108,7 +109,8 @@ export interface CsvReadOptions extends CsvParseOptions {
    * UTF-8, then strict Windows-1252 (its five undefined bytes 0x81, 0x8D, 0x8F, 0x90, 0x9D are
    * not text). Bytes that are neither, or not valid after their BOM, throw `FormatError`
    * (`CSV_INVALID_ENCODING`) in both modes, instead of being replaced. UTF-16 without a BOM is
-   * not guessed. The result's `encoding` says which one was used.
+   * not guessed. The result's `encoding` says which one was used. Windows-1252 input costs three
+   * linear passes over the bytes (failed UTF-8 decode, undefined-byte scan, decode).
    */
   encoding?: string | "auto" | undefined;
   /**
@@ -117,14 +119,16 @@ export interface CsvReadOptions extends CsvParseOptions {
    * `details: { offset, byteOffset?, codePoint, encoding? }`, never the content (added in 2.5).
    * Refused: U+0000..U+0008, U+000E..U+001A, U+001C..U+001F and U+007F; allowed: TAB, LF,
    * VT, FF, CR and ESC. U+0080..U+009F are refused only in text decoded as Windows-1252, where
-   * they come from its undefined bytes. Applies to strings too.
+   * they come from its undefined bytes. Applies to strings too. `null` is the default. It only
+   * answers "does this decode to text?": HTML, script or polyglot content is text and passes.
    */
   rejectBinary?: boolean | undefined;
   /**
    * Largest binary input, in bytes (a BOM included); a bigger one throws `LimitError`
    * (`LIMIT_EXCEEDED`, `details: { limit: 'maxInputBytes', value, max }`), as for `read`. A
-   * `Blob` is checked by its `size` before it is read. A string is not checked. A non-negative
-   * number; default unlimited (added in 2.5).
+   * `Blob` is checked by its `size` before it is read. Does not apply to string input. Default
+   * unlimited; as for `read`, any value but `undefined` must be a positive number (`null` is a
+   * `TypeError`) (added in 2.5).
    */
   maxInputBytes?: number | undefined;
   /** Rejects with `signal.reason` when aborted. */
@@ -234,8 +238,9 @@ export async function readCsv(input: string | BinaryInput, options?: CsvReadOpti
   checkMode(options);
   const rejectBinary = options?.rejectBinary ?? false;
   if (typeof rejectBinary !== "boolean") throw new TypeError("rejectBinary must be a boolean");
-  const maxInputBytes = options?.maxInputBytes ?? Number.POSITIVE_INFINITY;
-  if (typeof maxInputBytes !== "number" || !(maxInputBytes >= 0)) throw new TypeError("maxInputBytes must be a non-negative number");
+  // As limits.maxInputBytes for read: undefined is the default, anything else must be a positive number.
+  const maxInputBytes = options?.maxInputBytes === undefined ? Number.POSITIVE_INFINITY : options.maxInputBytes;
+  if (typeof maxInputBytes !== "number" || !(maxInputBytes > 0)) throw new TypeError("maxInputBytes must be a positive number");
   const config = parseConfig(options);
   const signal = options?.signal;
   throwIfAborted(signal);
@@ -246,9 +251,7 @@ export async function readCsv(input: string | BinaryInput, options?: CsvReadOpti
   if (typeof input === "string") {
     text = input;
   } else {
-    // A Blob is checked before it is read into memory.
-    const size = (input as { size?: unknown }).size;
-    if (!(input instanceof ArrayBuffer) && !ArrayBuffer.isView(input) && typeof size === "number" && size > maxInputBytes) throw inputTooLarge(size, maxInputBytes);
+    checkBlobSize(input, maxInputBytes); // a Blob is checked before it is read into memory
     const bytes = await toBytes(input, "readCsv", "a string, ");
     if (bytes.length > maxInputBytes) throw inputTooLarge(bytes.length, maxInputBytes);
     throwIfAborted(signal);
@@ -284,10 +287,6 @@ export async function readCsv(input: string | BinaryInput, options?: CsvReadOpti
     }
   }
   return result(p, bom, extra, decoded?.canonical);
-}
-
-function inputTooLarge(value: number, max: number): LimitError {
-  return new LimitError("LIMIT_EXCEEDED", `Input size exceeds the maxInputBytes limit (${max}).`, { details: { limit: "maxInputBytes", value, max } });
 }
 
 function binaryInput(text: string, offset: number, decoded: Decoded | undefined): FormatError {
