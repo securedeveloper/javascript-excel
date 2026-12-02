@@ -40,8 +40,8 @@ export type ExcelWarningCode =
  * OOXML relationship type (`.../relationships/worksheet` is `'worksheet'`),
  * in camelCase for the document-property parts. The kinds the package scan
  * adds are named for what they are: `'activeX'` (ActiveX controls),
- * `'embeddedPackage'` (embedded files), `'customUI'` (ribbon customisation)
- * and `'unreferencedPart'` (a part no relationship reaches). Kinds may be added in a minor
+ * `'embeddedPackage'` (embedded files), `'customUI'` (ribbon customisation),
+ * `'webExtension'` (Office web add-ins) and `'unreferencedPart'` (a part no relationship reaches). Kinds may be added in a minor
  * release, so a `switch` over it needs a `default` branch.
  */
 export type ExcelPartKind =
@@ -78,6 +78,7 @@ export type ExcelPartKind =
   | "activeX"
   | "embeddedPackage"
   | "customUI"
+  | "webExtension"
   | "unreferencedPart";
 
 /** What the warning cap left out; on `WARNINGS_TRUNCATED` only. */

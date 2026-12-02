@@ -163,6 +163,11 @@ describe("parts no relationship reaches (partKind 'unreferencedPart')", () => {
     expect(r.warnings[1]!.message).toMatch(/^The package contains 2 parts/);
   });
 
+  it.each([["[TRASH]/0000.dat"], ["%5Btrash%5D/0000.dat"], ["xl/[trash]/0000.dat"]])("only the exact [trash]/ folder at the root is exempt: %s is reported", async (name) => {
+    const r = await readOf({ sheets: [CELL], parts: { [name]: "x" } });
+    expect(unsupported(r.warnings)).toEqual([["unreferencedPart", name]]);
+  });
+
   it("Office's [trash] folder, relationships parts of reached parts and [Content_Types].xml are not reported", async () => {
     const r = await readOf({
       sheets: [CELL],
@@ -179,6 +184,127 @@ describe("parts no relationship reaches (partKind 'unreferencedPart')", () => {
       parts: { "xl/drawings/drawing1.xml": "<x/>" },
     });
     expect(unsupported(r.warnings)).toEqual([["drawing", "xl/Drawings/Drawing1.XML"]]);
+  });
+});
+
+describe("part names: percent-encoding and equivalence (OPC)", () => {
+  /** A sheet with a drawing whose relationships point at `targets` (relative to xl/drawings/). */
+  const withDrawing = (targets: string[], parts: Record<string, string | Uint8Array>): BuildOptions => ({
+    sheets: [CELL],
+    sheetRels: { 0: [["rD", "drawing", "../drawings/drawing1.xml"]] },
+    parts: {
+      "xl/drawings/drawing1.xml": "<x/>",
+      "xl/drawings/_rels/drawing1.xml.rels": rels(targets.map((t, i) => [`r${i}`, "image", t])),
+      ...parts,
+    },
+  });
+
+  it.each([
+    ["a percent-encoded space in both", "../media/image%201.png", "xl/media/image%201.png"],
+    ["encoded UTF-8 in both", "../media/%C3%A4.png", "xl/media/%C3%A4.png"],
+    ["encoded UTF-8 in the zip, the character in the target", "../media/\u00e4.png", "xl/media/%C3%A4.png"],
+    ["encoded in the target, raw in the zip (as 2.4.0)", "../media/image%201.png", "xl/media/image 1.png"],
+    ["an encoded unreserved character", "../media/%41.png", "xl/media/a.png"],
+  ])("%s: the part is reached", async (_, target, entry) => {
+    const r = await readOf(withDrawing([JSON.parse(`"${target}"`) as string], { [entry]: "png" }));
+    expect(unsupported(r.warnings)).toEqual([["drawing", "xl/drawings/drawing1.xml"]]);
+  });
+
+  it.each([
+    ["%2E%2E is a name, not a parent folder", "%2E%2E/evil.bin", "xl/evil.bin"],
+    ["%2F is not a folder separator", "../media/a%2Fb.bin", "xl/media/a/b.bin"],
+    ["%5C is not a folder separator", "../media/a%5Cb.bin", "xl/media/a/b.bin"],
+    ["double encoding is decoded once", "../media/%2541.bin", "xl/media/A.bin"],
+  ])("%s: an encoded target does not reach another part", async (_, target, entry) => {
+    const r = await readOf(withDrawing([target], { [entry]: "x" }));
+    expect(unsupported(r.warnings)).toEqual([["drawing", "xl/drawings/drawing1.xml"], ["unreferencedPart", entry]]);
+  });
+
+  it("two entries with equivalent names do not count as one reached part: the later one is unreferenced", async () => {
+    const r = await readOf(withDrawing(["../media/a%20b.bin"], { "xl/media/a b.bin": "1", "xl/media/a%20b.bin": "2" }));
+    expect(unsupported(r.warnings)).toEqual([["drawing", "xl/drawings/drawing1.xml"], ["unreferencedPart", "xl/media/a%20b.bin"]]);
+  });
+});
+
+describe("Excel 4 macro sheets, case-insensitive types and content types", () => {
+  const MS = "http://schemas.microsoft.com/office/2006/relationships";
+  it.each([
+    ["xlMacrosheet", `${MS}/xlMacrosheet`],
+    ["xlIntlMacrosheet", `${MS}/xlIntlMacrosheet`],
+    ["ECMA macrosheet", `${REL}/macrosheet`],
+  ])("a %s relationship is a macro sheet: left out of sheets and reported", async (_, type) => {
+    const bytes = await build({
+      sheets: [CELL],
+      override: {
+        "xl/workbook.xml": `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${REL}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rS1"/><sheet name="Macro1" sheetId="2" r:id="rM"/></sheets></workbook>`,
+        "xl/_rels/workbook.xml.rels": rels([["rS1", "worksheet", "worksheets/sheet1.xml"], ["rM", type, "macrosheets/sheet1.xml"]]),
+      },
+      parts: { "xl/macrosheets/sheet1.xml": "<xm:macrosheet/>" },
+    });
+    const r = await read(bytes);
+    expect(r.workbook.sheets.map((s) => s.name)).toEqual(["Sheet1"]);
+    expect(unsupported(r.warnings)).toEqual([["macrosheet", "xl/macrosheets/sheet1.xml"]]);
+  });
+
+  it.each([
+    ["macrosheet", "application/vnd.ms-excel.macrosheet+xml", "macrosheet"],
+    ["international macro sheet", "application/vnd.ms-excel.intlmacrosheet+xml", "macrosheet"],
+    ["oleObject", "application/vnd.openxmlformats-officedocument.oleObject", "oleObject"],
+    ["vbaProject", "application/vnd.ms-office.vbaProject", "vbaProject"],
+    ["embedded .docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "embeddedPackage"],
+    ["embedded macro-enabled .xlsm", "application/vnd.ms-excel.sheet.macroEnabled.12", "embeddedPackage"],
+  ])("a %s content type behind a harmless relationship (image) is reported by the content type", async (_, contentType, kind) => {
+    const r = await readOf({
+      sheets: [CELL],
+      sheetRels: { 0: [["rI", "image", "../media/payload1.bin"]] },
+      parts: { "xl/media/payload1.bin": "x" },
+      override: { "[Content_Types].xml": contentTypes({}, { "/xl/media/payload1.bin": contentType }) },
+    });
+    expect(unsupported(r.warnings)).toEqual([["image", "xl/media/payload1.bin"], [kind, "xl/media/payload1.bin"]]);
+  });
+
+  it("relationship types are compared without regard to case", async () => {
+    const r = await readOf({
+      sheets: [CELL],
+      sheetRels: { 0: [["rO", "OLEOBJECT", "../embeddings/oleObject1.bin"], ["rC", "Control", "../activeX/activeX1.xml"]] },
+      parts: { "xl/embeddings/oleObject1.bin": "x", "xl/activeX/activeX1.xml": "<x/>" },
+    });
+    expect(unsupported(r.warnings)).toEqual([["oleObject", "xl/embeddings/oleObject1.bin"], ["activeX", "xl/activeX/activeX1.xml"]]);
+  });
+
+  it("Office web add-ins (task panes and web extensions): 'webExtension'", async () => {
+    const r = await readOf({
+      sheets: [CELL],
+      parts: {
+        "xl/webextensions/taskpanes.xml": "<wetp:taskpanes/>",
+        "xl/webextensions/_rels/taskpanes.xml.rels": rels([["r1", "http://schemas.microsoft.com/office/2011/relationships/webextension", "webextension1.xml"]]),
+        "xl/webextensions/webextension1.xml": "<we:webextension/>",
+      },
+      override: { "_rels/.rels": rels([["rId1", "officeDocument", "xl/workbook.xml"], ["rW", "http://schemas.microsoft.com/office/2011/relationships/webextensiontaskpanes", "xl/webextensions/taskpanes.xml"]]) },
+    });
+    expect(unsupported(r.warnings)).toEqual([["webExtension", "xl/webextensions/taskpanes.xml"]]);
+    expect(r.warnings[0]!.message).toMatch(/^The workbook contains Office web add-ins/);
+  });
+
+  it("attached toolbars belong to the VBA family: 'vbaProject'", async () => {
+    const r = await readOf({
+      sheets: [CELL],
+      workbookRels: [["rT", "http://schemas.microsoft.com/office/2006/relationships/attachedToolbars", "attachedToolbars.bin"]],
+      parts: { "xl/attachedToolbars.bin": "x" },
+    });
+    expect(unsupported(r.warnings)).toEqual([["vbaProject", "xl/attachedToolbars.bin"]]);
+  });
+});
+
+describe("hostile relationships parts the scan reads", () => {
+  const nested = (relsXml: string): BuildOptions => ({ sheets: [CELL], sheetRels: { 0: [["rD", "drawing", "../drawings/drawing1.xml"]] }, parts: { "xl/drawings/drawing1.xml": "<x/>", "xl/drawings/_rels/drawing1.xml.rels": relsXml } });
+  it("a DTD in a nested relationships part throws XML_DTD_FORBIDDEN (2.4.0 read the file)", async () => {
+    await expect(readOf(nested(`<!DOCTYPE r [<!ENTITY a "b">]><Relationships xmlns="${PKG_REL}"/>`))).rejects.toMatchObject({ code: "XML_DTD_FORBIDDEN" });
+  });
+  it("a DTD in the relationships part of a sheet left out by `sheets` throws too", async () => {
+    const o: BuildOptions = { sheets: [CELL, CELL], sheetRels: { 1: [["rD", "drawing", "../drawings/drawing1.xml"]] } };
+    const bytes = await build({ ...o, override: { "xl/worksheets/_rels/sheet2.xml.rels": `<!DOCTYPE r><Relationships xmlns="${PKG_REL}"/>` } });
+    await expect(read(bytes, { sheets: [0] })).rejects.toMatchObject({ code: "XML_DTD_FORBIDDEN" });
   });
 });
 

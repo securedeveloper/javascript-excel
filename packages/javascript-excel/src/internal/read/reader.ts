@@ -12,7 +12,7 @@ import type { ExcelPartKind } from "../../warnings";
 import { toBytes } from "../input";
 import { openZip } from "../zip/read";
 import { ReadContext } from "./context";
-import { REPORTED_ANYWHERE, SCANNED_KINDS, scanPackageParts, UNSUPPORTED_RELATIONSHIPS } from "./scan";
+import { relationshipKindOf, REPORTED_ANYWHERE, SCANNED_KINDS, scanPackageParts, UNSUPPORTED_RELATIONSHIPS } from "./scan";
 import { ODS_MIME, OTHER_FORMATS, sniffContainer, WORKBOOK_FORMATS, workbookFormat, type FormatName, type WorkbookFormat } from "./formats";
 import { DEFAULT_LIMITS } from "./limits";
 import { Package, type Relationship } from "./opc";
@@ -177,10 +177,11 @@ export function warnUnsupportedParts(ctx: Pick<ReadContext, "checkAbort" | "warn
   for (let i = 0; i < rels.length; i++) {
     if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
     const r = rels[i]!;
-    const kind = r.kind as ExcelPartKind;
-    const what = UNSUPPORTED_RELATIONSHIPS.get(kind);
-    if (what && !seen.has(r.kind)) {
-      seen.add(r.kind);
+    // By relationship type, case-insensitively, with the aliases (xlMacrosheet is a macro sheet, JSE-72).
+    const kind = relationshipKindOf(r);
+    const what = kind === undefined ? undefined : UNSUPPORTED_RELATIONSHIPS.get(kind);
+    if (kind && what && !seen.has(kind)) {
+      seen.add(kind);
       ctx.warn("UNSUPPORTED_PART", `The workbook contains ${what}, which are not read.`, { part: r.external ? part : r.target, partKind: kind });
     }
   }

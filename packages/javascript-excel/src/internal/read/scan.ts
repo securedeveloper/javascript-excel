@@ -1,13 +1,13 @@
 /**
  * The package scan (JSE-72): walks the whole relationship graph from the
  * package root and classifies every part the model does not represent, and
- * lists the parts no relationship reaches. Shared by `read` and `inspect`.
- * Internal.
+ * lists the parts no relationship reaches. `read` uses it; it is kept in one
+ * function so that other entry points can reuse it. Internal.
  */
 
 import { FormatError } from "../../errors";
 import type { ExcelPartKind } from "../../warnings";
-import type { Package, Relationship } from "./opc";
+import { partKey, type Package, type Relationship } from "./opc";
 import { ABORT_EVERY } from "./sheet";
 
 /**
@@ -42,6 +42,57 @@ export const SCANNED_KINDS: ReadonlyMap<ExcelPartKind, string> = new Map<ExcelPa
   ["activeX", "ActiveX controls"],
   ["embeddedPackage", "embedded packages (files such as documents embedded in the workbook)"],
   ["customUI", "custom ribbon UI (customUI)"],
+  ["webExtension", "Office web add-ins"],
+]);
+
+/**
+ * Relationship kinds, lower case (relationship types compare
+ * case-insensitively), that name a kind other than their own last segment.
+ */
+const RELATIONSHIP_ALIASES: ReadonlyMap<string, ExcelPartKind> = new Map<string, ExcelPartKind>([
+  ["control", "activeX"],
+  ["activexcontrolbinary", "activeX"],
+  ["package", "embeddedPackage"],
+  ["xlmacrosheet", "macrosheet"],
+  ["xlintlmacrosheet", "macrosheet"],
+  ["webextensiontaskpanes", "webExtension"],
+  ["webextension", "webExtension"],
+  // The VBA family: toolbars attached to a macro workbook and the project's signatures and data.
+  ["attachedtoolbars", "vbaProject"],
+  ["vbaprojectsignature", "vbaProject"],
+  ["vbaprojectsignatureagile", "vbaProject"],
+  ["vbaprojectsignaturev3", "vbaProject"],
+  ["wordvbadata", "vbaProject"],
+]);
+
+/** UNSUPPORTED_RELATIONSHIPS keyed by lower-case kind. */
+const RELATIONSHIP_KINDS: ReadonlyMap<string, ExcelPartKind> = new Map([...UNSUPPORTED_RELATIONSHIPS.keys()].map((k) => [k.toLowerCase(), k]));
+
+/**
+ * Content types (lower case) of active or embedded content: a part with one
+ * of these is reported as its kind whatever relationship reaches it.
+ */
+const CONTENT_TYPES: ReadonlyMap<string, ExcelPartKind> = new Map<string, ExcelPartKind>([
+  ["application/vnd.ms-office.activex+xml", "activeX"],
+  ["application/vnd.ms-office.activex", "activeX"],
+  ["application/vnd.openxmlformats-officedocument.oleobject", "oleObject"],
+  ["application/vnd.ms-office.vbaproject", "vbaProject"],
+  ["application/vnd.ms-office.vbaprojectsignature", "vbaProject"],
+  ["application/vnd.ms-excel.attachedtoolbars", "vbaProject"],
+  ["application/vnd.ms-excel.macrosheet+xml", "macrosheet"],
+  ["application/vnd.ms-excel.intlmacrosheet+xml", "macrosheet"],
+  ["application/vnd.ms-office.webextension+xml", "webExtension"],
+  ["application/vnd.ms-office.webextensiontaskpanes+xml", "webExtension"],
+  // Embedded Office documents (what Excel writes under xl/embeddings/ with a package relationship).
+  ["application/vnd.openxmlformats-officedocument.wordprocessingml.document", "embeddedPackage"],
+  ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "embeddedPackage"],
+  ["application/vnd.openxmlformats-officedocument.presentationml.presentation", "embeddedPackage"],
+  ["application/vnd.openxmlformats-officedocument.presentationml.slideshow", "embeddedPackage"],
+  ["application/vnd.ms-word.document.macroenabled.12", "embeddedPackage"],
+  ["application/vnd.ms-excel.sheet.macroenabled.12", "embeddedPackage"],
+  ["application/vnd.ms-excel.sheet.binary.macroenabled.12", "embeddedPackage"],
+  ["application/vnd.ms-powerpoint.presentation.macroenabled.12", "embeddedPackage"],
+  ["application/vnd.ms-powerpoint.slideshow.macroenabled.12", "embeddedPackage"],
 ]);
 
 /**
@@ -60,9 +111,9 @@ export const REPORTED_ANYWHERE: ReadonlySet<ExcelPartKind> = new Set<ExcelPartKi
   "externalLink",
   "connections",
   "queryTable",
+  "macrosheet",
+  "webExtension",
 ]);
-
-const ACTIVEX_CONTENT_TYPE = "application/vnd.ms-office.activex";
 
 /** One part (or external target) of a kind the model does not represent. */
 export interface ScannedPart {
@@ -84,23 +135,39 @@ export interface PackageScan {
   found: ScannedPart[];
   /**
    * Parts no relationship reaches, in zip order. Not listed: `[Content_Types].xml`,
-   * the relationships part of a reached part, and Office's `[trash]/` folder.
-   * A relationships part that is not well-formed XML is listed, and the parts
-   * only it would reach are listed too.
+   * the relationships part of a reached part, and entries whose name starts
+   * with exactly `[trash]/` (Office's folder for discarded parts; any other
+   * spelling is listed). Part names are matched in canonical form
+   * (opc.ts `partKey`); an entry whose name is equivalent to an earlier
+   * entry's is listed, since no relationship can reach it. A relationships
+   * part that is not well-formed XML is listed, and the parts only it would
+   * reach are listed too.
    */
   unreferenced: string[];
 }
 
-/** What a relationship and its target's content type make of a part; undefined for parts the model reads or that need no report. */
+/**
+ * The kind a relationship names, by its type alone: the last segment of the
+ * type URI, compared without regard to case, or an alias (RELATIONSHIP_ALIASES).
+ * customUI is matched on the whole type (`.../ui/extensibility`).
+ */
+export function relationshipKindOf(rel: Relationship): ExcelPartKind | undefined {
+  const kind = rel.kind.toLowerCase();
+  if (kind === "extensibility" && /\/ui\/extensibility$/i.test(rel.type)) return "customUI";
+  return RELATIONSHIP_ALIASES.get(kind) ?? RELATIONSHIP_KINDS.get(kind);
+}
+
+/**
+ * What a relationship and its target's content type make of a part; undefined
+ * for parts the model reads or that need no report. A kind in REPORTED_ANYWHERE
+ * wins: an active content type behind a passive or unknown relationship (an
+ * `image` relationship to an OLE object) is reported by its content type.
+ */
 export function partKindOf(rel: Relationship, contentType: string | undefined): ExcelPartKind | undefined {
-  if (rel.kind === "control" || rel.kind === "activeXControlBinary") return "activeX";
-  if (rel.kind === "package") return "embeddedPackage";
-  if (rel.kind === "extensibility" && /\/ui\/extensibility$/i.test(rel.type)) return "customUI";
-  const kind = rel.kind as ExcelPartKind;
-  if (UNSUPPORTED_RELATIONSHIPS.has(kind)) return kind;
-  // A relationship of another kind (or of a kind made up for the purpose) to an ActiveX part.
-  if (contentType !== undefined && contentType.toLowerCase().startsWith(ACTIVEX_CONTENT_TYPE)) return "activeX";
-  return undefined;
+  const byRel = relationshipKindOf(rel);
+  if (byRel !== undefined && REPORTED_ANYWHERE.has(byRel)) return byRel;
+  const byType = contentType === undefined ? undefined : CONTENT_TYPES.get(contentType.toLowerCase().split(";")[0]!.trim());
+  return byType ?? byRel;
 }
 
 /**
@@ -112,12 +179,14 @@ export function partKindOf(rel: Relationship, contentType: string | undefined): 
  * part that is not well-formed XML is treated as unreferenced instead of
  * failing the read; limit and DTD errors are thrown as anywhere else.
  */
+const TRASH = "[trash]/";
+
 export async function scanPackageParts(pkg: Package): Promise<PackageScan> {
   const ctx = pkg.ctx;
   const found: ScannedPart[] = [];
   const foundKeys = new Set<string>();
   /** Lower-case names of the parts accounted for. */
-  const reached = new Set<string>(["[content_types].xml"]);
+  const reached = new Set<string>([partKey("[Content_Types].xml")]);
   const queue: string[] = [""];
   for (let q = 0; q < queue.length; q++) {
     const pause = ctx.step();
@@ -131,7 +200,7 @@ export async function scanPackageParts(pkg: Package): Promise<PackageScan> {
       throw err;
     }
     const relsPart = pkg.part(pkg.relsPartOf(source));
-    if (relsPart) reached.add(relsPart.name.toLowerCase());
+    if (relsPart) reached.add(partKey(relsPart.name));
     for (let i = 0; i < rels.length; i++) {
       if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
       const rel = rels[i]!;
@@ -147,20 +216,23 @@ export async function scanPackageParts(pkg: Package): Promise<PackageScan> {
       if (rel.external) continue;
       const entry = pkg.part(rel.target);
       if (!entry) continue;
-      const name = entry.name.toLowerCase();
+      const name = partKey(entry.name);
       if (reached.has(name)) continue;
       reached.add(name);
       queue.push(entry.name);
     }
   }
   const unreferenced: string[] = [];
-  const names = pkg.partNames;
-  for (let i = 0; i < names.length; i++) {
+  const shadowed = new Set(pkg.shadowed);
+  const entries = ctx.zip.entries;
+  for (let i = 0; i < entries.length; i++) {
     if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
-    const name = names[i]!;
-    const lower = name.toLowerCase();
-    if (reached.has(lower) || lower.startsWith("[trash]/")) continue;
-    unreferenced.push(name);
+    const e = entries[i]!;
+    if (e.name.endsWith("/")) continue; // directory entries
+    // Office 2007 and 2010 moved discarded parts to "[trash]/" (exactly so, at the root).
+    if (e.name.startsWith(TRASH)) continue;
+    if (!shadowed.has(e) && reached.has(partKey(e.name))) continue;
+    unreferenced.push(e.name);
   }
   return { found, unreferenced };
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { shiftFormula } from "../../src/internal/read/formula";
 import { BUILTIN_NUM_FMTS, isDateFormat } from "../../src/numfmt";
-import { resolveTarget } from "../../src/internal/read/opc";
+import { canonicalPartName, partKey, resolveTarget } from "../../src/internal/read/opc";
 import { fileWidthToChars } from "../../src/internal/read/sheet";
 import { charsToFileWidth, pixelsToChars } from "../../src/internal/write/sheet-features";
 import { decodeXstring } from "../../src/internal/read/strings";
@@ -109,5 +109,26 @@ describe("ST_Xstring and relationship targets", () => {
     expect(resolveTarget("xl/", "./a/./b/../c.xml")).toBe("xl/a/c.xml");
     expect(resolveTarget("xl/", "My%20Sheet.xml")).toBe("xl/My Sheet.xml");
     expect(resolveTarget("", "../../../etc/passwd")).toBe("etc/passwd");
+  });
+  it("only literal dot segments and separators structure a target; escapes stay in the name (JSE-72)", () => {
+    expect(resolveTarget("xl/drawings/", "%2E%2E/evil.bin")).toBe("xl/drawings/../evil.bin");
+    expect(resolveTarget("xl/", "a%2Fb.bin")).toBe("xl/a%2Fb.bin");
+    expect(resolveTarget("xl/", "a%5cb.bin")).toBe("xl/a%5Cb.bin");
+    expect(resolveTarget("xl/", "%2541.bin")).toBe("xl/%2541.bin");
+    expect(resolveTarget("xl/", "%C3%A4%FF.png")).toBe("xl/\u00e4%FF.png");
+  });
+  it("canonical part names: decoded except %2F, %5C and %25; idempotent; keys compare case-insensitively", () => {
+    for (const [raw, canon] of [
+      ["xl/media/image%201.png", "xl/media/image 1.png"],
+      ["%C3%A4", "\u00e4"],
+      ["%41%2f%5c%25", "A%2F%5C%25"],
+      ["%2541", "%2541"],
+      ["%FF%zz", "%FF%zz"],
+    ]) {
+      expect(canonicalPartName(raw!)).toBe(canon);
+      expect(canonicalPartName(canon!)).toBe(canon);
+    }
+    expect(partKey("/XL/Media/%41.PNG")).toBe(partKey("xl/media/a.png"));
+    expect(partKey("xl/a%2Fb")).not.toBe(partKey("xl/a/b"));
   });
 });
