@@ -1,0 +1,316 @@
+// JSE-71: inspect() checks a workbook part by part, with read()'s zip and XML
+// safety, without building cells.
+import { describe, expect, it } from "vitest";
+import { FormatError, LimitError } from "../../src/errors";
+import { inspect, read, type InspectResult } from "../../src/read";
+import { build, NS } from "./build";
+import { DTD, markEncrypted, numberRows, richParts, withDtd, xmlPartNames, zipParts } from "./inspect-files";
+
+async function codeOf(p: Promise<unknown>): Promise<string> {
+  try {
+    await p;
+  } catch (err) {
+    return (err as { code?: string }).code ?? String(err);
+  }
+  return "no error";
+}
+
+describe("inspect: the result", () => {
+  it("names the format, the worksheets with their cell counts and extents, and the counts of the package", async () => {
+    const bytes = await zipParts(richParts());
+    const r: InspectResult = await inspect(bytes);
+    const { workbook } = await read(bytes);
+    expect(r.format).toBe("xlsx");
+    expect(r.sheets).toEqual([
+      { name: "Data", index: 0, state: "visible", part: "xl/worksheets/sheet1.xml", cells: 9, dimension: "A1:C3" },
+      { name: "Second", index: 1, state: "hidden", part: "xl/worksheets/sheet2.xml", cells: 8, dimension: "A1:B4" },
+    ]);
+    expect(r.sheets.map((s) => s.dimension)).toEqual(workbook.sheets.map((s) => s.dimension));
+    expect(r.cells).toBe(17);
+    expect(r.sharedStrings).toBe(3);
+    expect(r.parts).toBe(richParts().size);
+    // Every part was inflated once at least; rels and content types are read more than once.
+    const total = [...richParts().values()].reduce((n, v) => n + (typeof v === "string" ? new TextEncoder().encode(v).length : v.length), 0);
+    expect(r.inflatedBytes).toBeGreaterThanOrEqual(total);
+  });
+
+  it("reports the same UNSUPPORTED_PART warnings as read, and their part kinds", async () => {
+    const bytes = await zipParts(richParts({ format: "xlsm", macrosheet: true, externalLink: true, connections: true, oleObject: true, queryTable: true }));
+    const r = await inspect(bytes);
+    const { warnings } = await read(bytes);
+    const unsupported = warnings.filter((w) => w.code === "UNSUPPORTED_PART");
+    expect(r.warnings).toEqual(unsupported);
+    expect(r.partKinds).toEqual(unsupported.map((w) => w.partKind));
+    expect(r.format).toBe("xlsm");
+    for (const k of ["vbaProject", "externalLink", "connections", "chartsheet", "macrosheet", "drawing", "comments", "vmlDrawing", "oleObject", "queryTable"]) {
+      expect(r.partKinds).toContain(k);
+    }
+    expect(r.warnings.every((w) => w.code === "UNSUPPORTED_PART")).toBe(true);
+  });
+
+  it("a plain workbook from the writer has no part kinds to report", async () => {
+    const bytes = await build({ sheets: ['<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>'] });
+    const r = await inspect(bytes);
+    expect(r).toMatchObject({ format: "xlsx", partKinds: [], warnings: [], cells: 1, sharedStrings: 0 });
+  });
+
+  it("a sheet whose part is missing is listed without a part and with no cells", async () => {
+    const p = richParts();
+    p.delete("xl/worksheets/sheet2.xml");
+    const r = await inspect(await zipParts(p));
+    expect(r.sheets[1]).toEqual({ name: "Second", index: 1, state: "hidden", cells: 0 });
+  });
+
+  it("reports part kinds found after maxWarnings other warnings, as read does (UNSUPPORTED_PART is a data-loss warning)", async () => {
+    // 1,500 cells with an invalid shared string index each fill the warning list before the second sheet's table.
+    const cells = Array.from({ length: 1500 }, (_, i) => `<c r="A${i + 1}" t="s"><v>99</v></c>`).join("");
+    const p = richParts({ rows: 1 });
+    p.set("xl/worksheets/sheet1.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData><row r="1">${cells}</row></sheetData></worksheet>`);
+    p.set("xl/worksheets/_rels/sheet2.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>`);
+    p.set("xl/tables/table1.xml", `<?xml version="1.0"?><table ${NS} id="1" name="T" ref="A1:B1"/>`);
+    const bytes = await zipParts(p);
+    const limits = { maxWarnings: 10 };
+    const r = await inspect(bytes, { limits });
+    const { warnings } = await read(bytes, { limits });
+    expect(warnings.some((w) => w.code === "WARNINGS_TRUNCATED")).toBe(true);
+    expect(r.partKinds).toContain("table");
+    expect(r.warnings).toEqual(warnings.filter((w) => w.code === "UNSUPPORTED_PART"));
+  });
+});
+
+describe("inspect: refuses what read refuses", () => {
+  it.each(xmlPartNames(richParts()))("a DOCTYPE in %s: XML_DTD_FORBIDDEN with details.part", async (name) => {
+    const p = richParts();
+    p.set(name, withDtd(p.get(name) as string));
+    const bytes = await zipParts(p);
+    const err = await inspect(bytes).then(() => undefined, (e: unknown) => e);
+    expect(err).toBeInstanceOf(FormatError);
+    expect((err as FormatError).code).toBe("XML_DTD_FORBIDDEN");
+    expect((err as FormatError).details?.["part"]).toBe(name);
+  });
+
+  it("a DOCTYPE after 50,000 rows of a sheet is refused (every row is checked)", async () => {
+    const p = richParts();
+    p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}>${numberRows(50_000, 2).replace("</sheetData>", `${DTD}</sheetData>`)}</worksheet>`);
+    expect(await codeOf(inspect(await zipParts(p)))).toBe("XML_DTD_FORBIDDEN");
+  });
+
+  it("a DOCTYPE in an unreferenced XML part, in a UTF-16 part and in an SVG image is refused", async () => {
+    const a = richParts();
+    a.set("customXml/item1.xml", withDtd('<?xml version="1.0"?><root/>'));
+    expect(await codeOf(inspect(await zipParts(a)))).toBe("XML_DTD_FORBIDDEN");
+
+    const b = richParts();
+    const xml = withDtd(b.get("xl/comments1.xml") as string);
+    const u16 = new Uint8Array(2 + 2 * xml.length);
+    u16.set([0xfe, 0xff]);
+    for (let i = 0; i < xml.length; i++) u16[3 + 2 * i] = xml.charCodeAt(i);
+    b.set("xl/comments1.xml", u16);
+    expect(await codeOf(inspect(await zipParts(b)))).toBe("XML_DTD_FORBIDDEN");
+
+    const c = richParts();
+    c.set("xl/media/image2.svg", '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg/>');
+    expect(await codeOf(inspect(await zipParts(c)))).toBe("XML_DTD_FORBIDDEN");
+  });
+
+  it("a DOCTYPE after the break in a broken optional part (theme, document properties) is refused, though read only warns there", async () => {
+    for (const name of ["xl/theme/theme1.xml", "docProps/core.xml", "docProps/app.xml", "docProps/custom.xml"]) {
+      const p = richParts();
+      p.set(name, `<?xml version="1.0"?><root><a></b>${DTD}</root>`);
+      const bytes = await zipParts(p);
+      const { warnings } = await read(bytes);
+      expect(warnings.map((w) => w.code), name).toContain("BROKEN_OPTIONAL_PART");
+      const err = await inspect(bytes).then(() => undefined, (e: unknown) => e as FormatError);
+      expect(err?.code, name).toBe("XML_DTD_FORBIDDEN");
+      expect(err?.details?.["part"], name).toBe(name);
+    }
+    // Broken but without a DOCTYPE: accepted, as by read.
+    const p = richParts();
+    p.set("xl/theme/theme1.xml", "<a:theme><broken></a:theme>");
+    await expect(inspect(await zipParts(p))).resolves.toMatchObject({ format: "xlsx" });
+  });
+
+  it("parts read does not parse are not checked for well-formedness (Excel's VML is not XML), only for a DOCTYPE", async () => {
+    const r = await inspect(await zipParts(richParts()));
+    expect(r.partKinds).toContain("vmlDrawing");
+  });
+
+  it("zip limits, encryption and formats: the same codes as read", async () => {
+    const bytes = await zipParts(richParts());
+    const cases: Array<[Uint8Array, Record<string, number>]> = [
+      [bytes, { maxInputBytes: 100 }],
+      [bytes, { maxEntries: 3 }],
+      [bytes, { maxEntryBytes: 500 }],
+      [bytes, { maxTotalBytes: 2000 }],
+      [markEncrypted(bytes), {}],
+      [new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0]), {}],
+      [new TextEncoder().encode("a,b\n1,2\n"), {}],
+      [await zipParts(new Map([["a.txt", "x"]])), {}],
+      [await zipParts(richParts({ format: "xlsb" })), {}],
+      [bytes.subarray(0, bytes.length - 30), {}],
+    ];
+    for (const [b, limits] of cases) {
+      const fromRead = await codeOf(read(b, { limits }));
+      expect(fromRead).not.toBe("no error");
+      expect(await codeOf(inspect(b, { limits }))).toBe(fromRead);
+    }
+  });
+
+  it("a ratio bomb in a part read never inflates is refused", async () => {
+    const p = richParts();
+    p.set("xl/media/image9.png", new Uint8Array(4 * 1024 * 1024));
+    const bytes = await zipParts(p);
+    await expect(read(bytes, { limits: { maxRatio: 100 } })).resolves.toBeDefined();
+    const err = await inspect(bytes, { limits: { maxRatio: 100 } }).then(() => undefined, (e: unknown) => e);
+    expect(err).toBeInstanceOf(LimitError);
+    expect((err as LimitError).details?.["limit"]).toBe("maxRatio");
+  });
+
+  it("reader limits apply as in read: maxCells, maxColumns, maxSharedStrings, maxCellTextLength, maxItems, maxSheets", async () => {
+    const bytes = await zipParts(richParts({ rows: 40 }));
+    for (const limits of [{ maxCells: 30 }, { maxColumns: 2 }, { maxSharedStrings: 2 }, { maxCellTextLength: 4 }, { maxItems: 3 }, { maxSheets: 2 }, { maxXmlDepth: 3 }]) {
+      const fromRead = await read(bytes, { limits }).then(() => undefined, (e: unknown) => e as LimitError);
+      expect(fromRead, JSON.stringify(limits)).toBeInstanceOf(LimitError);
+      const fromInspect = await inspect(bytes, { limits }).then(() => undefined, (e: unknown) => e as LimitError);
+      expect(fromInspect).toBeInstanceOf(LimitError);
+      expect(fromInspect!.details).toEqual(fromRead!.details);
+    }
+  });
+
+  it("an invalid shared string index does not count as a cell, as in read", async () => {
+    const p = richParts({ rows: 1 });
+    p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData><row r="1"><c r="A1" t="s"><v>2</v></c><c r="B1" t="s"><v>3</v></c></row></sheetData></worksheet>`);
+    const bytes = await zipParts(p);
+    const r = await inspect(bytes);
+    expect(r.sheets[1]!.cells).toBe(1);
+    expect(r.sheets[1]!.dimension).toBe("A1");
+  });
+
+  it("maxRows is outside the guarantee: a capped read counts cells whose shared string is missing toward maxCells (docs/api.md §5.2.1)", async () => {
+    const p = richParts({ rows: 1 });
+    p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData><row r="1"><c r="A1" t="s"><v>50</v></c><c r="B1" t="s"><v>51</v></c><c r="C1" t="s"><v>52</v></c></row></sheetData></worksheet>`);
+    const bytes = await zipParts(p);
+    const limits = { maxCells: 10 };
+    // Sheet 1 has 9 cells; the three cells of sheet 2 point past the 3-item table.
+    expect(await codeOf(read(bytes, { limits }))).toBe("no error");
+    expect(await codeOf(inspect(bytes, { limits }))).toBe("no error");
+    expect(await codeOf(read(bytes, { limits, maxRows: 100 }))).toBe("LIMIT_EXCEEDED");
+  });
+
+  it("validates limits like read", async () => {
+    const bytes = await zipParts(richParts());
+    await expect(inspect(bytes, { limits: { maxCells: -1 } })).rejects.toThrow(TypeError);
+    await expect(inspect("nope" as unknown as Uint8Array)).rejects.toThrow(TypeError);
+  });
+
+  it("takes an ArrayBuffer and a Blob", async () => {
+    const bytes = await zipParts(richParts());
+    expect((await inspect(bytes.slice().buffer)).cells).toBe(17);
+    expect((await inspect(new Blob([bytes.slice()]))).cells).toBe(17);
+  });
+});
+
+describe("inspect: the signal", () => {
+  it("rejects with the reason when already aborted", async () => {
+    const bytes = await zipParts(richParts());
+    const reason = new Error("stop");
+    await expect(inspect(bytes, { signal: { aborted: true, reason } })).rejects.toBe(reason);
+  });
+
+  it("is consulted within a long sheet", async () => {
+    const p = richParts();
+    p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}>${numberRows(60_000, 3)}</worksheet>`);
+    const bytes = await zipParts(p, "store");
+    const reason = new Error("stop");
+    let checks = 0;
+    const signal = {
+      get aborted(): boolean {
+        return ++checks > 40;
+      },
+      reason,
+    };
+    await expect(inspect(bytes, { signal })).rejects.toBe(reason);
+  });
+
+  it("is consulted while an unread part is scanned", async () => {
+    const p = richParts();
+    // A 6 MB stored drawing: scanned in slices, with the signal consulted between them.
+    p.set("xl/drawings/drawing1.xml", `<?xml version="1.0"?><wsDr>${"<a/>".repeat(1_500_000)}</wsDr>`);
+    const bytes = await zipParts(p, "store");
+    const clean = await inspect(bytes);
+    let checks = 0;
+    const counter = {
+      get aborted(): boolean {
+        checks++;
+        return false;
+      },
+    };
+    await inspect(bytes, { signal: counter });
+    const base = checks;
+    expect(clean.partKinds).toContain("drawing");
+    // Abort after every check that inspect made before the scan, so it fires inside it.
+    let n = 0;
+    const reason = new Error("stop in the scan");
+    const late = {
+      get aborted(): boolean {
+        return ++n >= base - 3;
+      },
+      reason,
+    };
+    await expect(inspect(bytes, { signal: late })).rejects.toBe(reason);
+  });
+});
+
+describe("inspect: memory does not grow with the cells", () => {
+  async function file(rows: number): Promise<Uint8Array> {
+    const p = richParts({ rows: 1 });
+    p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}>${numberRows(rows, 10)}</worksheet>`);
+    return zipParts(p);
+  }
+
+  /** Peak heap above the start while `fn` runs, sampled every millisecond (inspect and read yield every ~16 ms). */
+  async function peak(fn: () => Promise<unknown>): Promise<{ peak: number; result: unknown }> {
+    const gc = await exposeGc();
+    gc();
+    const before = process.memoryUsage().heapUsed;
+    let max = before;
+    const timer = setInterval(() => {
+      const h = process.memoryUsage().heapUsed;
+      if (h > max) max = h;
+    }, 1);
+    let result: unknown;
+    try {
+      result = await fn();
+    } finally {
+      clearInterval(timer);
+    }
+    max = Math.max(max, process.memoryUsage().heapUsed);
+    return { peak: max - before, result };
+  }
+
+  it("a 1,000,000-cell sheet: inspect's peak heap is a fraction of read's, and the same as for 100,000 cells", async () => {
+    const small = await file(10_000);
+    const big = await file(100_000);
+    const s = await peak(() => inspect(small));
+    const i = await peak(() => inspect(big));
+    expect((i.result as InspectResult).cells).toBe(1_000_000 + 9);
+    const r = await peak(() => read(big));
+    // Measured on Node 26 (Apple M2): read about 120 MB; inspect about 30 MB for either file (the young generation's garbage).
+    console.log(`inspect 100k cells ${(s.peak / 1e6).toFixed(0)} MB, inspect 1M cells ${(i.peak / 1e6).toFixed(0)} MB, read 1M cells ${(r.peak / 1e6).toFixed(0)} MB (peak heap)`);
+    expect(r.peak).toBeGreaterThan(80e6);
+    expect(i.peak).toBeLessThan(r.peak / 3);
+    expect(i.peak).toBeLessThan(48e6);
+    // Ten times the cells, about the same memory.
+    expect(i.peak).toBeLessThan(s.peak + 16e6);
+  }, 60_000);
+});
+
+/** `global.gc`, made available at run time if node was not started with --expose-gc. */
+async function exposeGc(): Promise<() => void> {
+  const g = globalThis as { gc?: () => void };
+  if (typeof g.gc === "function") return g.gc;
+  const v8 = await import("node:v8");
+  const vm = await import("node:vm");
+  v8.setFlagsFromString("--expose-gc");
+  return vm.runInNewContext("gc") as () => void;
+}

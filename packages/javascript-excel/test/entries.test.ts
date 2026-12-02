@@ -19,7 +19,7 @@ describe("entries", () => {
   });
 
   it("/read exports the documented API", () => {
-    expect(Object.keys(read).sort()).toEqual(["DEFAULT_READ_LIMITS", "detectFormat", "isDataLossWarning", "read", "readSheetNames"]);
+    expect(Object.keys(read).sort()).toEqual(["DEFAULT_READ_LIMITS", "detectFormat", "inspect", "isDataLossWarning", "read", "readSheetNames"]);
   });
 
   it("/dom exports the documented API", () => {
