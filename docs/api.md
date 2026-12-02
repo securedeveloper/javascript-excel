@@ -977,7 +977,8 @@ import { inspect } from 'javascript-excel/read';
 const limits = { maxColumns: 256, maxCells: 1_000_000, maxItems: 100_000, maxEntryBytes: 64 * 1024 * 1024, maxTotalBytes: 128 * 1024 * 1024 };
 try {
   const report = await inspect(upload, { limits, signal: AbortSignal.timeout(10_000) });
-  // 'externalTarget': anything Excel may fetch from outside the file (linked pictures, linked OLE objects, external links, ...).
+  // 'externalTarget': any relationship to a target outside the file (linked pictures, linked OLE objects, external links, ...).
+  // Not covered by it: formulas such as IMAGE() or WEBSERVICE(), and the web query address inside connections.xml ('connections').
   if (['vbaProject', 'externalLink', 'externalTarget'].some((k) => report.partKinds.includes(k))) refuse('active content');
   else accept(report.sheets.map((s) => `${s.name}: ${s.cells} cells`));
 } catch (err) {
