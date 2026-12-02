@@ -12,6 +12,7 @@ import type { ExcelPartKind, ExcelWarning } from "../../warnings";
 import { toBytes } from "../input";
 import { openZip, type ZipEntryInfo } from "../zip/read";
 import { ReadContext } from "./context";
+import { relationshipKindOf, REPORTED_ANYWHERE, SCANNED_KINDS, scanPackageParts, UNSUPPORTED_RELATIONSHIPS } from "./scan";
 import { ODS_MIME, OTHER_FORMATS, sniffContainer, WORKBOOK_FORMATS, workbookFormat, type FormatName, type WorkbookFormat } from "./formats";
 import { DEFAULT_LIMITS } from "./limits";
 import { Package, type Relationship } from "./opc";
@@ -21,30 +22,6 @@ import { EMPTY_STYLES, StylesParser, type StyleTable } from "./styles";
 import { CustomPropsParser, PropsParser, ThemeParser, WorkbookParser, type SheetEntry } from "./workbook";
 import type { XmlHandler } from "./xml-reader";
 
-
-/** Friendly names for parts the model does not represent, keyed by relationship kind. */
-const UNSUPPORTED: ReadonlyMap<ExcelPartKind, string> = new Map<ExcelPartKind, string>([
-  ["drawing", "drawings (charts, images, shapes)"],
-  ["vmlDrawing", "legacy drawings (VML)"],
-  ["comments", "comments"],
-  ["threadedComment", "threaded comments"],
-  ["pivotTable", "pivot tables"],
-  ["pivotCacheDefinition", "pivot caches"],
-  ["table", "tables (ListObjects)"],
-  ["oleObject", "embedded OLE objects"],
-  ["ctrlProp", "form controls"],
-  ["image", "images"],
-  ["vbaProject", "VBA macros"],
-  ["externalLink", "external links"],
-  ["connections", "data connections"],
-  ["queryTable", "query tables"],
-  ["slicer", "slicers"],
-  ["slicerCache", "slicer caches"],
-  ["timeline", "timelines"],
-  ["chartsheet", "chart sheets"],
-  ["dialogsheet", "dialog sheets"],
-  ["macrosheet", "macro sheets"],
-]);
 
 function unsupported(format: string, message: string): FormatError {
   return new FormatError("UNSUPPORTED_FORMAT", message, { details: { format } });
@@ -200,12 +177,49 @@ export function warnUnsupportedParts(ctx: Pick<ReadContext, "checkAbort" | "warn
   for (let i = 0; i < rels.length; i++) {
     if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
     const r = rels[i]!;
-    const kind = r.kind as ExcelPartKind;
-    const what = UNSUPPORTED.get(kind);
-    if (what && !seen.has(r.kind)) {
-      seen.add(r.kind);
+    // By relationship type, case-insensitively, with the aliases (xlMacrosheet is a macro sheet, JSE-72).
+    const kind = relationshipKindOf(r);
+    const what = kind === undefined ? undefined : UNSUPPORTED_RELATIONSHIPS.get(kind);
+    if (kind && what && !seen.has(kind)) {
+      seen.add(kind);
       ctx.warn("UNSUPPORTED_PART", `The workbook contains ${what}, which are not read.`, { part: r.external ? part : r.target, partKind: kind });
     }
+  }
+}
+
+/**
+ * After the sheets (JSE-72): the kinds in REPORTED_ANYWHERE that the
+ * workbook's and the read sheets' relationships did not already report,
+ * wherever the package scan found them, then one `invalidPartName` warning
+ * for all names OPC forbids and one `unreferencedPart` warning for all parts
+ * no relationship reaches, each listing every name in `parts`.
+ */
+async function warnScannedParts(pkg: Package, seen: Set<string>): Promise<void> {
+  const ctx = pkg.ctx;
+  const scan = await scanPackageParts(pkg);
+  for (const f of scan.found) {
+    if (!REPORTED_ANYWHERE.has(f.kind) || seen.has(f.kind)) continue;
+    seen.add(f.kind);
+    const what = SCANNED_KINDS.get(f.kind) ?? UNSUPPORTED_RELATIONSHIPS.get(f.kind)!;
+    ctx.warn("UNSUPPORTED_PART", `The workbook contains ${what}, which are not read.`, { part: f.part, partKind: f.kind });
+  }
+  const bad = scan.forbidden;
+  if (bad.length > 0) {
+    const first = bad[0]!;
+    const message =
+      bad.length === 1
+        ? `The package uses a part name or relationship target that OPC forbids (in "${excerpt(first)}"); it is not read.`
+        : `The package uses ${bad.length} part names or relationship targets that OPC forbids (first in "${excerpt(first)}"); they are not read.`;
+    ctx.warn("UNSUPPORTED_PART", message, { part: first, partKind: "invalidPartName", parts: bad });
+  }
+  const n = scan.unreferenced.length;
+  if (n > 0) {
+    const first = scan.unreferenced[0]!;
+    const message =
+      n === 1
+        ? `The package contains 1 part that no relationship refers to ("${excerpt(first)}"), which is not read.`
+        : `The package contains ${n} parts that no relationship refers to (first: "${excerpt(first)}"), which are not read.`;
+    ctx.warn("UNSUPPORTED_PART", message, { part: first, partKind: "unreferencedPart", parts: scan.unreferenced });
   }
 }
 
@@ -400,6 +414,8 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
     doneBytes += part.size;
     done(parser, part, parser.finish(sheetRels));
   }
+  await warnScannedParts(pkg, seen);
+
   // The table counts as read either way, so it's never listed as an unparsed part.
   if (sstEntry && deferred && deferred.cells.length === 0) ctx.consumed.add(sstEntry.name);
   if (deferred && deferred.cells.length > 0) {

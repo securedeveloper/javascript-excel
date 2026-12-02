@@ -39,6 +39,8 @@ export type ExcelErrorCode =
   | "ZIP_CRC_MISMATCH"
   | "XML_MALFORMED"
   | "XML_DTD_FORBIDDEN"
+  | "CSV_BINARY_INPUT"
+  | "CSV_INVALID_ENCODING"
   // LimitError
   | "LIMIT_EXCEEDED"
   // CsvError
@@ -70,7 +72,7 @@ export class ExcelError extends Error {
 
 /** The model or options cannot be written. */
 export class ValidationError extends ExcelError {}
-/** The input is not a readable xlsx or zip file. */
+/** The input is not a readable xlsx or zip file, or (readCsv) not text. */
 export class FormatError extends ExcelError {}
 /** A read limit was exceeded; `details.limit` names it. */
 export class LimitError extends ExcelError {}

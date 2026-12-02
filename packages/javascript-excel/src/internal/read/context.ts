@@ -71,7 +71,7 @@ export class ReadContext {
   sniff: ((part: string, first: Uint8Array) => void) | undefined;
   declared: ((part: string, declaration: string) => void) | undefined;
   /** inspect (JSE-71): sees every relationship part the package parses, with its relationships. */
-  relsParsed: ((part: string, rels: ReadonlyArray<{ kind: string; target: string; external: boolean }>) => void) | undefined;
+  relsParsed: ((part: string, rels: ReadonlyArray<{ kind: string; target: string; external: boolean; altTarget?: string | undefined; tooLong?: boolean | undefined }>) => void) | undefined;
   /** Returns to the event loop about every 16 ms between chunks, so a big read does not freeze the page (JSE-24). */
   private readonly pause = createYielder();
 
@@ -80,12 +80,13 @@ export class ReadContext {
    * dropped warning adds WARNINGS_TRUNCATED at that point, as in 2.0.0; its
    * `dropped` counts grow until the read ends.
    */
-  warn(code: ExcelWarningCode, message: string, where?: { part?: string; sheet?: string; ref?: string; partKind?: ExcelPartKind }): void {
+  warn(code: ExcelWarningCode, message: string, where?: { part?: string; sheet?: string; ref?: string; partKind?: ExcelPartKind; parts?: string[] }): void {
     const w: ExcelWarning = { code, message };
     if (where?.part !== undefined) w.part = where.part;
     if (where?.sheet !== undefined) w.sheet = where.sheet;
     if (where?.ref !== undefined) w.ref = where.ref;
     if (where?.partKind !== undefined) w.partKind = where.partKind;
+    if (where?.parts !== undefined) w.parts = where.parts;
     this.tap?.(w);
     const kept = this.cap.add(w, (dropped) => {
       const t: ExcelWarning = { code: "WARNINGS_TRUNCATED", message: `More than maxWarnings (${this.limits.maxWarnings}) warnings; later ones were dropped.`, dropped };
