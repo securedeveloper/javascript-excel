@@ -8,7 +8,7 @@
 import type { Cell, CellValue, ColumnProps, Hyperlink, PrintSetup, RichText, RowProps, Sheet, SheetView } from "../../model";
 import { LimitError } from "../../errors";
 import type { ReadContext } from "./context";
-import { canShift, colLetters, colNumber, compileFormula, lengthParts, MAX_SHARED_FORMULA_LENGTH, shiftCompiled, shiftedLength, shiftedLengthRange, type CompiledFormula } from "./formula";
+import { canShift, colLetters, colNumber, compileFormula, formulaShape, MAX_SHARED_FORMULA_LENGTH, partsOf, shiftCompiled, shiftedLength, type CompiledFormula } from "./formula";
 import { isDateFormat } from "../../numfmt";
 import type { Relationship } from "./opc";
 import { serialToDate } from "../../dates";
@@ -104,28 +104,32 @@ interface PendingCell {
   inline: string | RichText | undefined;
 }
 
-/** Shared by every lean master's bounds (they hold no segments or references). */
-const NONE: string[] = [];
-const NO_SLOTS: number[] = [];
-const NO_REFS: CompiledFormula["uniq"] = [];
+/** Bytes (UTF-8) of shared-formula masters a sheet keeps, at most, until a copy needs them (inspect, JSE-71). */
+export const PENDING_TEXT: number = 8 * 1024 * 1024;
 
-/** A shared formula's master, as a sheet keeps it until the sheet ends. */
-interface SharedMaster {
-  /** The text; "" for a lean master, whose copies' text is never built. */
-  formula: string;
-  length: number;
-  row: number;
-  col: number;
-  ref: string;
-  compiled: CompiledFormula | undefined;
-  /**
-   * Lean masters only (keepCells false, JSE-71): whether every shifted copy
-   * fits maxCellTextLength. Undefined for a kept master, and for a lean one
-   * whose copies may or may not fit: that one has `lengths` instead.
-   */
-  fits: boolean | undefined;
-  /** A lean master whose copies may or may not fit: what each copy's exact length depends on (formula.ts lengthParts). */
-  lengths?: { fixed: number; parts: Int32Array } | undefined;
+/**
+ * A shared formula's master as inspect keeps it (keepCells false, JSE-71):
+ * numbers only, in one small object; the bounds are canShift's.
+ */
+const UTF8 = new (globalThis as unknown as { TextEncoder: new () => { encode(s: string): Uint8Array } }).TextEncoder();
+const UTF8_TEXT = new (globalThis as unknown as { TextDecoder: new () => { decode(b: Uint8Array): string } }).TextDecoder();
+
+class LeanMaster {
+  rowMin = Infinity;
+  rowMax = -Infinity;
+  colMin = Infinity;
+  colMax = -Infinity;
+  /** Whether every copy fits maxCellTextLength; `parts`, when set, decides per copy instead. */
+  fits = false;
+  fixed = 0;
+  parts: Int32Array | undefined = undefined;
+  /** The master's text, as UTF-8, until it is shaped (setLean); then undefined. */
+  text: Uint8Array | string | undefined = undefined;
+  constructor(
+    readonly row: number,
+    readonly col: number,
+    readonly length: number,
+  ) {}
 }
 
 interface RawHyperlink {
@@ -218,7 +222,7 @@ export class SheetParser implements XmlHandler {
   private readonly merges: string[] = [];
   private readonly hyperlinks: RawHyperlink[] = [];
   /** Shared formula masters by `si`; compiled when the first cell that shares one needs it. */
-  private readonly shared = new Map<string, SharedMaster>();
+  private readonly shared = new Map<string, { formula: string; row: number; col: number; ref: string; compiled: CompiledFormula | undefined }>();
   private view: SheetView | undefined;
   private print: PrintSetup | undefined;
   private fitToPage = false;
@@ -246,8 +250,12 @@ export class SheetParser implements XmlHandler {
   private readonly keep: boolean;
   /** Cells kept (or, without keepCells, that would have been), as maxCells counts them. */
   cellCount = 0;
-  /** Without keepCells: reference records kept for shared formulas on this sheet (leanMaster). */
-  private lengthRecords = 0;
+  /** Without keepCells: the shared-formula masters by si, their reference records, and the masters whose text is pending (setLean). */
+  private readonly lean = new Map<string, LeanMaster>();
+  private leanRecords = 0;
+  private readonly pending: LeanMaster[] = [];
+  private pendingHead = 0;
+  private pendingText = 0;
   /** Without keepCells: the rows that had properties, one bit per row (for counting each once, as `rowProps` does). */
   private rowPropSeen: Uint8Array | undefined;
 
@@ -849,17 +857,18 @@ export class SheetParser implements XmlHandler {
   private formula(p: PendingCell): { text: string; arrayRef?: string } | undefined {
     if (p.f === undefined || !this.opts.formulas) return undefined;
     if (p.fType === "shared" && p.fSi !== undefined) {
+      if (!this.keep) return this.leanFormula(p);
       if (p.f !== "") {
-        this.shared.set(p.fSi, this.keep ? { formula: p.f, length: p.f.length, row: p.row, col: p.col, ref: p.ref, compiled: undefined, fits: undefined } : this.leanMaster(p));
+        this.shared.set(p.fSi, { formula: p.f, row: p.row, col: p.col, ref: p.ref, compiled: undefined });
         return { text: p.f };
       }
       const master = this.shared.get(p.fSi);
       // importDataset ("master"): the cell carries the master's text, so no copy is built and the
       // result is the same as 2.3.0's for every master; only whether it resolves is decided.
       const masterText = this.opts.sharedFormulaText === "master";
-      if (master && !masterText && master.length > MAX_SHARED_FORMULA_LENGTH) {
+      if (master && !masterText && master.formula.length > MAX_SHARED_FORMULA_LENGTH) {
         // Longer than Excel allows: not expanded into every cell that shares it (JSE-62).
-        this.unresolved(p, `: its master formula in cell ${master.ref || `${colLetters(master.col + 1)}${master.row + 1}`} has ${master.length} characters, more than Excel's limit of ${MAX_SHARED_FORMULA_LENGTH}`);
+        this.unresolved(p, `: its master formula in cell ${master.ref} has ${master.formula.length} characters, more than Excel's limit of ${MAX_SHARED_FORMULA_LENGTH}`);
         return undefined;
       }
       const dRow = master ? p.row - master.row : 0;
@@ -874,13 +883,6 @@ export class SheetParser implements XmlHandler {
       // Each shifted copy is cell text: one longer than maxCellTextLength is not built, and the
       // cell keeps its cached value, as for an over-long master (the read goes on, as in 2.3.0).
       const max = this.ctx.limits.maxCellTextLength;
-      if (master.fits !== undefined || master.lengths) {
-        // A lean master (keepCells false): decided by the length range, or per copy from its reference records.
-        const fits = master.lengths ? shiftedLength(master.lengths.fixed, master.lengths.parts, dRow, dCol) <= max : master.fits;
-        if (fits) return { text: "" };
-        this.unresolved(p, `: shifted, it would have more than maxCellTextLength (${max}) characters`);
-        return undefined;
-      }
       const text = shiftCompiled(compiled, dRow, dCol, max);
       if (typeof text === "number") {
         this.unresolved(p, `: shifted, it would have ${text} characters, more than maxCellTextLength (${max})`);
@@ -895,37 +897,117 @@ export class SheetParser implements XmlHandler {
   }
 
   /**
-   * keepCells false (JSE-71): a master without its text, so that a sheet of
-   * many long masters does not hold them all. Kept: the length, the position
-   * and the relative bounds (canShift); and whether a copy fits
-   * maxCellTextLength, from the range of lengths a copy can have. When the
-   * limit falls inside that range, the records each copy's exact length
-   * depends on (one per distinct relative row or column) are kept instead,
-   * counted against maxItems together with what the read built besides cells
-   * (sharedFormulaReferences): so no formula text is held under any limit.
+   * keepCells false (JSE-71): a shared formula decided as formula() decides
+   * it, in the same order, from a LeanMaster instead of the master's text.
+   * Only whether the cell has a formula matters here, so a resolved one
+   * returns an empty text.
    */
-  private leanMaster(p: PendingCell): SharedMaster {
-    const f = p.f!;
-    // The ref is only for a warning message; a lean master rebuilds it from row and col (masterRef).
-    const base = { length: f.length, row: p.row, col: p.col, ref: "" };
-    // Longer than Excel allows: never expanded, whatever is kept (formula()).
-    if (f.length > MAX_SHARED_FORMULA_LENGTH) return { ...base, formula: "", compiled: undefined, fits: false };
-    const full = compileFormula(f);
-    const [min, max] = shiftedLengthRange(full);
-    const limit = this.ctx.limits.maxCellTextLength;
-    const bounds: CompiledFormula = { source: "", segs: NONE, slots: NO_SLOTS, uniq: NO_REFS, literalLength: 0, rowMin: full.rowMin, rowMax: full.rowMax, colMin: full.colMin, colMax: full.colMax };
-    if (min <= limit && max > limit) {
-      const lengths = lengthParts(full);
-      this.lengthRecords += lengths.parts.length / 3;
-      const most = this.ctx.limits.maxItems;
-      if (this.ctx.items + this.lengthRecords > most) {
-        throw new LimitError("LIMIT_EXCEEDED", `Sheet "${excerpt(this.sheet.name)}": the shared formulas need more than maxItems (${most}) reference records, with the items the read built besides cells, to check their copies' length against maxCellTextLength.`, {
-          details: { limit: "maxItems", value: most + 1, max: most, part: this.part, ref: p.ref, sharedFormulaReferences: this.lengthRecords },
-        });
-      }
-      return { ...base, formula: "", compiled: bounds, fits: undefined, lengths };
+  private leanFormula(p: PendingCell): { text: string } | undefined {
+    const si = p.fSi!;
+    if (p.f !== "") {
+      this.setLean(si, p);
+      return { text: "" };
     }
-    return { ...base, formula: "", compiled: bounds, fits: max <= limit };
+    const m = this.lean.get(si);
+    if (m && m.length > MAX_SHARED_FORMULA_LENGTH) {
+      this.unresolved(p, `: its master formula in cell ${colLetters(m.col + 1)}${m.row + 1} has ${m.length} characters, more than Excel's limit of ${MAX_SHARED_FORMULA_LENGTH}`);
+      return undefined;
+    }
+    if (!m) {
+      this.unresolved(p, "");
+      return undefined;
+    }
+    const dRow = p.row - m.row;
+    const dCol = p.col - m.col;
+    if (dRow === 0 && dCol === 0) return { text: "" };
+    if (m.text !== undefined) this.shape(m, p);
+    if (!canShift(m, dRow, dCol)) {
+      this.unresolved(p, "");
+      return undefined;
+    }
+    const max = this.ctx.limits.maxCellTextLength;
+    if (m.parts ? shiftedLength(m.fixed, m.parts, dRow, dCol) <= max : m.fits) return { text: "" };
+    this.unresolved(p, `: shifted, it would have more than maxCellTextLength (${max}) characters`);
+    return undefined;
+  }
+
+  /**
+   * Keeps a master as a LeanMaster. Its text is kept only until a copy needs
+   * it (as read compiles a master only then), and only while the text pending
+   * on this sheet is at most PENDING_TEXT characters; past that, the oldest
+   * pending masters are shaped and their text dropped. Shaping (formula.ts
+   * formulaShape) keeps numbers only: the bounds, and whether copies fit
+   * maxCellTextLength from the range of lengths a copy can have, or, when the
+   * limit falls inside that range, records of the relative parts (partsOf).
+   * Every live master (one per si: a redefinition replaces it, its pending
+   * text and its records) and every record counts against maxItems (budget()).
+   */
+  private setLean(si: string, p: PendingCell): void {
+    const f = p.f!;
+    const old = this.lean.get(si);
+    if (old) this.release(old);
+    const m = new LeanMaster(p.row, p.col, f.length);
+    this.lean.set(si, m);
+    if (f.length <= MAX_SHARED_FORMULA_LENGTH) {
+      // Long text as UTF-8 bytes (a byte per ASCII character; a parsed string may keep a whole decoded chunk alive);
+      // a short one as a string, which V8 copies and which costs less than an array.
+      m.text = f.length > 12 ? UTF8.encode(f) : (" " + f).slice(1);
+      this.pendingText += m.text.length;
+      this.pending.push(m);
+      while (this.pendingText > PENDING_TEXT) {
+        const next = this.pending[this.pendingHead++]!;
+        if (next.text !== undefined) this.shape(next, p);
+      }
+      if (this.pendingHead === this.pending.length) {
+        this.pending.length = 0;
+        this.pendingHead = 0;
+      }
+    }
+    this.budget(p);
+  }
+
+  /** A master's numbers from its text, which is then dropped (setLean). */
+  private shape(m: LeanMaster, p: PendingCell): void {
+    const bytes = m.text!;
+    m.text = undefined;
+    this.pendingText -= bytes.length;
+    const f = typeof bytes === "string" ? bytes : UTF8_TEXT.decode(bytes);
+    const limit = this.ctx.limits.maxCellTextLength;
+    // A copy is at most 7 times as long as its master (a 1-digit relative row becomes 7 digits): below that, no parts are needed.
+    const shape = formulaShape(f, 7 * f.length > limit);
+    if (shape.min <= limit && shape.max > limit) {
+      m.parts = partsOf(shape.keys);
+      this.leanRecords += m.parts.length / 3;
+    }
+    m.rowMin = shape.rowMin;
+    m.rowMax = shape.rowMax;
+    m.colMin = shape.colMin;
+    m.colMax = shape.colMax;
+    m.fixed = shape.fixed;
+    m.fits = shape.max <= limit;
+    if (m.parts) this.budget(p);
+  }
+
+  /** A replaced master: its pending text and its records no longer count. */
+  private release(m: LeanMaster): void {
+    if (m.text !== undefined) {
+      this.pendingText -= m.text.length;
+      m.text = undefined;
+    }
+    if (m.parts) this.leanRecords -= m.parts.length / 3;
+  }
+
+  /**
+   * inspect's own budget, the one documented exception to "the same error as
+   * read" (docs/api.md §5.2.1): live masters and reference records, with the
+   * items the read built besides cells, may not pass maxItems.
+   */
+  private budget(p: PendingCell): void {
+    const most = this.ctx.limits.maxItems;
+    if (this.ctx.items + this.lean.size + this.leanRecords <= most) return;
+    throw new LimitError("LIMIT_EXCEEDED", `Sheet "${excerpt(this.sheet.name)}": its shared formulas need more than maxItems (${most}) masters and reference records, with the items the read built besides cells, to be checked without their text.`, {
+      details: { limit: "maxItems", value: most + 1, max: most, part: this.part, ref: p.ref, sharedFormulaMasters: this.lean.size, sharedFormulaReferences: this.leanRecords },
+    });
   }
 
   private unresolved(p: PendingCell, why: string): void {

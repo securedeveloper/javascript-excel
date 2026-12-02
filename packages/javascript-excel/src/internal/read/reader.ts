@@ -254,9 +254,8 @@ export interface InspectSink {
   unsupported: ExcelWarning[];
   /** Parts whose XML was malformed and skipped (BROKEN_OPTIONAL_PART): not read to their end. */
   broken: Set<string>;
-  /** From the first part on (ReadContext): the first bytes and the declaration of every part parsed as XML, and every relationship part parsed. */
+  /** From the first part on (ReadContext): a sniffer for every part parsed as XML, and every relationship part parsed. */
   sniff: NonNullable<ReadContext["sniff"]>;
-  declared: NonNullable<ReadContext["declared"]>;
   relsParsed: NonNullable<ReadContext["relsParsed"]>;
   /** Items in the shared strings table. */
   sharedStrings: number;
@@ -286,7 +285,6 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
     ctx = new ReadContext(zip, limits, o.signal, o.onWarning, o.onProgress);
     if (internal?.inspect) {
       ctx.sniff = internal.inspect.sniff;
-      ctx.declared = internal.inspect.declared;
       ctx.relsParsed = internal.inspect.relsParsed;
     }
     return ctx;

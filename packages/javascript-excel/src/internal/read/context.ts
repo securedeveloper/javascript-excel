@@ -64,12 +64,11 @@ export class ReadContext {
   /** Sees every warning before the cap applies (inspect collects UNSUPPORTED_PART with it, JSE-71). */
   tap: ((w: ExcelWarning) => void) | undefined;
   /**
-   * inspect (JSE-71): sees the first four inflated bytes of every part parsed
-   * as XML (fewer only when the part is shorter), however the inflater splits
-   * them, and its XML declaration, whole, from the tokenizer.
+   * inspect (JSE-71): for every part parsed as XML, a sniffer that sees its
+   * inflated bytes (however the inflater splits them) and, from the tokenizer,
+   * every processing instruction whose target is `xml` in any case.
    */
-  sniff: ((part: string, first: Uint8Array) => void) | undefined;
-  declared: ((part: string, declaration: string) => void) | undefined;
+  sniff: ((part: string) => PartSniffer | undefined) | undefined;
   /** inspect (JSE-71): sees every relationship part the package parses, with its relationships. */
   relsParsed: ((part: string, rels: ReadonlyArray<{ kind: string; target: string; external: boolean; altTarget?: string | undefined; tooLong?: boolean | undefined }>) => void) | undefined;
   /** Returns to the event loop about every 16 ms between chunks, so a big read does not freeze the page (JSE-24). */
@@ -158,19 +157,12 @@ export class ReadContext {
    */
   async parse(entry: ZipEntryInfo, handler: XmlHandler, onChunk?: (bytes: number) => void): Promise<void> {
     this.consumed.add(entry.name);
-    const declared = this.declared;
-    const tok = new XmlTokenizer(handler, this.limits.maxXmlDepth, this.limits.maxXmlTokenLength, declared && ((pi) => declared(entry.name, pi)));
+    const sniffer = this.sniff?.(entry.name);
+    const tok = new XmlTokenizer(handler, this.limits.maxXmlDepth, this.limits.maxXmlTokenLength, sniffer && ((pi) => sniffer.pi(pi)));
     let decoder: TextDecoderLike | undefined;
-    let head: Uint8Array | undefined = this.sniff ? new Uint8Array(0) : undefined;
     try {
       for await (const chunk of this.zip.stream(entry, this.signal)) {
-        if (head) {
-          head = joinHead(head, chunk, 4);
-          if (head.length >= 4) {
-            this.sniff!(entry.name, head);
-            head = undefined;
-          }
-        }
+        sniffer?.feed(chunk);
         let bytes = chunk;
         if (!decoder) {
           decoder = newDecoder(chunk);
@@ -200,22 +192,20 @@ export class ReadContext {
           this.checkAbort();
         }
       }
-      if (head) this.sniff!(entry.name, head);
       if (decoder) tok.feed(decoder.decode());
       tok.end();
+      sniffer?.end();
     } catch (err) {
       throw withPart(err, entry.name);
     }
   }
 }
 
-/** `head` with the start of `chunk` appended, up to `n` bytes in all. */
-export function joinHead(head: Uint8Array, chunk: Uint8Array, n: number): Uint8Array {
-  if (head.length >= n) return head;
-  const out = new Uint8Array(Math.min(n, head.length + chunk.length));
-  out.set(head);
-  out.set(chunk.subarray(0, out.length - head.length), head.length);
-  return out;
+/** What inspect (JSE-71) sees of a part read parses: every inflated chunk in order, every `<?xml` processing instruction, and the end. */
+export interface PartSniffer {
+  feed(chunk: Uint8Array): void;
+  pi(text: string): void;
+  end(): void;
 }
 
 export function withPart(err: unknown, part: string): unknown {
