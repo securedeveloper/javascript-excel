@@ -193,9 +193,10 @@ describe("inspect: the encoding is decided on the whole declaration, however the
     expect(err?.details).toMatchObject({ part: DRAWING, encoding: "UTF-7" });
   });
 
-  it("an upper-case <?XML …?> is checked like a declaration (XML parsers reject it as a reserved target)", async () => {
+  it("an upper-case <?XML …?> is not a declaration: refused as malformed (XML parsers reject it as a reserved target)", async () => {
     const err = await refusal(withPart(DRAWING, `<?XML version="1.0" encoding="UTF-7"?><r/>`));
-    expect(err?.details).toMatchObject({ part: DRAWING, encoding: "UTF-7" });
+    expect(err?.code).toBe("XML_MALFORMED");
+    expect(err?.details).toMatchObject({ part: DRAWING });
   });
 
   it("an unparsed declaration longer than maxXmlTokenLength is refused as a token would be", async () => {
@@ -205,12 +206,15 @@ describe("inspect: the encoding is decided on the whole declaration, however the
     expect(err?.details).toMatchObject({ limit: "maxXmlTokenLength", part: DRAWING });
   });
 
-  it("details.encoding is a short, printable excerpt of what the file declares", async () => {
-    const err = await refusal(withPart(DRAWING, `<?xml version="1.0" encoding="${"x\u0001".repeat(500)}"?><r/>`));
-    expect(err?.code).toBe("XML_MALFORMED");
-    const encoding = err?.details?.["encoding"] as string;
-    expect(encoding.length).toBeLessThanOrEqual(40);
-    expect(encoding).toMatch(/^[\x20-\x7e]*$/);
+  it("details.encoding and details.declaration are short, printable excerpts of what the file declares", async () => {
+    const long = await refusal(withPart(DRAWING, `<?xml version="1.0" encoding="x${"y".repeat(1000)}"?><r/>`));
+    expect(long?.code).toBe("XML_MALFORMED");
+    expect((long?.details?.["encoding"] as string).length).toBeLessThanOrEqual(40);
+    const odd = await refusal(withPart(DRAWING, `<?xml version="1.0" encoding="${"x\u0001".repeat(500)}"?><r/>`));
+    expect(odd?.code).toBe("XML_MALFORMED");
+    const declaration = odd?.details?.["declaration"] as string;
+    expect(declaration.length).toBeLessThanOrEqual(40);
+    expect(declaration).toMatch(/^[\x20-\x7e]*$/);
   });
 });
 
@@ -229,5 +233,55 @@ describe("inspect: relationship parts read already parsed are not counted twice 
     await expect(read(bytes, { limits: { maxTotalBytes: lo - 1 } })).rejects.toThrow();
     const r = await inspect(bytes, { limits: { maxTotalBytes: lo } });
     expect(r.inflatedBytes).toBe(lo);
+  });
+});
+
+describe("inspect: the XML declaration follows the XMLDecl grammar and stands at the very start (review 3)", () => {
+  const SHEET = "xl/worksheets/sheet2.xml";
+  const body = (p: Parts) => (p.get(SHEET) as string).replace('<?xml version="1.0"?>', "");
+  const bad = [
+    ["two encodings", '<?xml version="1.0" encoding="UTF-8" encoding="UTF-7"?>'],
+    ["encoding inside the version's value", `<?xml version="encoding='UTF-8'" encoding="UTF-7"?>`],
+    ["another attribute before it", '<?xml version="1.0" x-encoding="UTF-8" encoding="UTF-7"?>'],
+    ["attributes out of order", '<?xml encoding="UTF-8" version="1.0"?>'],
+    ["no version", '<?xml encoding="UTF-8"?>'],
+    ["an unquoted value", "<?xml version=1.0?>"],
+  ];
+  it.each(bad)("a parsed sheet whose declaration has %s", async (_, decl) => {
+    const p = richParts();
+    p.set(SHEET, decl + body(p));
+    const err = await refusal(p);
+    expect(err?.code).toBe("XML_MALFORMED");
+    expect(err?.details?.["part"]).toBe(SHEET);
+  });
+  it.each(bad)("an unparsed drawing whose declaration has %s", async (_, decl) => {
+    const err = await refusal(withPart(DRAWING, `${decl}<r/>`));
+    expect(err?.code).toBe("XML_MALFORMED");
+    expect(err?.details?.["part"]).toBe(DRAWING);
+  });
+
+  it.each([
+    ["a comment", "<!-- c -->"],
+    ["a processing instruction", "<?pi x?>"],
+    ["a space", " "],
+  ])("a declaration naming UTF-7 after %s is refused, parsed or not", async (_, before) => {
+    const decl = '<?xml version="1.0" encoding="UTF-7"?>';
+    const p = richParts();
+    p.set(SHEET, before + decl + body(p));
+    expect((await refusal(p))?.code).toBe("XML_MALFORMED");
+    expect((await refusal(withPart(DRAWING, `${before}${decl}<r/>`)))?.code).toBe("XML_MALFORMED");
+  });
+
+  it("a BOM-less UTF-16 drawing whose declaration names UTF-7 (either byte order)", async () => {
+    const text = '<?xml version="1.0" encoding="UTF-7"?><r/>';
+    const le = Uint8Array.from([...text].flatMap((c) => [c.charCodeAt(0), 0]));
+    const be = Uint8Array.from([...text].flatMap((c) => [0, c.charCodeAt(0)]));
+    for (const data of [le, be]) expect((await refusal(withPart(DRAWING, data)))?.details).toMatchObject({ part: DRAWING, encoding: "UTF-7" });
+  });
+
+  it("well-formed declarations are accepted: version only, with encoding and standalone, single quotes, spaces and line breaks", async () => {
+    for (const decl of ['<?xml version="1.0"?>', `<?xml version='1.0' encoding='utf-8' standalone='yes' ?>`, '<?xml\n version = "1.0"\r\n\tencoding = "UTF-16"?>', '<?xml version="1.0" standalone="no"?>']) {
+      expect(await refusal(withPart(DRAWING, `${decl}<r/>`)), decl).toBeUndefined();
+    }
   });
 });

@@ -382,6 +382,90 @@ describe("inspect: shared-formula masters (review F1)", () => {
     await expect(inspect(bytes, { limits: { maxCellTextLength: master.length + 2000 } })).resolves.toBeDefined();
   });
 
+  /** One sheet of `n` cells, each a shared-formula master of its own `si` (the review's reproducer) or, with `plain`, an ordinary formula. */
+  function distinctMasters(n: number, plain = false): Promise<Uint8Array> {
+    const rows: string[] = [];
+    for (let r = 1; r <= n; r++) rows.push(`<row r="${r}"><c r="A${r}"><f${plain ? "" : ` t="shared" si="${r}" ref="A1"`}>1</f></c></row>`);
+    const p = richParts({ rows: 1 });
+    p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData>${rows.join("")}</sheetData></worksheet>`);
+    return zipParts(p);
+  }
+
+  it("review 3: every live master counts against maxItems; 400,000 masters of their own si cost what 400,000 ordinary formulas cost", async () => {
+    const limits = { maxCells: 1_000_000, maxItems: 100_000, maxCellTextLength: 1000 };
+    const shared = await distinctMasters(400_000);
+    const plain = await distinctMasters(400_000, true);
+    const base = await peakOf(() => inspect(plain, { limits }));
+    let err: LimitError | undefined;
+    const tight = await peakOf(() => inspect(shared, { limits }).catch((e: LimitError) => (err = e)));
+    console.log(`inspect, 400,000 formula cells: ordinary ${(base / 1e6).toFixed(0)} MB, each a master of its own si ${(tight / 1e6).toFixed(0)} MB (peak heap)`);
+    expect(err).toBeInstanceOf(LimitError);
+    expect(err!.details).toMatchObject({ limit: "maxItems", max: 100_000, part: "xl/worksheets/sheet2.xml" });
+    expect(err!.details?.["sharedFormulaMasters"]).toBeGreaterThan(90_000);
+    // Until the limit trips, 100,000 live masters cost a few hundred bytes each (their numbers, the si map).
+    expect(tight).toBeLessThan(base + 32e6);
+    // read accepts the file: the masters are its cells.
+    await expect(read(shared, { limits })).resolves.toBeDefined();
+  }, 180_000);
+
+  it("review 3: a realistic sheet (50,000 rows x 10 shared-formula columns) passes under the default limits and maxItems 100,000, as read", async () => {
+    const rows: string[] = [];
+    for (let r = 1; r <= 50_000; r++) {
+      let row = `<row r="${r}">`;
+      for (let c = 0; c < 10; c++) {
+        const col = String.fromCharCode(66 + c);
+        row += r === 1 ? `<c r="${col}1"><f t="shared" ref="${col}1:${col}50000" si="${c}">A1*${c + 2}</f><v>1</v></c>` : `<c r="${col}${r}"><f t="shared" si="${c}"/><v>${r}</v></c>`;
+      }
+      rows.push(`${row}</row>`);
+    }
+    const p = richParts({ rows: 1 });
+    p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData>${rows.join("")}</sheetData></worksheet>`);
+    const bytes = await zipParts(p);
+    for (const limits of [undefined, { maxItems: 100_000 }]) {
+      const r = await read(bytes, limits ? { limits } : {});
+      const i = await inspect(bytes, limits ? { limits } : {});
+      expect(i.sheets[1]!.cells).toBe(500_000);
+      expect(i.sheets[1]!.dimension).toBe(r.workbook.sheets[1]!.dimension);
+    }
+  }, 120_000);
+
+  it("review 3: masters without copies cost inspect about what they cost read (time ratio); past 8 Mi characters pending, about three times", async () => {
+    const time = async (fn: () => Promise<unknown>): Promise<number> => {
+      const t0 = performance.now();
+      await fn();
+      return performance.now() - t0;
+    };
+    // 6,000 x 998 characters stay under the pending-text budget; 30,000 x 998 go past it.
+    for (const [n, bound] of [
+      [6_000, 1.6],
+      [30_000, 6],
+    ] as const) {
+      const file = await masters(n, 998);
+      await read(file); // warm up
+      for (const limits of [undefined, { maxCellTextLength: 1000 }]) {
+        const o = limits ? { limits } : {};
+        const r = Math.min(await time(() => read(file, o)), await time(() => read(file, o)), await time(() => read(file, o)));
+        const i = Math.min(await time(() => inspect(file, o)), await time(() => inspect(file, o)), await time(() => inspect(file, o)));
+        console.log(`${n} masters of 998 characters ${JSON.stringify(limits ?? {})}: read ${r.toFixed(0)} ms, inspect ${i.toFixed(0)} ms`);
+        expect(i).toBeLessThan(bound * r);
+      }
+    }
+  }, 300_000);
+
+  it("review 3: redefining one si many times releases the replaced master's reference records", async () => {
+    const master = Array.from({ length: 1500 }, (_, k) => `A${k + 1}`).join("+");
+    const rows: string[] = [];
+    for (let m = 1; m <= 80; m++) rows.push(`<row r="${m}"><c r="B${m}"><f t="shared" ref="B${m}:Z${m}" si="0">${master}</f></c></row>`);
+    rows.push(`<row r="81"><c r="Z81"><f t="shared" si="0"/></c></row>`);
+    const p = richParts({ rows: 1 });
+    p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData>${rows.join("")}</sheetData></worksheet>`);
+    const bytes = await zipParts(p);
+    // 1,501 records each: one live master fits 100,000; eighty counted together would not.
+    const limits = { maxCellTextLength: master.length + 2000, maxItems: 100_000 };
+    await expect(read(bytes, { limits })).resolves.toBeDefined();
+    await expect(inspect(bytes, { limits })).resolves.toMatchObject({ format: "xlsx" });
+  });
+
   it("whether a shared copy resolves (and so whether a value-less cell counts) is decided as read decides it, for every maxCellTextLength", async () => {
     // A master in C3 shared down and across; copies near the sheet's edges grow longer (XFD1048576 vs A1).
     const master = Array.from({ length: 40 }, (_, k) => `A${k + 1}`).join("+");

@@ -1,7 +1,7 @@
 // JSE-62: the compiled shifter gives exactly what the 2.3.0 shifter gave, for
 // every formula and offset, while each copy costs its own length once.
 import { describe, expect, it } from "vitest";
-import { canShift, colLetters, colNumber, compileFormula, lengthParts, shiftCompiled, shiftedLength, shiftedLengthRange, shiftFormula, shiftWork } from "../../src/internal/read/formula";
+import { canShift, colLetters, colNumber, compileFormula, formulaShape, lengthParts, partsOf, shiftCompiled, shiftedLength, shiftedLengthRange, shiftFormula, shiftWork } from "../../src/internal/read/formula";
 
 const MAX_ROW = 1_048_576;
 const MAX_COL = 16_384;
@@ -213,8 +213,8 @@ describe("the compiled shifter equals the 2.3.0 shifter", () => {
   });
 });
 
-describe("lengthParts / shiftedLength (JSE-71): a copy's exact length without its text", () => {
-  it("equals the length of the copy shiftCompiled builds, and lies in shiftedLengthRange, for 5,000 seeded formulas and offsets", () => {
+describe("lengthParts, formulaShape / shiftedLength (JSE-71): a copy's exact length without its text", () => {
+  it("equals the length of the copy shiftCompiled builds, and lies in shiftedLengthRange, for 20,000 seeded formulas and offsets", () => {
     let seed = 71;
     const rnd = (n: number) => {
       seed = (seed * 1103515245 + 12345) & 0x7fffffff;
@@ -234,20 +234,35 @@ describe("lengthParts / shiftedLength (JSE-71): a copy's exact length without it
       }
     };
     let checked = 0;
-    for (let k = 0; k < 5_000; k++) {
-      const formula = Array.from({ length: 1 + rnd(6) }, () => (rnd(4) ? ref() : `"t${rnd(9)}"`)).join(rnd(2) ? "+" : ",");
+    for (let k = 0; k < 20_000; k++) {
+      const noise = ["SUM(", ")", "'It''s'!", "[1]Sheet1!", "Table1[[#This Row],[Col]]", "a1", "$b$2", "ABCD12", "1E5", "$", "_x", "A1B2", "R1C1", "XFE1", "A0", "A01", "Sheet1!", "\"q\"\"q\"", ".5", "IF(", ":", "!", "aa:zz", "1:$3", "$A$1:$B$2", "XFD1048576"];
+      const formula = Array.from({ length: 1 + rnd(8) }, () => (rnd(3) ? ref() : rnd(2) ? `"t${rnd(9)}"` : noise[rnd(noise.length)]!)).join(["+", ",", "", " ", "*"][rnd(5)]!);
       const c = compileFormula(formula);
       const dRow = rnd(2) ? rnd(40) - 20 : rnd(2_000_000) - 1_000_000;
       const dCol = rnd(2) ? rnd(40) - 20 : rnd(30_000) - 15_000;
+      const shapeAny = formulaShape(formula, true);
+      expect([shapeAny.min, shapeAny.max], formula).toEqual(shiftedLengthRange(c));
+      expect([shapeAny.rowMin, shapeAny.rowMax, shapeAny.colMin, shapeAny.colMax], formula).toEqual([c.rowMin, c.rowMax, c.colMin, c.colMax]);
+      expect([shapeAny.fixed, [...partsOf(shapeAny.keys)].join()], formula).toEqual([lengthParts(c).fixed, sortedTriples(lengthParts(c).parts)]);
       if (!canShift(c, dRow, dCol)) continue;
       const text = shiftCompiled(c, dRow, dCol) as string;
       const { fixed, parts } = lengthParts(c);
       expect(shiftedLength(fixed, parts, dRow, dCol), `${formula} by ${dRow},${dCol}`).toBe(text.length);
+      const shape = formulaShape(formula, true);
+      expect([shape.min, shape.max], formula).toEqual(shiftedLengthRange(c));
+      expect(shiftedLength(shape.fixed, partsOf(shape.keys), dRow, dCol), formula).toBe(text.length);
+      expect([shape.rowMin, shape.rowMax, shape.colMin, shape.colMax]).toEqual([c.rowMin, c.rowMax, c.colMin, c.colMax]);
       const [min, max] = shiftedLengthRange(c);
       expect(text.length).toBeGreaterThanOrEqual(min);
       expect(text.length).toBeLessThanOrEqual(max);
       checked++;
     }
     expect(checked).toBeGreaterThan(1_000);
+    function sortedTriples(parts: Int32Array): string {
+      const t: number[][] = [];
+      for (let k = 0; k < parts.length; k += 3) t.push([parts[k]!, parts[k + 1]!, parts[k + 2]!]);
+      t.sort((x, y) => x[1]! * 2 + x[0]! - (y[1]! * 2 + y[0]!));
+      return t.flat().join();
+    }
   });
 });

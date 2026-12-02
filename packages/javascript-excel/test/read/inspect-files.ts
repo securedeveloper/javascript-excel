@@ -354,6 +354,32 @@ export function hostileFiles(): Hostile[] {
       return zipParts(p);
     },
   });
+  files.push({
+    name: "declaration with two encodings in the worksheet (read accepts)",
+    bytes: () => {
+      const p = richParts();
+      p.set("xl/worksheets/sheet2.xml", (p.get("xl/worksheets/sheet2.xml") as string).replace('<?xml version="1.0"?>', '<?xml version="1.0" encoding="UTF-8" encoding="UTF-7"?>'));
+      return zipParts(p);
+    },
+  });
+  files.push({
+    name: "declaration after a comment in a drawing",
+    bytes: () => {
+      const p = richParts();
+      p.set("xl/drawings/drawing1.xml", `<!-- c --><?xml version="1.0" encoding="UTF-7"?><r/>`);
+      return zipParts(p);
+    },
+  });
+  files.push({
+    name: "20,000 shared-formula masters of their own si",
+    bytes: () => {
+      const p = richParts();
+      const rows = Array.from({ length: 20_000 }, (_, k) => `<row r="${k + 1}"><c r="A${k + 1}"><f t="shared" si="${k}" ref="A1">1</f></c></row>`).join("");
+      p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData>${rows}</sheetData></worksheet>`);
+      return zipParts(p);
+    },
+    limits: { maxItems: 5_000 },
+  });
   // Zip limits.
   files.push({ name: "maxInputBytes", bytes: () => zipParts(richParts()), limits: { maxInputBytes: 1000 } });
   files.push({ name: "maxEntries", bytes: () => zipParts(richParts()), limits: { maxEntries: 5 } });
