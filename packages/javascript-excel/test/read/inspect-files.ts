@@ -326,6 +326,34 @@ export function hostileFiles(): Hostile[] {
       return zipParts(p);
     },
   });
+  // The kinds the package scan reports (JSE-72): each in a file of its own, and all at once.
+  for (const [name, edit] of JSE72_KINDS) {
+    files.push({
+      name: `kind: ${name}`,
+      bytes: () => {
+        const p = richParts();
+        edit(p);
+        return zipParts(p);
+      },
+    });
+  }
+  files.push({
+    name: "kind: every package-scan kind at once",
+    bytes: () => {
+      const p = richParts({ format: "xlsm" });
+      for (const [, edit] of JSE72_KINDS) edit(p);
+      return zipParts(p);
+    },
+  });
+  files.push({
+    name: "equivalent part names (read refuses with ZIP_INVALID)",
+    bytes: () => {
+      const p = richParts();
+      p.set("xl/media/image%31.png", new Uint8Array([1, 2, 3]));
+      p.set("xl/media/image1.png", new Uint8Array([1, 2, 3]));
+      return zipParts(p);
+    },
+  });
   // Zip limits.
   files.push({ name: "maxInputBytes", bytes: () => zipParts(richParts()), limits: { maxInputBytes: 1000 } });
   files.push({ name: "maxEntries", bytes: () => zipParts(richParts()), limits: { maxEntries: 5 } });
@@ -552,3 +580,51 @@ export function storedBlocks(data: Uint8Array, first: number, empty: number): Ui
   }
   return out;
 }
+
+const appendRel = (p: Parts, relsPart: string, rel: string): void => {
+  const current = p.get(relsPart);
+  p.set(relsPart, typeof current === "string" ? current.replace("</Relationships>", `${rel}</Relationships>`) : rels([rel]));
+};
+const override = (p: Parts, part: string, type: string): void => {
+  p.set("[Content_Types].xml", (p.get("[Content_Types].xml") as string).replace("</Types>", `<Override PartName="/${part}" ContentType="${type}"/></Types>`));
+};
+
+/** Edits of `richParts` that add one kind the package scan (JSE-72) reports. */
+export const JSE72_KINDS: ReadonlyArray<[string, (p: Parts) => void]> = [
+  ["activeX (control relationship, ActiveX binary)", (p) => {
+    appendRel(p, "xl/worksheets/_rels/sheet1.xml.rels", rel("rIdAx", "control", "../activeX/activeX1.xml"));
+    p.set("xl/activeX/activeX1.xml", `<?xml version="1.0"?><ax:ocx xmlns:ax="http://schemas.microsoft.com/office/2006/activeX" ax:classid="{8BD21D40-EC42-11CE-9E0D-00AA006002F3}"/>`);
+    override(p, "xl/activeX/activeX1.xml", "application/vnd.ms-office.activeX+xml");
+    appendRel(p, "xl/activeX/_rels/activeX1.xml.rels", rel("rId1", "http://schemas.microsoft.com/office/2006/relationships/activeXControlBinary", "activeX1.bin"));
+    p.set("xl/activeX/activeX1.bin", new Uint8Array([1, 2, 3, 4]));
+  }],
+  ["embeddedPackage (package relationship to a .docx)", (p) => {
+    appendRel(p, "xl/worksheets/_rels/sheet1.xml.rels", rel("rIdPk", "package", "../embeddings/Document1.docx"));
+    p.set("xl/embeddings/Document1.docx", new Uint8Array([0x50, 0x4b, 0x05, 0x06, ...new Uint8Array(18)]));
+  }],
+  ["customUI (ribbon extensibility)", (p) => {
+    appendRel(p, "_rels/.rels", rel("rIdUi", "http://schemas.microsoft.com/office/2007/relationships/ui/extensibility", "customUI/customUI14.xml"));
+    p.set("customUI/customUI14.xml", `<?xml version="1.0"?><customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui"><ribbon/></customUI>`);
+  }],
+  ["webExtension (task pane add-in)", (p) => {
+    appendRel(p, "_rels/.rels", rel("rIdWe", "http://schemas.microsoft.com/office/2011/relationships/webextensiontaskpanes", "xl/webextensions/taskpanes.xml"));
+    p.set("xl/webextensions/taskpanes.xml", `<?xml version="1.0"?><wetp:taskpanes xmlns:wetp="http://schemas.microsoft.com/office/webextensions/taskpanes/2010/11"/>`);
+  }],
+  ["unreferencedPart (an orphan part)", (p) => {
+    p.set("xl/orphan/payload.bin", new Uint8Array([9, 9, 9]));
+  }],
+  ["invalidPartName (a name OPC forbids)", (p) => {
+    p.set("xl/media/x.", new Uint8Array([7]));
+  }],
+  ["macrosheet (Excel's xlMacrosheet relationship)", (p) => {
+    appendRel(p, "xl/_rels/workbook.xml.rels", rel("rIdM", "http://schemas.microsoft.com/office/2006/relationships/xlMacrosheet", "macrosheets/sheet7.xml"));
+    p.set("xl/workbook.xml", (p.get("xl/workbook.xml") as string).replace("</sheets>", '<sheet name="M7" sheetId="77" r:id="rIdM"/></sheets>'));
+    p.set("xl/macrosheets/sheet7.xml", `<?xml version="1.0"?><xm:macrosheet xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><sheetData/></xm:macrosheet>`);
+  }],
+  ["vbaProject family (a VBA signature)", (p) => {
+    appendRel(p, "xl/_rels/workbook.xml.rels", rel("rIdV", "http://schemas.microsoft.com/office/2006/relationships/vbaProject", "vbaProject.bin"));
+    p.set("xl/vbaProject.bin", new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]));
+    appendRel(p, "xl/_rels/vbaProject.bin.rels", rel("rId1", "http://schemas.microsoft.com/office/2006/relationships/vbaProjectSignature", "vbaProjectSignature.bin"));
+    p.set("xl/vbaProjectSignature.bin", new Uint8Array([1]));
+  }],
+];

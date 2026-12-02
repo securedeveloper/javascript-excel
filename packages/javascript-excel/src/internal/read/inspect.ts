@@ -9,8 +9,9 @@
  * whatever readImpl learns to check or report, inspect does too. Only once
  * that read has succeeded come the checks read does not make:
  * - every XML part (by content type, by name, or as the target of a
- *   relationship of a kind that is not binary), including the parts read
- *   parses, must be in UTF-8 or UTF-16, as OPC requires;
+ *   relationship of a kind that is not binary, from the relationships read's
+ *   package scan parsed), including the parts read parses, must be in UTF-8
+ *   or UTF-16, as OPC requires;
  * - every zip entry the read did not parse, or parsed only up to an error it
  *   forgave (a broken optional part), is inflated (zip limits, CRC) and its
  *   bytes searched for `<!DOCTYPE`, whatever its name or content type.
@@ -21,7 +22,7 @@ import type { InspectedSheet, InspectFormat, InspectOptions, InspectResult } fro
 import type { ExcelPartKind } from "../../warnings";
 import { excerpt } from "../excerpt";
 import { newDecoder, PARSE_SLICE, withPart, type ReadContext } from "./context";
-import type { Package } from "./opc";
+import { partKey, type Package } from "./opc";
 import { readImpl, type InspectSink } from "./reader";
 import type { ZipEntryInfo } from "../zip/read";
 
@@ -37,26 +38,27 @@ const DOCTYPE_TAIL = 32;
 /** Reads bytes as characters one to one (windows-1252: ASCII and NUL map to themselves). */
 const BYTES = new TextDecoder("latin1");
 
-/** Relationship kinds whose target is not XML. Every other internal target is treated as an XML part. */
+/** Relationship kinds (lower case) whose target is not XML. Every other internal target is treated as an XML part. */
 const BINARY_KINDS: ReadonlySet<string> = new Set([
   "image",
-  "oleObject",
+  "oleobject",
   "package",
-  "vbaProject",
-  "vbaProjectSignature",
-  "vbaProjectSignatureAgile",
-  "vbaProjectSignatureV3",
-  "printerSettings",
-  "activeXControlBinary",
+  "vbaproject",
+  "vbaprojectsignature",
+  "vbaprojectsignatureagile",
+  "vbaprojectsignaturev3",
+  "attachedtoolbars",
+  "printersettings",
+  "activexcontrolbinary",
   "thumbnail",
   "font",
   "media",
   "audio",
   "video",
   "hyperlink",
-  "attachedTemplate",
-  "externalLinkPath",
-  "xlBinaryIndex",
+  "attachedtemplate",
+  "externallinkpath",
+  "xlbinaryindex",
 ]);
 
 /** Parts whose content type or name says XML. */
@@ -123,22 +125,26 @@ export async function inspectImpl(bytes: Uint8Array, options?: InspectOptions): 
     sheets: [],
     sniff: (part, first) => note(part, signatureEncoding(first)),
     declared: (part, declaration) => note(part, declaredEncoding(declaration)),
-    // Relationship parts read parses are used as they are, not parsed (and counted toward maxTotalBytes) again.
+    // read parses every relationships part once (the package scan, scan.ts): their relationships are used as they are,
+    // and the parts are not inflated (and counted toward maxTotalBytes) again.
     relsParsed: (part, rels) => {
       relsDone.add(part);
-      for (const r of rels) if (!r.external && !BINARY_KINDS.has(r.kind)) xmlTargets.add(r.target.toLowerCase());
+      for (const r of rels) {
+        if (r.external || r.tooLong || r.target === "" || BINARY_KINDS.has(r.kind.toLowerCase())) continue;
+        xmlTargets.add(partKey(r.target));
+        if (r.altTarget !== undefined) xmlTargets.add(partKey(r.altTarget));
+      }
     },
   };
   const { workbook } = await readImpl(bytes, { limits: options?.limits, signal: options?.signal }, { inspect: sink });
   const ctx = sink.ctx!;
   const pkg = sink.pkg!;
-  await relationshipTargets(ctx, pkg, sink, relsDone);
   if (badEncoding) throw encodingError(badEncoding.part, badEncoding.encoding);
   for (const entry of ctx.zip.entries) {
-    if (ctx.consumed.has(entry.name) && !sink.broken.has(entry.name)) continue;
+    if ((ctx.consumed.has(entry.name) || relsDone.has(entry.name)) && !sink.broken.has(entry.name)) continue;
     const pause = ctx.step();
     if (pause) await pause;
-    await scanPart(ctx, entry, isXmlByName(pkg, entry.name) || xmlTargets.has(entry.name.toLowerCase()));
+    await scanPart(ctx, entry, isXmlByName(pkg, entry.name) || xmlTargets.has(pkg.keyOf(entry)));
   }
   const kinds = new Set<ExcelPartKind>();
   for (const w of sink.unsupported) if (w.partKind !== undefined) kinds.add(w.partKind);
@@ -159,32 +165,6 @@ export async function inspectImpl(bytes: Uint8Array, options?: InspectOptions): 
     cells: ctx.cells,
     sharedStrings: sink.sharedStrings,
   };
-}
-
-/**
- * The parts (lower case) that some relationship of the package targets with
- * a kind that is not binary: XML parts, whatever their names. Every
- * relationship part is parsed, as read parses the ones it needs; one read
- * does not need and that is not well-formed is left to the byte search (as a
- * broken part), not refused, as read would not refuse it.
- */
-async function relationshipTargets(ctx: ReadContext, pkg: Package, sink: InspectSink, done: ReadonlySet<string>): Promise<void> {
-  for (const name of pkg.partNames) {
-    const m = /^(.*?)_rels\/([^/]+)\.rels$/i.exec(name);
-    if (!m || done.has(name)) continue;
-    const pause = ctx.step();
-    if (pause) await pause;
-    try {
-      // Its relationships reach the targets through sink.relsParsed.
-      await pkg.rels(`${m[1]}${m[2]}`);
-    } catch (err) {
-      if (err instanceof FormatError && err.code === "XML_MALFORMED") {
-        sink.broken.add(name);
-        continue;
-      }
-      throw err;
-    }
-  }
 }
 
 /**

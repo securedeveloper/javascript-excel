@@ -66,7 +66,7 @@ describe("inspect vs read: the differential test", () => {
 
   it("the hostile files are refused by inspect under their limits", async () => {
     for (const h of hostileFiles()) {
-      if (/^(xlsm|xltm|xltx|macro sheet|external link|connections|OLE object|query table|everything at once|malformed \(optional\))/.test(h.name)) continue;
+      if (/^(kind:|xlsm|xltm|xltx|macro sheet|external link|connections|OLE object|query table|everything at once|malformed \(optional\))/.test(h.name)) continue;
       const i = await outcome(inspect(await h.bytes(), h.limits ? { limits: h.limits } : {}));
       expect(i.err, h.name).toBeDefined();
       expect(isExcelError(i.err), `${h.name}: ${describeError(i.err)}`).toBe(true);
@@ -78,6 +78,32 @@ describe("inspect vs read: the differential test", () => {
       const i = await outcome(inspect(await h.bytes()));
       expect((i.err as { code?: string }).code, h.name).toMatch(/^XML_(DTD_FORBIDDEN|MALFORMED)$/);
     }
+  });
+
+  it("every kind the package scan reports (JSE-72) is reported by read and, the same, by inspect", async () => {
+    const want = ["activeX", "embeddedPackage", "customUI", "webExtension", "unreferencedPart", "invalidPartName", "macrosheet", "vbaProject"];
+    const seen = new Set<string>();
+    for (const h of hostileFiles().filter((f) => f.name.startsWith("kind:"))) {
+      const bytes = await h.bytes();
+      const [r, i] = [await read(bytes), await inspect(bytes)];
+      const unsupported = r.warnings.filter((w) => w.code === "UNSUPPORTED_PART");
+      expect(i.warnings, h.name).toEqual(unsupported);
+      expect(i.partKinds, h.name).toEqual([...new Set(unsupported.map((w) => w.partKind))]);
+      for (const k of i.partKinds) seen.add(k);
+      const orphan = unsupported.find((w) => w.partKind === "unreferencedPart");
+      if (orphan) expect(i.warnings.find((w) => w.partKind === "unreferencedPart")!.parts).toEqual(orphan.parts);
+    }
+    for (const k of want) expect([...seen], k).toContain(k);
+  });
+
+  it("equivalent part names: inspect throws ZIP_INVALID as read does", async () => {
+    const h = hostileFiles().find((f) => f.name.startsWith("equivalent part names"))!;
+    const bytes = await h.bytes();
+    const r = await outcome(read(bytes));
+    expect((r.err as { code?: string }).code).toBe("ZIP_INVALID");
+    const i = await outcome(inspect(bytes));
+    expect((i.err as { code?: string; details?: unknown }).code).toBe("ZIP_INVALID");
+    expect((i.err as { details?: unknown }).details).toEqual((r.err as { details?: unknown }).details);
   });
 
   it("the part kinds files report what read reports", async () => {
