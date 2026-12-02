@@ -647,6 +647,9 @@ export const JSE72_KINDS: ReadonlyArray<[string, (p: Parts) => void]> = [
     p.set("xl/workbook.xml", (p.get("xl/workbook.xml") as string).replace("</sheets>", '<sheet name="M7" sheetId="77" r:id="rIdM"/></sheets>'));
     p.set("xl/macrosheets/sheet7.xml", `<?xml version="1.0"?><xm:macrosheet xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><sheetData/></xm:macrosheet>`);
   }],
+  ["externalTarget (JSE-85: a linked picture under a drawing)", (p) => {
+    appendRel(p, "xl/drawings/_rels/drawing1.xml.rels", rel("rIdLk", "image", "https://tracker.example/pixel.png", true));
+  }],
   ["vbaProject family (a VBA signature)", (p) => {
     appendRel(p, "xl/_rels/workbook.xml.rels", rel("rIdV", "http://schemas.microsoft.com/office/2006/relationships/vbaProject", "vbaProject.bin"));
     p.set("xl/vbaProject.bin", new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]));

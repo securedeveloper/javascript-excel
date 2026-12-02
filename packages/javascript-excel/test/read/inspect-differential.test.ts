@@ -81,7 +81,7 @@ describe("inspect vs read: the differential test", () => {
   });
 
   it("every kind the package scan reports (JSE-72) is reported by read and, the same, by inspect", async () => {
-    const want = ["activeX", "embeddedPackage", "customUI", "webExtension", "unreferencedPart", "invalidPartName", "macrosheet", "vbaProject"];
+    const want = ["activeX", "embeddedPackage", "customUI", "webExtension", "unreferencedPart", "invalidPartName", "macrosheet", "vbaProject", "externalTarget"];
     const seen = new Set<string>();
     for (const h of hostileFiles().filter((f) => f.name.startsWith("kind:"))) {
       const bytes = await h.bytes();
@@ -92,6 +92,8 @@ describe("inspect vs read: the differential test", () => {
       for (const k of i.partKinds) seen.add(k);
       const orphan = unsupported.find((w) => w.partKind === "unreferencedPart");
       if (orphan) expect(i.warnings.find((w) => w.partKind === "unreferencedPart")!.parts).toEqual(orphan.parts);
+      const external = unsupported.find((w) => w.partKind === "externalTarget");
+      if (external) expect(external).toMatchObject({ parts: ["xl/drawings/_rels/drawing1.xml.rels"], relationshipTypes: ["http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"] });
     }
     for (const k of want) expect([...seen], k).toContain(k);
   });

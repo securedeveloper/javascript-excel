@@ -42,7 +42,10 @@ export type ExcelWarningCode =
  * adds are named for what they are: `'activeX'` (ActiveX controls),
  * `'embeddedPackage'` (embedded files), `'customUI'` (ribbon customisation),
  * `'webExtension'` (Office web add-ins), `'invalidPartName'` (a part name,
- * relationship target, Override PartName or relationship OPC forbids) and `'unreferencedPart'` (a part no relationship reaches). Kinds may be added in a minor
+ * relationship target, Override PartName or relationship OPC forbids) and `'unreferencedPart'` (a part no relationship reaches).
+ * `'externalTarget'` (since 2.6) is a relationship with `TargetMode="External"`
+ * that no other kind covers and is not a hyperlink, such as a linked picture
+ * Excel fetches when the file is opened. Kinds may be added in a minor
  * release, so a `switch` over it needs a `default` branch.
  */
 export type ExcelPartKind =
@@ -81,7 +84,9 @@ export type ExcelPartKind =
   | "customUI"
   | "webExtension"
   | "invalidPartName"
-  | "unreferencedPart";
+  | "unreferencedPart"
+  // a relationship to a target outside the package (UNSUPPORTED_PART, since 2.6)
+  | "externalTarget";
 
 /** What the warning cap left out; on `WARNINGS_TRUNCATED` only. */
 export interface DroppedWarnings {
@@ -111,10 +116,20 @@ export interface ExcelWarning {
   /**
    * On `UNSUPPORTED_PART` with `partKind` `'unreferencedPart'` or
    * `'invalidPartName'` (since 2.5): every such name, in the order found
-   * (`part` is the first). Each is a zip entry name, at most once, so the
+   * (`part` is the first). With `'externalTarget'` (since 2.6): every
+   * relationships part that holds such a relationship, in the order the
+   * package scan reads them. Each is a zip entry name, at most once, so the
    * list is bounded by `maxEntries`.
    */
   parts?: string[] | undefined;
+  /**
+   * On `UNSUPPORTED_PART` with `partKind` `'externalTarget'` (since 2.6): the
+   * relationship types of those relationships, the first 16 distinct ones
+   * (compared without regard to case), each as written when it is at most
+   * 128 characters, else its first 64, `…` and its length. Targets are never
+   * included.
+   */
+  relationshipTypes?: string[] | undefined;
   /**
    * On `WARNINGS_TRUNCATED`: counts of the warnings that were not recorded. The
    * counts are final in the returned `warnings` only. `read` calls `onWarning`
