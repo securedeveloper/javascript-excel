@@ -130,6 +130,7 @@ describe("parts no relationship reaches (partKind 'unreferencedPart')", () => {
         message: 'The package contains 1 part that no relationship refers to ("xl/vbaProject.bin"), which is not read.',
         part: "xl/vbaProject.bin",
         partKind: "unreferencedPart",
+        parts: ["xl/vbaProject.bin"],
       },
     ]);
   });
@@ -142,6 +143,7 @@ describe("parts no relationship reaches (partKind 'unreferencedPart')", () => {
     });
     expect(unsupported(r.warnings)).toEqual([["unreferencedPart", "payload.exe"]]);
     expect(r.warnings[0]!.message).toBe('The package contains 2 parts that no relationship refers to (first: "payload.exe"), which are not read.');
+    expect(r.warnings[0]!.parts).toEqual(["payload.exe", "xl/media/x.dat"]);
   });
 
   it("parts reached only through an unreferenced part are unreferenced too", async () => {
@@ -163,17 +165,20 @@ describe("parts no relationship reaches (partKind 'unreferencedPart')", () => {
     expect(r.warnings[1]!.message).toMatch(/^The package contains 2 parts/);
   });
 
-  it.each([["[TRASH]/0000.dat"], ["%5Btrash%5D/0000.dat"], ["xl/[trash]/0000.dat"]])("only the exact [trash]/ folder at the root is exempt: %s is reported", async (name) => {
+  it.each([["[trash]/0000.dat"], ["[TRASH]/0000.dat"], ["%5Btrash%5D/0000.dat"], ["xl/[trash]/0000.dat"]])("Office's discarded parts are not exempt: %s is reported", async (name) => {
     const r = await readOf({ sheets: [CELL], parts: { [name]: "x" } });
     expect(unsupported(r.warnings)).toEqual([["unreferencedPart", name]]);
   });
 
-  it("Office's [trash] folder, relationships parts of reached parts and [Content_Types].xml are not reported", async () => {
-    const r = await readOf({
-      sheets: [CELL],
-      sheetRels: { 0: [["rH", "hyperlink", "https://example.com", true]] },
-      parts: { "[trash]/0000.dat": new Uint8Array([1, 2, 3]) },
-    });
+  it("every unreferenced name is in `parts`, so a consumer can tolerate [trash]/ itself", async () => {
+    const r = await readOf({ sheets: [CELL], parts: { "[trash]/0000.dat": "x", "[trash]/0001.dat": "y" } });
+    const w = r.warnings.find((x) => x.partKind === "unreferencedPart")!;
+    expect(w.parts).toEqual(["[trash]/0000.dat", "[trash]/0001.dat"]);
+    expect(w.parts!.every((n) => n.startsWith("[trash]/"))).toBe(true);
+  });
+
+  it("relationships parts of reached parts and [Content_Types].xml are not reported", async () => {
+    const r = await readOf({ sheets: [CELL], sheetRels: { 0: [["rH", "hyperlink", "https://example.com", true]] } });
     expect(r.warnings).toEqual([]);
   });
 
@@ -210,19 +215,140 @@ describe("part names: percent-encoding and equivalence (OPC)", () => {
     expect(unsupported(r.warnings)).toEqual([["drawing", "xl/drawings/drawing1.xml"]]);
   });
 
-  it.each([
-    ["%2E%2E is a name, not a parent folder", "%2E%2E/evil.bin", "xl/evil.bin"],
-    ["%2F is not a folder separator", "../media/a%2Fb.bin", "xl/media/a/b.bin"],
-    ["%5C is not a folder separator", "../media/a%5Cb.bin", "xl/media/a/b.bin"],
-    ["double encoding is decoded once", "../media/%2541.bin", "xl/media/A.bin"],
-  ])("%s: an encoded target does not reach another part", async (_, target, entry) => {
-    const r = await readOf(withDrawing([target], { [entry]: "x" }));
-    expect(unsupported(r.warnings)).toEqual([["drawing", "xl/drawings/drawing1.xml"], ["unreferencedPart", entry]]);
+  it("double encoding is decoded once: %2541 does not reach A", async () => {
+    const r = await readOf(withDrawing(["../media/%2541.bin"], { "xl/media/A.bin": "x" }));
+    expect(unsupported(r.warnings)).toEqual([["drawing", "xl/drawings/drawing1.xml"], ["unreferencedPart", "xl/media/A.bin"]]);
   });
 
-  it("two entries with equivalent names do not count as one reached part: the later one is unreferenced", async () => {
-    const r = await readOf(withDrawing(["../media/a%20b.bin"], { "xl/media/a b.bin": "1", "xl/media/a%20b.bin": "2" }));
-    expect(unsupported(r.warnings)).toEqual([["drawing", "xl/drawings/drawing1.xml"], ["unreferencedPart", "xl/media/a%20b.bin"]]);
+  it("names are decoded once on both sides: a target %2561 no longer matches an entry %61 (2.4.0 matched it by decoding only the target)", async () => {
+    const r = await readOf(withDrawing(["../media/%2561.bin"], { "xl/media/%61.bin": "x" }));
+    expect(unsupported(r.warnings)).toEqual([["drawing", "xl/drawings/drawing1.xml"], ["unreferencedPart", "xl/media/%61.bin"]]);
+  });
+
+  it("a name with a literal % that is not an escape is decoded once (2.4.0 read it)", async () => {
+    const sheet = '<sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData>';
+    const bytes = await build({
+      sheets: [CELL],
+      override: {
+        "xl/_rels/workbook.xml.rels": rels([["rS1", "worksheet", "worksheets/%%34%31s.xml"]]),
+        "xl/worksheets/sheet1.xml": null,
+        "xl/worksheets/%%34%31s.xml": `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${sheet}</worksheet>`,
+      },
+    });
+    const r = await read(bytes);
+    expect(r.warnings).toEqual([]);
+    expect(r.workbook.sheets[0]!.rows[0]![0]!.value).toBe(7);
+  });
+
+  it("a workbook part named with a literal % is found (2.4.0 read it)", async () => {
+    const bytes = await build({
+      sheets: [CELL],
+      override: {
+        "_rels/.rels": rels([["rId1", "officeDocument", "xl/%%34%31workbook.xml"]]),
+        "xl/workbook.xml": null,
+        "xl/%%34%31workbook.xml": `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${REL}"><sheets><sheet name="S" sheetId="1" r:id="rS1"/></sheets></workbook>`,
+        "xl/_rels/workbook.xml.rels": null,
+        "xl/_rels/%%34%31workbook.xml.rels": rels([["rS1", "worksheet", "worksheets/sheet1.xml"]]),
+      },
+    });
+    const r = await read(bytes);
+    expect(r.workbook.sheets.map((s) => s.name)).toEqual(["S"]);
+    expect(r.warnings).toEqual([]);
+  });
+
+  it.each([
+    ["differ in percent-encoding", "xl/media/a b.bin", "xl/media/a%20b.bin"],
+    ["differ in encoded brackets (a relationships part)", "%5Btrash%5D/_rels/d.xml.rels", "[trash]/_rels/d.xml.rels"],
+  ])("two entries whose names %s are an invalid package: ZIP_INVALID", async (_, a, b) => {
+    const bytes = await build(withDrawing([], { [a]: "1", [b]: "2" }));
+    await expect(read(bytes)).rejects.toMatchObject({ name: "FormatError", code: "ZIP_INVALID" });
+  });
+});
+
+describe("names OPC forbids (partKind 'invalidPartName')", () => {
+  const withDrawing = (target: string, parts: Record<string, string | Uint8Array>): BuildOptions => ({
+    sheets: [CELL],
+    sheetRels: { 0: [["rD", "drawing", "../drawings/drawing1.xml"]] },
+    parts: { "xl/drawings/drawing1.xml": "<x/>", "xl/drawings/_rels/drawing1.xml.rels": rels([["r0", "image", target]]), ...parts },
+  });
+  const ACTIVE = rels([["rO", "oleObject", "/xl/embeddings/oleObject1.bin"], ["rP", "package", "/xl/embeddings/doc.docx"]]);
+  const EMB = { "xl/embeddings/oleObject1.bin": "o", "xl/embeddings/doc.docx": "d" };
+
+  it.each([
+    ["%2E%2E", "%2E%2E/media/x.bin", "xl/media/x.bin"],
+    ["mixed .%2E", ".%2E/media/x.bin", "xl/media/x.bin"],
+    ["%2E", "%2E/x.bin", "xl/drawings/x.bin"],
+    ["%2F", "../media/a%2Fb.bin", "xl/media/a/b.bin"],
+    ["%5C", "../media/a%5cb.bin", "xl/media/a/b.bin"],
+    ["a segment ending in a dot", "../media/x.", "xl/media/x."],
+  ])("a target with %s: reported; the part a decoder resolves it to is reached", async (_, target, entry) => {
+    const r = await readOf(withDrawing(target, { [entry]: "x" }));
+    // A zip entry whose own name is forbidden ("x.") is listed first, then the relationships part with the target.
+    const names = [...(entry.endsWith(".") ? [entry] : []), "xl/drawings/_rels/drawing1.xml.rels"];
+    expect(unsupported(r.warnings)).toEqual([["drawing", "xl/drawings/drawing1.xml"], ["invalidPartName", names[0]]]);
+    expect(r.warnings[1]!.parts).toEqual(names);
+  });
+
+  it("the reviewer's reproducer: ../%2E%2E/[trash]/d.xml scans the drawing it reaches either way", async () => {
+    const r = await readOf({
+      sheets: [CELL],
+      sheetRels: { 0: [["rD", "drawing", "../%2E%2E/[trash]/d.xml"]] },
+      parts: { "[trash]/d.xml": "<x/>", "[trash]/_rels/d.xml.rels": ACTIVE, ...EMB },
+    });
+    expect(unsupported(r.warnings).map((w) => w[0])).toEqual(["drawing", "oleObject", "embeddedPackage", "invalidPartName"]);
+  });
+
+  it("active content behind the literal reading of a target is found too", async () => {
+    const r = await readOf(withDrawing("a%2Fb.xml", { "xl/drawings/a%2Fb.xml": "<x/>", "xl/drawings/_rels/a%2Fb.xml.rels": ACTIVE, ...EMB }));
+    const kinds = unsupported(r.warnings).map((w) => w[0]);
+    expect(kinds).toEqual(["drawing", "oleObject", "embeddedPackage", "invalidPartName"]);
+    expect(r.warnings.find((w) => w.partKind === "invalidPartName")!.parts).toEqual(["xl/drawings/a%2Fb.xml", "xl/drawings/_rels/a%2Fb.xml.rels", "xl/drawings/_rels/drawing1.xml.rels"]);
+  });
+
+  it.each([["xl/a%2Fb.bin"], ["xl/a%5Cb.bin"], ["xl/%2E%2E/b.bin"], ["xl/.%2E/b.bin"], ["xl/b./c.bin"], ["xl/../b.bin"], ["xl/media/x."]])("a zip entry named %s is reported", async (name) => {
+    const r = await readOf({ sheets: [CELL], parts: { [name]: "x" } });
+    expect(unsupported(r.warnings)).toEqual([["invalidPartName", name], ["unreferencedPart", name]]);
+  });
+
+  it("a sheet behind a %2E%2E target is still read, as 2.4.0 did", async () => {
+    const bytes = await build({ sheets: [CELL], override: { "xl/_rels/workbook.xml.rels": rels([["rS1", "worksheet", "x/%2E%2E/worksheets/sheet1.xml"]]) } });
+    const r = await read(bytes);
+    expect(r.workbook.sheets[0]!.rows[0]![0]!.value).toBe(1);
+    expect(unsupported(r.warnings)).toEqual([["invalidPartName", "xl/_rels/workbook.xml.rels"]]);
+  });
+});
+
+describe("content types", () => {
+  it("equivalent Override part names: an active content type is never lost to a later passive one", async () => {
+    const r = await readOf({
+      sheets: [CELL],
+      sheetRels: { 0: [["rI", "image", "../media/a%20b.bin"]] },
+      parts: { "xl/media/a b.bin": "x" },
+      override: { "[Content_Types].xml": contentTypes({}, { "/xl/media/a%20b.bin": "application/vnd.ms-office.vbaProject", "/xl/media/a b.bin": "image/png" }) },
+    });
+    expect(unsupported(r.warnings)).toEqual([["image", "xl/media/a b.bin"], ["vbaProject", "xl/media/a b.bin"]]);
+  });
+
+  it.each([
+    ["application/vnd.ms-office.oleObject", "oleObject"],
+    ["application/vnd.ms-excel.template.macroEnabled.12", "embeddedPackage"],
+    ["application/vnd.ms-excel.addin.macroEnabled.12", "embeddedPackage"],
+    ["application/vnd.ms-word.template.macroEnabled.12", "embeddedPackage"],
+    ["application/vnd.ms-powerpoint.template.macroEnabled.12", "embeddedPackage"],
+    ["application/vnd.ms-powerpoint.slide.macroEnabled.12", "embeddedPackage"],
+    ["application/vnd.ms-powerpoint.addin.macroEnabled.12", "embeddedPackage"],
+    ["application/vnd.openxmlformats-officedocument.spreadsheetml.template", "embeddedPackage"],
+    ["application/vnd.openxmlformats-officedocument.wordprocessingml.template", "embeddedPackage"],
+    ["application/vnd.openxmlformats-officedocument.presentationml.template", "embeddedPackage"],
+    ["application/vnd.openxmlformats-officedocument.presentationml.slide", "embeddedPackage"],
+  ])("%s behind an image relationship is %s", async (contentType, kind) => {
+    const r = await readOf({
+      sheets: [CELL],
+      sheetRels: { 0: [["rI", "image", "../media/p.bin"]] },
+      parts: { "xl/media/p.bin": "x" },
+      override: { "[Content_Types].xml": contentTypes({}, { "/xl/media/p.bin": contentType }) },
+    });
+    expect(unsupported(r.warnings)).toEqual([["image", "xl/media/p.bin"], [kind, "xl/media/p.bin"]]);
   });
 });
 

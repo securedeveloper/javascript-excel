@@ -41,7 +41,8 @@ export type ExcelWarningCode =
  * in camelCase for the document-property parts. The kinds the package scan
  * adds are named for what they are: `'activeX'` (ActiveX controls),
  * `'embeddedPackage'` (embedded files), `'customUI'` (ribbon customisation),
- * `'webExtension'` (Office web add-ins) and `'unreferencedPart'` (a part no relationship reaches). Kinds may be added in a minor
+ * `'webExtension'` (Office web add-ins), `'invalidPartName'` (a part name or
+ * relationship target OPC forbids) and `'unreferencedPart'` (a part no relationship reaches). Kinds may be added in a minor
  * release, so a `switch` over it needs a `default` branch.
  */
 export type ExcelPartKind =
@@ -79,6 +80,7 @@ export type ExcelPartKind =
   | "embeddedPackage"
   | "customUI"
   | "webExtension"
+  | "invalidPartName"
   | "unreferencedPart";
 
 /** What the warning cap left out; on `WARNINGS_TRUNCATED` only. */
@@ -106,6 +108,13 @@ export interface ExcelWarning {
   ref?: string | undefined;
   /** On `MISSING_PART`, `BROKEN_OPTIONAL_PART` and `UNSUPPORTED_PART`: the kind of part. */
   partKind?: ExcelPartKind | undefined;
+  /**
+   * On `UNSUPPORTED_PART` with `partKind` `'unreferencedPart'` or
+   * `'invalidPartName'` (since 2.5): every such name, in the order found
+   * (`part` is the first). Each is a zip entry name, at most once, so the
+   * list is bounded by `maxEntries`.
+   */
+  parts?: string[] | undefined;
   /**
    * On `WARNINGS_TRUNCATED`: counts of the warnings that were not recorded. The
    * counts are final in the returned `warnings` only. `read` calls `onWarning`

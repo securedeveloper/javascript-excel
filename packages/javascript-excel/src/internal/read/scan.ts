@@ -76,6 +76,7 @@ const CONTENT_TYPES: ReadonlyMap<string, ExcelPartKind> = new Map<string, ExcelP
   ["application/vnd.ms-office.activex+xml", "activeX"],
   ["application/vnd.ms-office.activex", "activeX"],
   ["application/vnd.openxmlformats-officedocument.oleobject", "oleObject"],
+  ["application/vnd.ms-office.oleobject", "oleObject"],
   ["application/vnd.ms-office.vbaproject", "vbaProject"],
   ["application/vnd.ms-office.vbaprojectsignature", "vbaProject"],
   ["application/vnd.ms-excel.attachedtoolbars", "vbaProject"],
@@ -93,6 +94,17 @@ const CONTENT_TYPES: ReadonlyMap<string, ExcelPartKind> = new Map<string, ExcelP
   ["application/vnd.ms-excel.sheet.binary.macroenabled.12", "embeddedPackage"],
   ["application/vnd.ms-powerpoint.presentation.macroenabled.12", "embeddedPackage"],
   ["application/vnd.ms-powerpoint.slideshow.macroenabled.12", "embeddedPackage"],
+  // Templates, add-ins and slides, macro-enabled or not.
+  ["application/vnd.openxmlformats-officedocument.spreadsheetml.template", "embeddedPackage"],
+  ["application/vnd.openxmlformats-officedocument.wordprocessingml.template", "embeddedPackage"],
+  ["application/vnd.openxmlformats-officedocument.presentationml.template", "embeddedPackage"],
+  ["application/vnd.openxmlformats-officedocument.presentationml.slide", "embeddedPackage"],
+  ["application/vnd.ms-excel.template.macroenabled.12", "embeddedPackage"],
+  ["application/vnd.ms-excel.addin.macroenabled.12", "embeddedPackage"],
+  ["application/vnd.ms-word.template.macroenabled.12", "embeddedPackage"],
+  ["application/vnd.ms-powerpoint.template.macroenabled.12", "embeddedPackage"],
+  ["application/vnd.ms-powerpoint.slide.macroenabled.12", "embeddedPackage"],
+  ["application/vnd.ms-powerpoint.addin.macroenabled.12", "embeddedPackage"],
 ]);
 
 /**
@@ -134,16 +146,21 @@ export interface PackageScan {
    */
   found: ScannedPart[];
   /**
-   * Parts no relationship reaches, in zip order. Not listed: `[Content_Types].xml`,
-   * the relationships part of a reached part, and entries whose name starts
-   * with exactly `[trash]/` (Office's folder for discarded parts; any other
-   * spelling is listed). Part names are matched in canonical form
-   * (opc.ts `partKey`); an entry whose name is equivalent to an earlier
-   * entry's is listed, since no relationship can reach it. A relationships
-   * part that is not well-formed XML is listed, and the parts only it would
-   * reach are listed too.
+   * Parts no relationship reaches, in zip order (at most maxEntries). Not
+   * listed: `[Content_Types].xml` and the relationships part of a reached
+   * part. Office 2007 and 2010 could leave discarded parts under `[trash]/`;
+   * they are listed like any other. Part names are matched in canonical form
+   * (opc.ts `partKey`; equivalent zip names already failed with ZIP_INVALID).
+   * A relationships part that is not well-formed XML is listed, and the parts
+   * only it would reach are listed too.
    */
   unreferenced: string[];
+  /**
+   * Names OPC forbids (opc.ts `forbiddenName`): zip entries with such a name,
+   * in zip order, then each relationships part that holds a target with such
+   * a name, in walk order. Each is a zip entry name, listed once.
+   */
+  forbidden: string[];
 }
 
 /**
@@ -163,11 +180,14 @@ export function relationshipKindOf(rel: Relationship): ExcelPartKind | undefined
  * wins: an active content type behind a passive or unknown relationship (an
  * `image` relationship to an OLE object) is reported by its content type.
  */
-export function partKindOf(rel: Relationship, contentType: string | undefined): ExcelPartKind | undefined {
+export function partKindOf(rel: Relationship, contentTypes: readonly string[]): ExcelPartKind | undefined {
   const byRel = relationshipKindOf(rel);
   if (byRel !== undefined && REPORTED_ANYWHERE.has(byRel)) return byRel;
-  const byType = contentType === undefined ? undefined : CONTENT_TYPES.get(contentType.toLowerCase().split(";")[0]!.trim());
-  return byType ?? byRel;
+  for (const t of contentTypes) {
+    const byType = CONTENT_TYPES.get(t.toLowerCase().split(";")[0]!.trim());
+    if (byType) return byType;
+  }
+  return byRel;
 }
 
 /**
@@ -175,19 +195,28 @@ export function partKindOf(rel: Relationship, contentType: string | undefined): 
  * Reads only relationships parts (each at most once per read, through the
  * zip and XML limits of `pkg.ctx`, without marking them consumed) and the
  * content types already loaded; never inflates the parts it classifies.
- * Consults the signal per part and every 4,096 relationships. A relationships
- * part that is not well-formed XML is treated as unreferenced instead of
- * failing the read; limit and DTD errors are thrown as anywhere else.
+ * A target OPC forbids is followed both as a decoder reads it and literally,
+ * so content behind it is found either way. Consults the signal per part and
+ * every 4,096 relationships or zip entries. A relationships part that is not
+ * well-formed XML is treated as unreferenced instead of failing the read;
+ * limit and DTD errors are thrown as anywhere else.
  */
-const TRASH = "[trash]/";
-
 export async function scanPackageParts(pkg: Package): Promise<PackageScan> {
   const ctx = pkg.ctx;
   const found: ScannedPart[] = [];
   const foundKeys = new Set<string>();
-  /** Lower-case names of the parts accounted for. */
+  const forbidden = new Set<string>(pkg.forbiddenNames);
+  /** partKey of the parts accounted for. */
   const reached = new Set<string>([partKey("[Content_Types].xml")]);
   const queue: string[] = [""];
+  const visit = (target: string): void => {
+    const entry = pkg.part(target);
+    if (!entry) return;
+    const key = pkg.keyOf(entry);
+    if (reached.has(key)) return;
+    reached.add(key);
+    queue.push(entry.name);
+  };
   for (let q = 0; q < queue.length; q++) {
     const pause = ctx.step();
     if (pause) await pause;
@@ -200,39 +229,31 @@ export async function scanPackageParts(pkg: Package): Promise<PackageScan> {
       throw err;
     }
     const relsPart = pkg.part(pkg.relsPartOf(source));
-    if (relsPart) reached.add(partKey(relsPart.name));
+    if (relsPart) reached.add(pkg.keyOf(relsPart));
     for (let i = 0; i < rels.length; i++) {
       if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
       const rel = rels[i]!;
-      const kind = partKindOf(rel, rel.external ? undefined : pkg.contentType(rel.target));
-      if (kind) {
-        const part = rel.external ? source || pkg.relsPartOf(source) : rel.target;
-        const key = `${kind}\u0000${part.toLowerCase()}`;
-        if (!foundKeys.has(key)) {
-          foundKeys.add(key);
-          found.push({ kind, part, source, external: rel.external });
-        }
+      if (rel.forbidden && relsPart) forbidden.add(relsPart.name);
+      const targets = rel.external ? [] : rel.literalTarget === undefined ? [rel.target] : [rel.target, rel.literalTarget];
+      for (const target of rel.external ? [undefined] : targets) {
+        const kind = partKindOf(rel, target === undefined ? [] : pkg.contentTypes(target));
+        if (!kind) continue;
+        const part = target ?? (source || pkg.relsPartOf(source));
+        const key = `${kind}\u0000${partKey(part)}`;
+        if (foundKeys.has(key)) continue;
+        foundKeys.add(key);
+        found.push({ kind, part, source, external: rel.external });
       }
-      if (rel.external) continue;
-      const entry = pkg.part(rel.target);
-      if (!entry) continue;
-      const name = partKey(entry.name);
-      if (reached.has(name)) continue;
-      reached.add(name);
-      queue.push(entry.name);
+      for (const t of targets) visit(t);
     }
   }
   const unreferenced: string[] = [];
-  const shadowed = new Set(pkg.shadowed);
   const entries = ctx.zip.entries;
   for (let i = 0; i < entries.length; i++) {
     if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
     const e = entries[i]!;
     if (e.name.endsWith("/")) continue; // directory entries
-    // Office 2007 and 2010 moved discarded parts to "[trash]/" (exactly so, at the root).
-    if (e.name.startsWith(TRASH)) continue;
-    if (!shadowed.has(e) && reached.has(partKey(e.name))) continue;
-    unreferenced.push(e.name);
+    if (!reached.has(pkg.keyOf(e))) unreferenced.push(e.name);
   }
-  return { found, unreferenced };
+  return { found, unreferenced, forbidden: [...forbidden] };
 }

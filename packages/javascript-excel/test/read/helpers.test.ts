@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { shiftFormula } from "../../src/internal/read/formula";
 import { BUILTIN_NUM_FMTS, isDateFormat } from "../../src/numfmt";
-import { canonicalPartName, partKey, resolveTarget } from "../../src/internal/read/opc";
+import { canonicalPartName, forbiddenName, partKey, resolveTarget, resolveTargetLiteral } from "../../src/internal/read/opc";
 import { fileWidthToChars } from "../../src/internal/read/sheet";
 import { charsToFileWidth, pixelsToChars } from "../../src/internal/write/sheet-features";
 import { decodeXstring } from "../../src/internal/read/strings";
@@ -110,25 +110,53 @@ describe("ST_Xstring and relationship targets", () => {
     expect(resolveTarget("xl/", "My%20Sheet.xml")).toBe("xl/My Sheet.xml");
     expect(resolveTarget("", "../../../etc/passwd")).toBe("etc/passwd");
   });
-  it("only literal dot segments and separators structure a target; escapes stay in the name (JSE-72)", () => {
-    expect(resolveTarget("xl/drawings/", "%2E%2E/evil.bin")).toBe("xl/drawings/../evil.bin");
-    expect(resolveTarget("xl/", "a%2Fb.bin")).toBe("xl/a%2Fb.bin");
-    expect(resolveTarget("xl/", "a%5cb.bin")).toBe("xl/a%5Cb.bin");
+  it("targets: a decoder's reading (resolveTarget) and the literal one (JSE-72)", () => {
+    expect(resolveTarget("xl/drawings/", "%2E%2E/evil.bin")).toBe("xl/evil.bin");
+    expect(resolveTargetLiteral("xl/drawings/", "%2E%2E/evil.bin")).toBe("xl/drawings/../evil.bin");
+    expect(resolveTarget("xl/", "a%2Fb.bin")).toBe("xl/a/b.bin");
+    expect(resolveTargetLiteral("xl/", "a%2fb.bin")).toBe("xl/a%2Fb.bin");
+    expect(resolveTarget("xl/", "a%5cb.bin")).toBe("xl/a/b.bin");
     expect(resolveTarget("xl/", "%2541.bin")).toBe("xl/%2541.bin");
-    expect(resolveTarget("xl/", "%C3%A4%FF.png")).toBe("xl/\u00e4%FF.png");
+    expect(resolveTarget("xl/", "%C3%A4%FF.png")).toBe("xl/ä%FF.png");
+    expect(resolveTarget("xl/worksheets/", "%%34%31s.xml")).toBe("xl/worksheets/%2541s.xml");
   });
-  it("canonical part names: decoded except %2F, %5C and %25; idempotent; keys compare case-insensitively", () => {
+  it("forbidden names: encoded separators, encoded dot segments, a trailing dot", () => {
+    for (const t of ["%2E%2E/x", "%2e/x", ".%2E/x", "%2E./x", "a%2Fb", "a%5cb", "a./b", "x.", "...", "a/b%2E"]) expect(forbiddenName(t, true), t).toBe(true);
+    for (const t of ["../x", "./x", "a.b/c", "%2541", "a%20b", "%C3%A4", "[trash]/x"]) expect(forbiddenName(t, true), t).toBe(false);
+    expect(forbiddenName("xl/../b", false)).toBe(true);
+    expect(forbiddenName("xl/./b", false)).toBe(true);
+    expect(forbiddenName("xl/a\\b", false)).toBe(false);
+  });
+  it("canonical part names: decoded once, except %2F, %5C, %25, a bare % and invalid UTF-8", () => {
     for (const [raw, canon] of [
       ["xl/media/image%201.png", "xl/media/image 1.png"],
-      ["%C3%A4", "\u00e4"],
+      ["%C3%A4", "ä"],
       ["%41%2f%5c%25", "A%2F%5C%25"],
       ["%2541", "%2541"],
-      ["%FF%zz", "%FF%zz"],
+      ["%%34%31", "%2541"],
+      ["%FF%zz", "%FF%25zz"],
+      ["100%", "100%25"],
+      ["%E4%E4", "%E4%E4"],
+      ["%ED%A0%80", "%ED%A0%80"], // a surrogate
+      ["%F4%90%80%80", "%F4%90%80%80"], // above U+10FFFF
+      ["%C0%AF", "%C0%AF"], // overlong
+      ["%F0%9F%98%80", "\u{1F600}"],
     ]) {
-      expect(canonicalPartName(raw!)).toBe(canon);
-      expect(canonicalPartName(canon!)).toBe(canon);
+      expect(canonicalPartName(raw!), raw).toBe(canon);
+      expect(canonicalPartName(canon!), canon).toBe(canon);
     }
     expect(partKey("/XL/Media/%41.PNG")).toBe(partKey("xl/media/a.png"));
     expect(partKey("xl/a%2Fb")).not.toBe(partKey("xl/a/b"));
+  });
+  it("canonicalPartName is idempotent (property test over random names)", () => {
+    const tokens = ["%", "%2", "%25", "%2F", "%2f", "%5C", "%2E", "%41", "%E4", "%B8", "%AD", "%C3", "%A4", "%F0", "%9F", "%98", "%80", "%ED", "%A0", "%ZZ", "4", "1", "a", "A", "/", ".", "ä", "\\"];
+    let seed = 72;
+    const rand = (n: number) => ((seed = (seed * 1103515245 + 12345) >>> 0) >>> 8) % n;
+    for (let run = 0; run < 20_000; run++) {
+      let s = "";
+      for (let k = rand(12); k >= 0; k--) s += tokens[rand(tokens.length)];
+      const once = canonicalPartName(s);
+      expect(canonicalPartName(once), JSON.stringify(s)).toBe(once);
+    }
   });
 });

@@ -190,8 +190,9 @@ export function warnUnsupportedParts(ctx: Pick<ReadContext, "checkAbort" | "warn
 /**
  * After the sheets (JSE-72): the kinds in REPORTED_ANYWHERE that the
  * workbook's and the read sheets' relationships did not already report,
- * wherever the package scan found them, then one `unreferencedPart` warning
- * for all parts no relationship reaches.
+ * wherever the package scan found them, then one `invalidPartName` warning
+ * for all names OPC forbids and one `unreferencedPart` warning for all parts
+ * no relationship reaches, each listing every name in `parts`.
  */
 async function warnScannedParts(pkg: Package, seen: Set<string>): Promise<void> {
   const ctx = pkg.ctx;
@@ -202,6 +203,15 @@ async function warnScannedParts(pkg: Package, seen: Set<string>): Promise<void> 
     const what = SCANNED_KINDS.get(f.kind) ?? UNSUPPORTED_RELATIONSHIPS.get(f.kind)!;
     ctx.warn("UNSUPPORTED_PART", `The workbook contains ${what}, which are not read.`, { part: f.part, partKind: f.kind });
   }
+  const bad = scan.forbidden;
+  if (bad.length > 0) {
+    const first = bad[0]!;
+    const message =
+      bad.length === 1
+        ? `The package uses a part name or relationship target that OPC forbids (in "${excerpt(first)}"); it is not read.`
+        : `The package uses ${bad.length} part names or relationship targets that OPC forbids (first in "${excerpt(first)}"); they are not read.`;
+    ctx.warn("UNSUPPORTED_PART", message, { part: first, partKind: "invalidPartName", parts: bad });
+  }
   const n = scan.unreferenced.length;
   if (n > 0) {
     const first = scan.unreferenced[0]!;
@@ -209,7 +219,7 @@ async function warnScannedParts(pkg: Package, seen: Set<string>): Promise<void> 
       n === 1
         ? `The package contains 1 part that no relationship refers to ("${excerpt(first)}"), which is not read.`
         : `The package contains ${n} parts that no relationship refers to (first: "${excerpt(first)}"), which are not read.`;
-    ctx.warn("UNSUPPORTED_PART", message, { part: first, partKind: "unreferencedPart" });
+    ctx.warn("UNSUPPORTED_PART", message, { part: first, partKind: "unreferencedPart", parts: scan.unreferenced });
   }
 }
 
