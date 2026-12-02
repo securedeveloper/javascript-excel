@@ -82,6 +82,12 @@ export interface SheetOptions {
   date1904: boolean;
   /** Rows at or beyond this zero-based index are skipped (ReadOptions.maxRows). */
   maxRows: number;
+  /**
+   * false (inspect, JSE-71): every cell is converted, checked and counted as
+   * a read keeps it, then dropped; merges and selections are counted, not
+   * kept; a hyperlink is kept only when it could pass maxColumns. Default true.
+   */
+  keepCells?: boolean;
 }
 
 interface PendingCell {
@@ -212,6 +218,12 @@ export class SheetParser implements XmlHandler {
   private maxCol = -1;
   private truncated = false;
   private control: XmlControl | undefined;
+  /** opts.keepCells (default true). */
+  private readonly keep: boolean;
+  /** Cells kept (or, without keepCells, that would have been), as maxCells counts them. */
+  cellCount = 0;
+  /** Without keepCells: the rows that had properties, one bit per row (for counting each once, as `rowProps` does). */
+  private rowPropSeen: Uint8Array | undefined;
 
   constructor(
     name: string,
@@ -223,6 +235,7 @@ export class SheetParser implements XmlHandler {
   ) {
     this.sheet = { name, rows: this.rows };
     if (state && state !== "visible") this.sheet.state = state;
+    this.keep = opts.keepCells !== false;
   }
 
   // ------------------------------------------------------------------ events
@@ -272,7 +285,7 @@ export class SheetParser implements XmlHandler {
         const ref = a.get("ref");
         if (ref) {
           this.ctx.charge(1);
-          this.merges.push(cleanRange(ref));
+          if (this.keep) this.merges.push(cleanRange(ref));
         }
         return;
       }
@@ -280,7 +293,7 @@ export class SheetParser implements XmlHandler {
         if (parent === "hyperlinks") {
           const ref = a.get("ref");
           if (ref) this.ctx.charge(1); // the hyperlink, and the empty cell it may create
-          if (ref) this.hyperlinks.push({ ref: cleanRange(ref), relId: a.getPrefixed("id"), location: a.get("location"), tooltip: a.get("tooltip") });
+          if (ref && (this.keep || this.mayBeTooWide(ref))) this.hyperlinks.push({ ref: cleanRange(ref), relId: a.getPrefixed("id"), location: a.get("location"), tooltip: a.get("tooltip") });
         }
         return;
       case "sheetView":
@@ -292,7 +305,7 @@ export class SheetParser implements XmlHandler {
       case "selection":
         if (parent === "sheetView" && this.viewCount === 1) {
           this.ctx.charge(1);
-          this.selections.push({ pane: a.get("pane"), activeCell: a.get("activeCell"), sqref: a.get("sqref") });
+          if (this.keep) this.selections.push({ pane: a.get("pane"), activeCell: a.get("activeCell"), sqref: a.get("sqref") });
         }
         return;
       case "sheetFormatPr": {
@@ -461,6 +474,13 @@ export class SheetParser implements XmlHandler {
     if (Object.keys(p).length) {
       // JSE-52: one row-property object per row that has properties (with or without cells),
       // counted once even when the row appears again; maxItems, not maxCells.
+      if (!this.keep) {
+        const seen = (this.rowPropSeen ??= new Uint8Array(MAX_ROWS >> 3));
+        const bit = 1 << (this.curRow & 7);
+        if (!(seen[this.curRow >> 3]! & bit)) this.ctx.charge(1);
+        seen[this.curRow >> 3]! |= bit;
+        return;
+      }
       if (this.rowProps[this.curRow] === undefined) this.ctx.charge(1);
       this.rowProps[this.curRow] = p;
     }
@@ -618,6 +638,12 @@ export class SheetParser implements XmlHandler {
     if (!cell) return;
     if (p.col >= this.ctx.limits.maxColumns) this.tooWide(p.col, p.ref);
     this.ctx.countCell();
+    this.cellCount++;
+    if (!this.keep) {
+      this.pendingIndex = -1;
+      this.extend(p.row, p.col);
+      return;
+    }
     let row = this.rows[p.row];
     if (!row) row = this.rows[p.row] = [];
     if (row[p.col] !== undefined) {
@@ -636,10 +662,21 @@ export class SheetParser implements XmlHandler {
       if (this.pendingIndex > d.maxIndex) d.maxIndex = this.pendingIndex;
       this.pendingIndex = -1;
     }
-    if (p.row < this.minRow) this.minRow = p.row;
-    if (p.row > this.maxRow) this.maxRow = p.row;
-    if (p.col < this.minCol) this.minCol = p.col;
-    if (p.col > this.maxCol) this.maxCol = p.col;
+    this.extend(p.row, p.col);
+  }
+
+  /** Widens the sheet's dimension to a kept cell. */
+  private extend(row: number, col: number): void {
+    if (row < this.minRow) this.minRow = row;
+    if (row > this.maxRow) this.maxRow = row;
+    if (col < this.minCol) this.minCol = col;
+    if (col > this.maxCol) this.maxCol = col;
+  }
+
+  /** Without keepCells: whether a hyperlink on `ref` could fail maxColumns when the sheet is finished (attachHyperlink). */
+  private mayBeTooWide(ref: string): boolean {
+    const pos = parseRef(cleanRange(ref).split(":")[0]!);
+    return pos !== undefined && pos[1] >= this.ctx.limits.maxColumns;
   }
 
   /**
@@ -673,7 +710,9 @@ export class SheetParser implements XmlHandler {
           break;
         }
         const sst = this.sharedStrings;
-        const str = Number.isInteger(idx) && idx >= 0 ? sst[idx] : undefined;
+        const count = this.sharedStringCount;
+        // Without keepCells only the table's size is known: any string stands for the one at idx.
+        const str = Number.isInteger(idx) && idx >= 0 ? (count === undefined ? sst[idx] : idx < count ? "" : undefined) : undefined;
         if (str === undefined) {
           // The file places a cell here: counted toward maxColumns as on the deferred path
           // (ReadOptions.maxRows), where it is kept before its string resolves (JSE-68 review).
@@ -832,6 +871,8 @@ export class SheetParser implements XmlHandler {
 
   /** Set before parsing; the shared strings table. */
   sharedStrings: ReadonlyArray<string | RichText> = [];
+  /** Set instead of `sharedStrings` when they were counted, not kept (inspect, JSE-71). */
+  sharedStringCount: number | undefined;
   /** When set, shared-string cells are collected here and filled in later (ReadOptions.maxRows). */
   deferred: DeferredStrings | undefined;
 
@@ -987,6 +1028,7 @@ export class SheetParser implements XmlHandler {
     const [r, c] = pos;
     if (r >= MAX_ROWS || c >= MAX_COLS) return;
     if (c >= this.ctx.limits.maxColumns) this.tooWide(c, `${colLetters(c + 1)}${r + 1}`);
+    if (!this.keep) return;
     let row = this.rows[r];
     if (!row) row = this.rows[r] = [];
     const cell = row[c] ?? (row[c] = { type: "empty" });

@@ -8,9 +8,9 @@ import { FormatError } from "../../errors";
 import type { Cell, DefinedName, DocProperties, RichText, Sheet, Workbook } from "../../model";
 import type { ReadLimits, ReadOptions, ReadResult, SheetInfo } from "../../read";
 import type { AbortSignalLike } from "../../signal";
-import type { ExcelPartKind } from "../../warnings";
+import type { ExcelPartKind, ExcelWarning } from "../../warnings";
 import { toBytes } from "../input";
-import { openZip } from "../zip/read";
+import { openZip, type ZipEntryInfo } from "../zip/read";
 import { ReadContext } from "./context";
 import { ODS_MIME, OTHER_FORMATS, sniffContainer, WORKBOOK_FORMATS, workbookFormat, type FormatName, type WorkbookFormat } from "./formats";
 import { DEFAULT_LIMITS } from "./limits";
@@ -223,6 +223,27 @@ export interface InternalReadOptions {
    * are unchanged. For importDataset, which uses only the values.
    */
   sharedFormulaText?: "shifted" | "master";
+  /**
+   * inspect (JSE-71): the read runs as always, with every check, but keeps no
+   * cells and no shared strings; what inspect reports is collected here.
+   */
+  inspect?: InspectSink;
+}
+
+/** What a read for inspect collects (internal/read/inspect.ts). */
+export interface InspectSink {
+  /** Set once the package is open. */
+  ctx?: ReadContext;
+  pkg?: Package;
+  format?: WorkbookFormat;
+  /** Every UNSUPPORTED_PART warning, before the warning cap. */
+  unsupported: ExcelWarning[];
+  /** Parts whose XML was malformed and skipped (BROKEN_OPTIONAL_PART): not read to their end. */
+  broken: Set<string>;
+  /** Items in the shared strings table. */
+  sharedStrings: number;
+  /** Per listed worksheet, in order: its part and the cells it has. */
+  sheets: Array<{ part: string | undefined; cells: number }>;
 }
 
 export interface InternalReadResult extends ReadResult {
@@ -248,6 +269,16 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
     return ctx;
   });
   ctx.progress({ phase: "unzip", ratio: 0.02 });
+  const inspect = internal?.inspect;
+  if (inspect) {
+    inspect.ctx = ctx;
+    inspect.pkg = pkg;
+    inspect.format = format;
+    ctx.tap = (w) => {
+      if (w.code === "UNSUPPORTED_PART") inspect.unsupported.push(w);
+      else if (w.code === "BROKEN_OPTIONAL_PART" && w.part !== undefined) inspect.broken.add(w.part);
+    };
+  }
 
   const wbp = await parseWorkbook(pkg, workbookPart);
   const wbRels = await pkg.rels(workbookPart);
@@ -296,9 +327,10 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
     if (!entry) ctx.warn("MISSING_PART", `The shared strings part ${excerpt(sstRel.target)} is missing; cells that use it are empty.`, { part: sstRel.target, partKind: "sharedStrings" });
     else if (deferred) sstEntry = entry;
     else {
-      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings, Infinity, (n) => ctx.charge(n), limits.maxCellTextLength);
+      const sp = new SharedStringsParser(o.richText ?? "runs", limits.maxSharedStrings, Infinity, (n) => ctx.charge(n), limits.maxCellTextLength, !inspect);
       await ctx.parse(entry, sp);
       sst = sp.strings;
+      if (inspect) inspect.sharedStrings = sp.count;
     }
   }
 
@@ -315,6 +347,10 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   totalBytes ||= 1;
   let doneBytes = 0;
   const sheets: Array<Sheet<Cell>> = [];
+  const done = (parser: SheetParser, part: ZipEntryInfo | undefined, sheet: Sheet<Cell>): void => {
+    sheets.push(sheet);
+    inspect?.sheets.push({ part: part?.name, cells: parser.cellCount });
+  };
   for (let i = 0; i < listed.length; i++) {
     const pause = ctx.step();
     if (pause) await pause;
@@ -328,17 +364,19 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
       rawText: o.rawText === true,
       date1904: wbp.date1904,
       maxRows: o.maxRows ?? MAX_ROWS,
+      keepCells: !inspect,
     }, rel?.target ?? workbookPart);
     parser.sharedStrings = sst;
+    if (inspect) parser.sharedStringCount = inspect.sharedStrings;
     parser.deferred = deferred;
     const part = rel ? pkg.part(rel.target) : undefined;
     if (!part) {
       ctx.warn("MISSING_PART", `The part for sheet "${excerpt(entry.name)}" is missing; the sheet is empty.`, { sheet: entry.name, partKind: "worksheet" });
-      sheets.push(parser.finish([]));
+      done(parser, part, parser.finish([]));
       continue;
     }
     if (!wanted(entry.name, i)) {
-      sheets.push(parser.finish([]));
+      done(parser, part, parser.finish([]));
       continue;
     }
     const sheetRels = await pkg.rels(part.name);
@@ -351,7 +389,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
       ctx.progress({ phase: "parse", sheet: entry.name, ratio: 0.1 + 0.9 * (Math.min(base + read, totalBytes) / totalBytes) });
     });
     doneBytes += part.size;
-    sheets.push(parser.finish(sheetRels));
+    done(parser, part, parser.finish(sheetRels));
   }
   // The table counts as read either way, so it's never listed as an unparsed part.
   if (sstEntry && deferred && deferred.cells.length === 0) ctx.consumed.add(sstEntry.name);

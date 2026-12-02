@@ -31,7 +31,7 @@ export interface ProgressInfo {
   ratio: number;
 }
 
-interface TextDecoderLike {
+export interface TextDecoderLike {
   decode(input?: Uint8Array, options?: { stream?: boolean }): string;
 }
 type TextDecoderCtor = new (label?: string, options?: { fatal?: boolean }) => TextDecoderLike;
@@ -61,6 +61,8 @@ export class ReadContext {
   }
 
   private readonly onProgress: ((p: ProgressInfo) => void) | undefined;
+  /** Sees every warning before the cap applies (inspect collects UNSUPPORTED_PART with it, JSE-71). */
+  tap: ((w: ExcelWarning) => void) | undefined;
   /** Returns to the event loop about every 16 ms between chunks, so a big read does not freeze the page (JSE-24). */
   private readonly pause = createYielder();
 
@@ -75,6 +77,7 @@ export class ReadContext {
     if (where?.sheet !== undefined) w.sheet = where.sheet;
     if (where?.ref !== undefined) w.ref = where.ref;
     if (where?.partKind !== undefined) w.partKind = where.partKind;
+    this.tap?.(w);
     const kept = this.cap.add(w, (dropped) => {
       const t: ExcelWarning = { code: "WARNINGS_TRUNCATED", message: `More than maxWarnings (${this.limits.maxWarnings}) warnings; later ones were dropped.`, dropped };
       this.cap.warnings.push(t);
@@ -197,7 +200,7 @@ export function withPart(err: unknown, part: string): unknown {
   return err;
 }
 
-function newDecoder(first: Uint8Array): TextDecoderLike {
+export function newDecoder(first: Uint8Array): TextDecoderLike {
   const Ctor = (globalThis as unknown as { TextDecoder: TextDecoderCtor }).TextDecoder;
   // OOXML parts are UTF-8 or UTF-16 (with a BOM).
   if (first[0] === 0xff && first[1] === 0xfe) return new Ctor("utf-16le");

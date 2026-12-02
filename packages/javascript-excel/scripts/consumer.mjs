@@ -19,7 +19,7 @@ const specifier = (sub) => (sub === "." ? pkg.name : `${pkg.name}/${sub.slice(2)
 export const FUNCTION = Symbol("function");
 const expected = {
   ".": { VERSION: pkg.version },
-  "./read": { read: FUNCTION, readSheetNames: FUNCTION, detectFormat: FUNCTION },
+  "./read": { read: FUNCTION, readSheetNames: FUNCTION, detectFormat: FUNCTION, inspect: FUNCTION },
   "./csv": { CSV_MIME: "text/csv;charset=utf-8", parseCsv: FUNCTION, readCsv: FUNCTION, toCsv: FUNCTION, toCsvBlob: FUNCTION },
   "./dom": { fromTable: FUNCTION, download: FUNCTION, DOWNLOAD_REVOKE_DELAY_MS: 40000 },
   "./worker": { exposeWorker: FUNCTION, createWorkerClient: FUNCTION },
@@ -199,6 +199,10 @@ const full23: ReadLimits = { maxInputBytes: 1, maxEntries: 1, maxEntryBytes: 1, 
 const columnsMax: number = DEFAULT_READ_LIMITS.maxColumns;
 const columnsLimited: ReadOptions = { limits: { maxColumns: 256 } };
 void full23; void columnsMax; void columnsLimited;
+import { inspect, type InspectOptions, type InspectResult, type InspectedSheet, type InspectFormat } from ${JSON.stringify(`${pkg.name}/read`)};
+const iopts: InspectOptions = { limits: { maxColumns: 256, maxCells: 1_000_000 }, signal: undefined };
+const checked: Promise<InspectResult> = inspect(new Uint8Array(0), iopts);
+checked.then((r) => { const f: InspectFormat = r.format; const s: InspectedSheet | undefined = r.sheets[0]; const kinds: string[] = r.partKinds; const n: number = r.cells + r.parts + r.inflatedBytes + r.sharedStrings + (s?.cells ?? 0); const code: string | undefined = r.warnings[0]?.code; void f; void kinds; void n; void code; }, () => {});
 import { importDataset, type DroppedIssues, type ImportDatasetResult } from ${JSON.stringify(`${pkg.name}/import`)};
 const imp: Promise<ImportDatasetResult> = importDataset("a", { maxIssues: 10, limits: { maxCellTextLength: 100 } });
 imp.then((r) => { const d: DroppedIssues | undefined = r.meta.droppedIssues; void d; }, () => {});
