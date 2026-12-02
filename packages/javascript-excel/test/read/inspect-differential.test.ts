@@ -57,6 +57,8 @@ describe("inspect vs read: the differential test", () => {
       }
     }
     console.log(`inspect differential: ${JSON.stringify(tally)}\ninspect refused, read accepted:\n  ${inspectOnly.join("\n  ")}`);
+    // No false positives: every fixture and corpus file read accepts, inspect accepts.
+    expect(inspectOnly.filter((l) => !l.startsWith("hostile:"))).toEqual([]);
     expect(tally.files).toBeGreaterThan(80);
     expect(tally["both-refuse"]).toBeGreaterThan(40);
     expect(tally["both-accept"]).toBeGreaterThan(40);

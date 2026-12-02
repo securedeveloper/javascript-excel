@@ -306,6 +306,65 @@ describe("inspect: memory does not grow with the cells", () => {
   }, 60_000);
 });
 
+describe("inspect: shared-formula masters (review F1)", () => {
+  /** One sheet of `n` distinct shared-formula masters of about `len` characters, none of them shared by another cell. */
+  function masters(n: number, len: number): Promise<Uint8Array> {
+    const unit = "SUM(A1:B2)*C3+";
+    const body = unit.repeat(Math.ceil(len / unit.length)).slice(0, len);
+    const rows: string[] = [];
+    for (let r = 1; r <= n; r++) rows.push(`<row r="${r}"><c r="A${r}"><f t="shared" ref="A${r}:B${r}" si="${r}">${body}${r}</f><v>1</v></c></row>`);
+    const p = richParts({ rows: 1 });
+    p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData>${rows.join("")}</sheetData></worksheet>`);
+    return zipParts(p);
+  }
+
+  /** Peak heap above the start while `fn` runs (as in the memory test above). */
+  async function peakOf(fn: () => Promise<unknown>): Promise<number> {
+    const gc = await exposeGc();
+    gc();
+    const before = process.memoryUsage().heapUsed;
+    let max = before;
+    const timer = setInterval(() => {
+      const h = process.memoryUsage().heapUsed;
+      if (h > max) max = h;
+    }, 1);
+    try {
+      await fn();
+    } finally {
+      clearInterval(timer);
+    }
+    return Math.max(max, process.memoryUsage().heapUsed) - before;
+  }
+
+  it("120,000 masters of 600 characters (72 MB of formula text) cost inspect about what 120,000 short masters cost", async () => {
+    const long = await masters(120_000, 600);
+    const short = await masters(120_000, 4);
+    const s = await peakOf(() => inspect(short));
+    const l = await peakOf(() => inspect(long));
+    console.log(`inspect, 120,000 shared-formula masters: 4 characters ${(s / 1e6).toFixed(0)} MB, 600 characters ${(l / 1e6).toFixed(0)} MB (peak heap)`);
+    // Holding the masters' text would add at least 72 MB.
+    expect(l).toBeLessThan(s + 36e6);
+  }, 120_000);
+
+  it("whether a shared copy resolves (and so whether a value-less cell counts) is decided as read decides it, for every maxCellTextLength", async () => {
+    // A master in C3 shared down and across; copies near the sheet's edges grow longer (XFD1048576 vs A1).
+    const master = Array.from({ length: 40 }, (_, k) => `A${k + 1}`).join("+");
+    const cells = [`<c r="C3"><f t="shared" ref="C3:XFD1048576" si="0">${master}</f></c>`];
+    for (const ref of ["D3", "C4", "AA30", "ZZ999", "AAA9999", "XFA1048000", "B2"]) cells.push(`<c r="${ref}"><f t="shared" si="0"/></c>`);
+    const p = richParts({ rows: 1 });
+    p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData><row r="1">${cells.join("")}</row></sheetData></worksheet>`);
+    const bytes = await zipParts(p);
+    for (const maxCellTextLength of [master.length - 1, master.length, 150, 170, 200, 260, 300, 400, 1_000_000]) {
+      for (const maxCells of [12, 14, 100]) {
+        const limits = { maxCellTextLength, maxCells };
+        const r = await read(bytes, { limits }).then((x) => ({ sheet: x.workbook.sheets[1]!.dimension, n: x.workbook.sheets[1]!.rows.flat().filter((c) => c && (c.formula !== undefined || c.value !== undefined)).length }), (e: { code: string; details: unknown }) => ({ code: e.code, details: e.details }));
+        const i = await inspect(bytes, { limits }).then((x) => ({ sheet: x.sheets[1]!.dimension, n: x.sheets[1]!.cells }), (e: { code: string; details: unknown }) => ({ code: e.code, details: e.details }));
+        expect(i, JSON.stringify(limits)).toEqual(r);
+      }
+    }
+  });
+});
+
 /** `global.gc`, made available at run time if node was not started with --expose-gc. */
 async function exposeGc(): Promise<() => void> {
   const g = globalThis as { gc?: () => void };

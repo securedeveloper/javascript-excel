@@ -281,6 +281,50 @@ export function hostileFiles(): Hostile[] {
       return zipParts(p);
     },
   });
+  files.push({
+    name: "UTF-32LE drawing without a BOM, with a DOCTYPE",
+    bytes: () => {
+      const p = richParts();
+      const xml = withDtd(p.get("xl/drawings/drawing1.xml") as string);
+      const out = new Uint8Array(xml.length * 4);
+      for (let i = 0; i < xml.length; i++) out[4 * i] = xml.charCodeAt(i);
+      p.set("xl/drawings/drawing1.xml", out);
+      return zipParts(p);
+    },
+  });
+  files.push({
+    name: "UTF-7 DOCTYPE in the comments part",
+    bytes: () => {
+      const p = richParts();
+      p.set("xl/comments1.xml", '+ADw-?xml version=+ACI-1.0+ACI- encoding=+ACI-UTF-7+ACI-?+AD4-+ADw-+ACE-DOCTYPE r+AD4-+ADw-comments/+AD4-');
+      return zipParts(p);
+    },
+  });
+  files.push({
+    name: "worksheet declaring encoding UTF-7 (read accepts)",
+    bytes: () => {
+      const p = richParts();
+      p.set("xl/worksheets/sheet2.xml", (p.get("xl/worksheets/sheet2.xml") as string).replace('<?xml version="1.0"?>', '<?xml version="1.0" encoding="UTF-7"?>'));
+      return zipParts(p);
+    },
+  });
+  files.push({
+    name: "DOCTYPE in a .png a drawing relationship points at",
+    bytes: () => {
+      const p = richParts();
+      p.set("xl/drawings/d.png", withDtd('<?xml version="1.0"?><r/>'));
+      p.set("xl/drawings/_rels/drawing1.xml.rels", (p.get("xl/drawings/_rels/drawing1.xml.rels") as string).replace("</Relationships>", `<Relationship Id="rId9" Type="${REL}/image" Target="d.png"/></Relationships>`));
+      return zipParts(p);
+    },
+  });
+  files.push({
+    name: "DOCTYPE in VML held in a .bin part",
+    bytes: () => {
+      const p = richParts();
+      p.set("xl/drawings/vmlDrawing2.bin", `<xml>${DTD}</xml>`);
+      return zipParts(p);
+    },
+  });
   // Zip limits.
   files.push({ name: "maxInputBytes", bytes: () => zipParts(richParts()), limits: { maxInputBytes: 1000 } });
   files.push({ name: "maxEntries", bytes: () => zipParts(richParts()), limits: { maxEntries: 5 } });
