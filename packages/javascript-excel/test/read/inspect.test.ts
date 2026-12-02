@@ -354,12 +354,17 @@ describe("inspect: shared-formula masters (review F1)", () => {
       [998, 1000],
       [600, 605],
     ] as const) {
-      const file = await masters(60_000, len);
-      const base = await peakOf(() => inspect(file));
-      const tight = await peakOf(() => inspect(file, { limits: { maxCellTextLength: limit } }));
-      console.log(`inspect, 60,000 masters of ${len} characters: default limits ${(base / 1e6).toFixed(0)} MB, maxCellTextLength ${limit}: ${(tight / 1e6).toFixed(0)} MB (peak heap)`);
-      // Holding the text would add about 60,000 x len bytes (36 to 60 MB).
-      expect(tight).toBeLessThan(base + 24e6);
+      // Against masters of the same structure but 100 characters, whose copies also straddle their limit (102):
+      // the same records, so holding the text would show as the difference (60,000 x (len - 100) bytes, 30 to 54 MB).
+      // Reachable heap and external memory, sampled after a full collection (peaksOf below): what is kept, not garbage.
+      const longFile = await masters(60_000, len);
+      const shortFile = await masters(60_000, 100);
+      const long = await peaksOf(() => inspect(longFile, { limits: { maxCellTextLength: limit } }), true);
+      const short = await peaksOf(() => inspect(shortFile, { limits: { maxCellTextLength: 102 } }), true);
+      const kept = long.heap + long.external;
+      const base = short.heap + short.external;
+      console.log(`inspect, 60,000 straddling masters (reachable after a collection): 100 characters at 102 ${(base / 1e6).toFixed(0)} MB, ${len} at ${limit} ${(kept / 1e6).toFixed(0)} MB`);
+      expect(kept).toBeLessThan(base + 12e6);
     }
   }, 180_000);
 

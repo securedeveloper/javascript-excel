@@ -122,7 +122,7 @@ class LeanMaster {
   /** Whether every copy fits maxCellTextLength; `parts`, when set, decides per copy instead. */
   fits = false;
   fixed = 0;
-  parts: Int32Array | undefined = undefined;
+  parts: number[] | undefined = undefined;
   /** The master's text, as UTF-8, until it is shaped (setLean); then undefined. */
   text: Uint8Array | string | undefined = undefined;
   constructor(

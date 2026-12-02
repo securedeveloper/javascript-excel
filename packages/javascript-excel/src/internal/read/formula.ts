@@ -251,7 +251,7 @@ export function shiftCompiled(c: CompiledFormula, dRow: number, dCol: number, ma
 }
 
 /** The length of a copy shifted by (dRow, dCol), from formulaShape's `fixed` and partsOf's records; the offset must pass `canShift`. */
-export function shiftedLength(fixed: number, parts: Int32Array, dRow: number, dCol: number): number {
+export function shiftedLength(fixed: number, parts: ArrayLike<number>, dRow: number, dCol: number): number {
   let n = fixed;
   for (let i = 0; i < parts.length; i += 3) {
     const v = parts[i + 1]! + (parts[i] ? dRow : dCol);
@@ -435,14 +435,15 @@ function setRef(kind: number, aAnchored: boolean, a: number, bAnchored: boolean,
 /** partsOf's sort buffer, reused so that sorting allocates nothing. */
 let sortScratch = new Int32Array(256);
 
-export function partsOf(list: number[]): Int32Array {
+export function partsOf(list: number[]): number[] {
   if (sortScratch.length < list.length) sortScratch = new Int32Array(Math.max(list.length, 2 * sortScratch.length));
   const keys = sortScratch.subarray(0, list.length);
   keys.set(list);
   keys.sort();
   let distinct = 0;
   for (let i = 0; i < keys.length; i++) if (i === 0 || keys[i] !== keys[i - 1]) distinct++;
-  const out = new Int32Array(distinct * 3);
+  // A plain array: on the JavaScript heap (a worker's heap cap counts it), and smaller than a typed array for a few records.
+  const out: number[] = new Array<number>(distinct * 3).fill(0);
   let o = -3;
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i]!;
@@ -451,7 +452,7 @@ export function partsOf(list: number[]): Int32Array {
       out[o] = k & 1;
       out[o + 1] = Math.floor(k / 2);
     }
-    out[o + 2]!++;
+    out[o + 2] = out[o + 2]! + 1;
   }
   return out;
 }

@@ -258,7 +258,7 @@ describe("lengthParts, formulaShape / shiftedLength (JSE-71): a copy's exact len
       checked++;
     }
     expect(checked).toBeGreaterThan(1_000);
-    function sortedTriples(parts: Int32Array): string {
+    function sortedTriples(parts: ArrayLike<number>): string {
       const t: number[][] = [];
       for (let k = 0; k < parts.length; k += 3) t.push([parts[k]!, parts[k + 1]!, parts[k + 2]!]);
       t.sort((x, y) => x[1]! * 2 + x[0]! - (y[1]! * 2 + y[0]!));
