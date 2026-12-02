@@ -80,15 +80,46 @@ export class Package {
     return [...this.overrides.values()];
   }
 
-  /** Relationships of `source` ('' for the package). Missing rels part: []. */
-  async rels(source: string): Promise<Relationship[]> {
+  /** The relationships part of `source` ('' for the package), whether or not it exists. */
+  relsPartOf(source: string): string {
     const src = stripSlash(source);
     const slash = src.lastIndexOf("/");
     const dir = slash === -1 ? "" : src.slice(0, slash + 1);
     const file = slash === -1 ? src : src.slice(slash + 1);
-    const relsName = `${dir}_rels/${file}.rels`;
-    const entry = this.part(relsName);
+    return `${dir}_rels/${file}.rels`;
+  }
+
+  /**
+   * Relationships of `source` ('' for the package). Missing rels part: [].
+   * Each relationships part is parsed once per read and the result shared, so
+   * callers must not change the array. With `peek`, a part not read before is
+   * not marked as consumed (InternalReadOptions.retainParts still keeps it).
+   */
+  async rels(source: string, options?: { peek?: boolean }): Promise<Relationship[]> {
+    const entry = this.part(this.relsPartOf(source));
     if (!entry) return [];
+    const consumed = this.ctx.consumed;
+    const cached = this.relsCache.get(entry.name);
+    if (cached) {
+      if (!options?.peek) consumed.add(entry.name);
+      return cached;
+    }
+    const wasConsumed = consumed.has(entry.name);
+    try {
+      const out = await this.parseRels(entry, source);
+      this.relsCache.set(entry.name, out);
+      return out;
+    } finally {
+      if (options?.peek && !wasConsumed) consumed.delete(entry.name);
+    }
+  }
+
+  private readonly relsCache = new Map<string, Relationship[]>();
+
+  private async parseRels(entry: ZipEntryInfo, source: string): Promise<Relationship[]> {
+    const src = stripSlash(source);
+    const slash = src.lastIndexOf("/");
+    const dir = slash === -1 ? "" : src.slice(0, slash + 1);
     const out: Relationship[] = [];
     await this.ctx.parse(entry, {
       open: (name, a: XmlAttrs) => {

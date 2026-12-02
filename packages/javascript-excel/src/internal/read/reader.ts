@@ -12,6 +12,7 @@ import type { ExcelPartKind } from "../../warnings";
 import { toBytes } from "../input";
 import { openZip } from "../zip/read";
 import { ReadContext } from "./context";
+import { REPORTED_ANYWHERE, SCANNED_KINDS, scanPackageParts, UNSUPPORTED_RELATIONSHIPS } from "./scan";
 import { ODS_MIME, OTHER_FORMATS, sniffContainer, WORKBOOK_FORMATS, workbookFormat, type FormatName, type WorkbookFormat } from "./formats";
 import { DEFAULT_LIMITS } from "./limits";
 import { Package, type Relationship } from "./opc";
@@ -21,30 +22,6 @@ import { EMPTY_STYLES, StylesParser, type StyleTable } from "./styles";
 import { CustomPropsParser, PropsParser, ThemeParser, WorkbookParser, type SheetEntry } from "./workbook";
 import type { XmlHandler } from "./xml-reader";
 
-
-/** Friendly names for parts the model does not represent, keyed by relationship kind. */
-const UNSUPPORTED: ReadonlyMap<ExcelPartKind, string> = new Map<ExcelPartKind, string>([
-  ["drawing", "drawings (charts, images, shapes)"],
-  ["vmlDrawing", "legacy drawings (VML)"],
-  ["comments", "comments"],
-  ["threadedComment", "threaded comments"],
-  ["pivotTable", "pivot tables"],
-  ["pivotCacheDefinition", "pivot caches"],
-  ["table", "tables (ListObjects)"],
-  ["oleObject", "embedded OLE objects"],
-  ["ctrlProp", "form controls"],
-  ["image", "images"],
-  ["vbaProject", "VBA macros"],
-  ["externalLink", "external links"],
-  ["connections", "data connections"],
-  ["queryTable", "query tables"],
-  ["slicer", "slicers"],
-  ["slicerCache", "slicer caches"],
-  ["timeline", "timelines"],
-  ["chartsheet", "chart sheets"],
-  ["dialogsheet", "dialog sheets"],
-  ["macrosheet", "macro sheets"],
-]);
 
 function unsupported(format: string, message: string): FormatError {
   return new FormatError("UNSUPPORTED_FORMAT", message, { details: { format } });
@@ -201,11 +178,37 @@ export function warnUnsupportedParts(ctx: Pick<ReadContext, "checkAbort" | "warn
     if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
     const r = rels[i]!;
     const kind = r.kind as ExcelPartKind;
-    const what = UNSUPPORTED.get(kind);
+    const what = UNSUPPORTED_RELATIONSHIPS.get(kind);
     if (what && !seen.has(r.kind)) {
       seen.add(r.kind);
       ctx.warn("UNSUPPORTED_PART", `The workbook contains ${what}, which are not read.`, { part: r.external ? part : r.target, partKind: kind });
     }
+  }
+}
+
+/**
+ * After the sheets (JSE-72): the kinds in REPORTED_ANYWHERE that the
+ * workbook's and the read sheets' relationships did not already report,
+ * wherever the package scan found them, then one `unreferencedPart` warning
+ * for all parts no relationship reaches.
+ */
+async function warnScannedParts(pkg: Package, seen: Set<string>): Promise<void> {
+  const ctx = pkg.ctx;
+  const scan = await scanPackageParts(pkg);
+  for (const f of scan.found) {
+    if (!REPORTED_ANYWHERE.has(f.kind) || seen.has(f.kind)) continue;
+    seen.add(f.kind);
+    const what = SCANNED_KINDS.get(f.kind) ?? UNSUPPORTED_RELATIONSHIPS.get(f.kind)!;
+    ctx.warn("UNSUPPORTED_PART", `The workbook contains ${what}, which are not read.`, { part: f.part, partKind: f.kind });
+  }
+  const n = scan.unreferenced.length;
+  if (n > 0) {
+    const first = scan.unreferenced[0]!;
+    const message =
+      n === 1
+        ? `The package contains 1 part that no relationship refers to ("${excerpt(first)}"), which is not read.`
+        : `The package contains ${n} parts that no relationship refers to (first: "${excerpt(first)}"), which are not read.`;
+    ctx.warn("UNSUPPORTED_PART", message, { part: first, partKind: "unreferencedPart" });
   }
 }
 
@@ -353,6 +356,8 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
     doneBytes += part.size;
     sheets.push(parser.finish(sheetRels));
   }
+  await warnScannedParts(pkg, seen);
+
   // The table counts as read either way, so it's never listed as an unparsed part.
   if (sstEntry && deferred && deferred.cells.length === 0) ctx.consumed.add(sstEntry.name);
   if (deferred && deferred.cells.length > 0) {

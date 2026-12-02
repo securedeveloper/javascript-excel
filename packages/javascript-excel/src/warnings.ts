@@ -38,7 +38,10 @@ export type ExcelWarningCode =
  * The kind of package part a `MISSING_PART`, `BROKEN_OPTIONAL_PART` or
  * `UNSUPPORTED_PART` warning is about. The names are the last segment of the
  * OOXML relationship type (`.../relationships/worksheet` is `'worksheet'`),
- * in camelCase for the document-property parts. Kinds may be added in a minor
+ * in camelCase for the document-property parts. The kinds the package scan
+ * adds are named for what they are: `'activeX'` (ActiveX controls),
+ * `'embeddedPackage'` (embedded files), `'customUI'` (ribbon customisation)
+ * and `'unreferencedPart'` (a part no relationship reaches). Kinds may be added in a minor
  * release, so a `switch` over it needs a `default` branch.
  */
 export type ExcelPartKind =
@@ -70,7 +73,12 @@ export type ExcelPartKind =
   | "timeline"
   | "chartsheet"
   | "dialogsheet"
-  | "macrosheet";
+  | "macrosheet"
+  // found by the package scan, wherever they sit (UNSUPPORTED_PART, since 2.5)
+  | "activeX"
+  | "embeddedPackage"
+  | "customUI"
+  | "unreferencedPart";
 
 /** What the warning cap left out; on `WARNINGS_TRUNCATED` only. */
 export interface DroppedWarnings {
