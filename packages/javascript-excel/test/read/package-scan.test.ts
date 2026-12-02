@@ -21,7 +21,7 @@ import { build, type BuildOptions } from "./build";
 const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships";
 const CT = "http://schemas.openxmlformats.org/package/2006/content-types";
-const NEW_KINDS = new Set(["activeX", "embeddedPackage", "customUI", "unreferencedPart"]);
+const NEW_KINDS = new Set(["activeX", "embeddedPackage", "customUI", "unreferencedPart", "externalTarget"]);
 
 /** A relationships part; `type` is a full URI or a suffix of the officeDocument namespace. */
 function rels(list: Array<[id: string, type: string, target: string, external?: boolean]>): string {
@@ -679,6 +679,7 @@ describe("clean workbooks stay without these warnings", () => {
     const scan = await scanPackageParts(pkg);
     expect(scan.unreferenced).toEqual([]);
     expect(scan.found.filter((f) => NEW_KINDS.has(f.kind))).toEqual([]);
+    expect(scan.external.count).toBe(0); // JSE-85: hyperlinks (the corpus has external ones) are not external targets
     const { warnings } = await read(bytes);
     expect(warnings.filter((w) => w.partKind !== undefined && NEW_KINDS.has(w.partKind))).toEqual([]);
     // Only the passive kinds these files have (LibreOffice writes a drawing for its chart).

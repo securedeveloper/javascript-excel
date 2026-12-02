@@ -7,6 +7,7 @@
 
 import { FormatError } from "../../errors";
 import type { ExcelPartKind } from "../../warnings";
+import { excerpt } from "../excerpt";
 import { partKey, relsOwner, type Package, type Relationship } from "./opc";
 import { ABORT_EVERY } from "./sheet";
 
@@ -127,6 +128,21 @@ export const REPORTED_ANYWHERE: ReadonlySet<ExcelPartKind> = new Set<ExcelPartKi
   "webExtension",
 ]);
 
+/**
+ * Hyperlink relationship types (lower case), transitional and strict: their
+ * external targets open only when a user follows the link, so they are not
+ * reported as `externalTarget` (JSE-85). Compared as whole URIs, not by last
+ * segment, so a made-up type ending in `/hyperlink` is reported.
+ */
+const HYPERLINK_TYPES: ReadonlySet<string> = new Set([
+  "http://schemas.openxmlformats.org/officedocument/2006/relationships/hyperlink",
+  "http://purl.oclc.org/ooxml/officedocument/relationships/hyperlink",
+]);
+const HYPERLINK_TYPE_LENGTH = Math.max(...[...HYPERLINK_TYPES].map((t) => t.length));
+
+/** At most this many distinct relationship types are listed for external targets (each excerpted). */
+export const MAX_EXTERNAL_TYPES = 16;
+
 /** One part (or external target) of a kind the model does not represent. */
 export interface ScannedPart {
   kind: ExcelPartKind;
@@ -161,6 +177,18 @@ export interface PackageScan {
    * a name, in walk order. Each is a zip entry name, listed once.
    */
   forbidden: string[];
+  /**
+   * Relationships that are not hyperlinks and are external
+   * (TargetMode="External") or may point outside the package
+   * (Relationship.outside), whatever their kind, so also those reported as
+   * another kind (a linked OLE object, an external link's path) (JSE-85).
+   * `count` is how many
+   * there are; `parts` the relationships parts (zip entry names) that hold
+   * them, each once, in walk order, so at most maxEntries; `types` the first
+   * MAX_EXTERNAL_TYPES distinct relationship types (compared without regard
+   * to case), each excerpted. The targets are never kept, resolved or fetched.
+   */
+  external: { count: number; parts: string[]; types: string[] };
 }
 
 /**
@@ -214,6 +242,8 @@ export async function scanPackageParts(pkg: Package): Promise<PackageScan> {
   const parsed = new Set<string>();
   // Sources to read, with whether what they reach counts as reached.
   const queue: Array<{ source: string; counts: boolean }> = [{ source: "", counts: true }];
+  const external = { count: 0, parts: [] as string[], types: [] as string[] };
+  const externalTypes = new Set<string>();
   const visit = (target: string, counts: boolean): void => {
     const entry = pkg.part(target);
     if (!entry) return;
@@ -256,11 +286,26 @@ export async function scanPackageParts(pkg: Package): Promise<PackageScan> {
       const malformed = pkg.malformedRels.get(relsEntry.name) ?? [];
       if (malformed.length) forbidden.add(relsEntry.name);
       const all = malformed.length ? [...rels, ...malformed] : rels;
+      let externalHere = false;
       for (let i = 0; i < all.length; i++) {
         if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
         const rel = all[i]!;
         if (rel.forbidden) forbidden.add(relsEntry.name);
         classify(rel, source, relsEntry.name);
+        if ((rel.external || rel.outside) && !isHyperlink(rel)) {
+          external.count++;
+          if (!externalHere) {
+            externalHere = true;
+            external.parts.push(relsEntry.name);
+          }
+          if (external.types.length < MAX_EXTERNAL_TYPES) {
+            const t = rel.type.toLowerCase();
+            if (!externalTypes.has(t)) {
+              externalTypes.add(t);
+              external.types.push(excerpt(rel.type));
+            }
+          }
+        }
         if (rel.external || rel.tooLong) continue;
         visit(rel.target, counts);
         if (rel.altTarget !== undefined) visit(rel.altTarget, counts);
@@ -288,5 +333,10 @@ export async function scanPackageParts(pkg: Package): Promise<PackageScan> {
     if (e.name.endsWith("/")) continue; // directory entries
     if (!reached.has(pkg.keyOf(e))) unreferenced.push(e.name);
   }
-  return { found, unreferenced, forbidden: [...forbidden] };
+  return { found, unreferenced, forbidden: [...forbidden], external };
+}
+
+/** A hyperlink relationship (HYPERLINK_TYPES): never reported as `externalTarget`. */
+function isHyperlink(rel: Relationship): boolean {
+  return rel.type.length <= HYPERLINK_TYPE_LENGTH && HYPERLINK_TYPES.has(rel.type.toLowerCase());
 }

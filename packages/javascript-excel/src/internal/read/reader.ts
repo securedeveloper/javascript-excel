@@ -190,7 +190,9 @@ export function warnUnsupportedParts(ctx: Pick<ReadContext, "checkAbort" | "warn
 /**
  * After the sheets (JSE-72): the kinds in REPORTED_ANYWHERE that the
  * workbook's and the read sheets' relationships did not already report,
- * wherever the package scan found them, then one `invalidPartName` warning
+ * wherever the package scan found them, then one `externalTarget` warning
+ * for all non-hyperlink relationships that point, or may point, outside the
+ * package, whatever their kind (JSE-85), one `invalidPartName` warning
  * for all names OPC forbids and one `unreferencedPart` warning for all parts
  * no relationship reaches, each listing every name in `parts`.
  */
@@ -202,6 +204,15 @@ async function warnScannedParts(pkg: Package, seen: Set<string>): Promise<void> 
     seen.add(f.kind);
     const what = SCANNED_KINDS.get(f.kind) ?? UNSUPPORTED_RELATIONSHIPS.get(f.kind)!;
     ctx.warn("UNSUPPORTED_PART", `The workbook contains ${what}, which are not read.`, { part: f.part, partKind: f.kind });
+  }
+  const ext = scan.external;
+  if (ext.count > 0) {
+    const first = ext.parts[0]!;
+    const message =
+      ext.count === 1
+        ? `The package has 1 relationship to a target outside the file (in "${excerpt(first)}"); it is not read or fetched, but Excel may fetch it when the file is opened.`
+        : `The package has ${ext.count} relationships to targets outside the file (in ${ext.parts.length} relationships part${ext.parts.length === 1 ? "" : "s"}; first in "${excerpt(first)}"); they are not read or fetched, but Excel may fetch them when the file is opened.`;
+    ctx.warn("UNSUPPORTED_PART", message, { part: first, partKind: "externalTarget", parts: ext.parts, relationshipTypes: ext.types });
   }
   const bad = scan.forbidden;
   if (bad.length > 0) {

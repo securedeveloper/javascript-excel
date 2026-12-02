@@ -36,6 +36,45 @@ export interface Relationship {
    */
   tooLong?: boolean;
   external: boolean;
+  /**
+   * Read as internal, but it may point outside the package (JSE-85): its
+   * TargetMode is neither `Internal` nor `External` (in any case, not
+   * trimmed); there is a second, prefixed or differently cased TargetMode
+   * attribute; or the target, or any other Target-named attribute, starts
+   * with a URI scheme or `//` or contains a backslash. The model still reads
+   * the target as a part name; the package scan reports it as an external
+   * target.
+   */
+  outside?: boolean;
+}
+
+/** A URI scheme (RFC 3986) at the start, after spaces; a network-path reference (`//`); or a backslash anywhere. */
+export function pointsOutside(target: string): boolean {
+  if (target.includes("\\")) return true;
+  const t = target.trimStart();
+  return t.startsWith("//") || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(t);
+}
+
+/**
+ * Whether the attributes of a `<Relationship>` read as internal may name a
+ * target outside the package (Relationship.outside). One pass over the
+ * attributes as written (duplicates included), linear in the tag.
+ */
+function outsideByAttributes(a: XmlAttrs): boolean {
+  let modes = 0;
+  for (const [q, v] of a.entries()) {
+    const colon = q.indexOf(":");
+    if (q === "xmlns" || (colon > 0 && q.slice(0, colon) === "xmlns")) continue;
+    const len = q.length - colon - 1;
+    if (len !== 10 && len !== 6) continue;
+    const local = (colon === -1 ? q : q.slice(colon + 1)).toLowerCase();
+    if (local === "targetmode") {
+      if (q !== "TargetMode" || ++modes > 1) return true;
+      const mode = v.toLowerCase();
+      if (mode !== "internal" && mode !== "external") return true;
+    } else if (local === "target" && pointsOutside(v)) return true;
+  }
+  return false;
 }
 
 /**
@@ -227,6 +266,7 @@ export class Package {
         const target = a.get("Target");
         const external = (a.get("TargetMode") ?? "").toLowerCase() === "external";
         const rel: Relationship = { id: id ?? "", type, kind: type.slice(type.lastIndexOf("/") + 1), target: "", external };
+        if (!external && outsideByAttributes(a)) rel.outside = true;
         if (target === undefined) {
           malformed.push(rel); // classified by its type alone
           return;
