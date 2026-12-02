@@ -931,7 +931,7 @@ export interface InspectResult {
   warnings: ExcelWarning[];            // read's UNSUPPORTED_PART warnings for the file; no other warnings; not capped
   parts: number;                       // parts in the package (zip entries that are not folders)
   inflatedBytes: number;               // bytes inflated, as maxTotalBytes counts them
-  cells: number;                       // all worksheets, as maxCells counts them
+  cells: number;                       // all worksheets, as maxCells counts them (a cell written twice counts twice)
   sharedStrings: number;               // items in the shared strings table
 }
 
@@ -940,23 +940,27 @@ export interface InspectedSheet {
   index: number;
   state: 'visible' | 'hidden' | 'veryHidden';
   part?: string;                       // left out when the sheet's part is missing
-  cells: number;                       // cells read would return with a value, formula or style
+  cells: number;                       // as maxCells counts them: each <c> kept with a value, formula or style, a cell written twice counted twice
   dimension?: string;                  // read's sheet.dimension; left out for a sheet without cells
 }
 ```
 
 **The guarantee.** Under the same `limits`, every file `read` (with its default options) refuses, `inspect` refuses with the same error: the same class, `code` and `details`. Every `UNSUPPORTED_PART` warning `read` gives for a file, `inspect` returns (the same warning, with the same `partKind`), so a part kind `read` reports is in `partKinds`. Read options that read less (`sheets`, `styles: false`, `formulas: false`, `richText`, `dates`, `dateZone`, `rawText`) refuse no file that `inspect` accepts. `maxRows` is not covered: a capped read counts a cell whose shared string index is past the table toward `maxCells` before the strings are decoded, so with a tight `maxCells` it can refuse a file that the full read and `inspect` accept.
 
-How it is kept: `inspect` is `read`'s own code path with every check in the same order. The sheet and shared-string parsers run in a mode that converts, checks and counts each cell and string as `read` does and then drops it. So whatever `read` checks or reports in a later version, `inspect` checks and reports too. Tests hold it: a differential test over the repository's fixtures, the conformance corpus and generated hostile files (a `DOCTYPE` in each kind of part, zip and ratio bombs in read and unread parts, every zip and reader limit, encrypted, CFB, ODS, `.xlsb`, a zip that is not a workbook, truncated and corrupted archives, VBA, macro sheets, external links, connections, OLE objects, query tables), under the default limits, a tight set and each file's own limits; and a seeded fuzz of 3,000 mutated workbooks (their parts' text, their part list and relationships, their zipped bytes, random tight limits).
+How it is kept: `inspect` is `read`'s own code path with every check in the same order. The sheet and shared-string parsers run in a mode that converts, checks and counts each cell and string as `read` does and then drops it. So whatever `read` checks or reports in a later version, `inspect` checks and reports too. Tests hold it: a differential test over the repository's fixtures, the conformance corpus and generated hostile files (a `DOCTYPE` in each kind of part and in parts named or typed as images or binaries, XML parts in UTF-32, UTF-7 or EBCDIC or declaring another encoding, zip and ratio bombs in read and unread parts, every zip and reader limit, encrypted, CFB, ODS, `.xlsb`, a zip that is not a workbook, truncated and corrupted archives, VBA, macro sheets, external links, connections, OLE objects, query tables), under the default limits, a tight set and each file's own limits; and a seeded fuzz of 3,000 mutated workbooks (their parts' text, their part list and relationships, their zipped bytes, random tight limits).
 
 **What it checks beyond read.** So `inspect` can refuse files `read` accepts:
 
 - Every zip entry is inflated to its end, including parts `read` never opens (images, VBA projects, OLE objects, drawings, comments, unreferenced parts): `maxEntryBytes`, `maxRatio` and the CRC-32 apply to each, and `maxTotalBytes` to all of them together.
-- Every XML part `read` does not parse, and every optional part `read` stops parsing at malformed XML (the theme and the document properties, `BROKEN_OPTIONAL_PART`), is searched for a document type declaration and refused with `XML_DTD_FORBIDDEN` (`details.part` names it): parts whose content type ends in `xml` or `+xml`, or whose name ends in `.xml`, `.rels`, `.vml` or `.svg`, in UTF-8 or UTF-16. So an SVG image that carries a `<!DOCTYPE svg …>` (as some editors export them) is refused. Such parts are not checked for well-formedness, because `read` does not parse them and Excel's own VML is not well-formed XML; binary parts are checked at the zip level only, and nested archives are never opened.
+- **Every part `read` does not parse, whatever its name or content type**, and every optional part `read` stops parsing at malformed XML (the theme and the document properties, `BROKEN_OPTIONAL_PART`), has its bytes searched for `<!DOCTYPE`, in any letter case, and is refused with `XML_DTD_FORBIDDEN` (`details.part` names it). The search reads one byte per character, so it finds the declaration in ASCII-compatible text (UTF-8 and the single-byte code pages), in UTF-16 and UTF-32 of either byte order (NULs between the characters), and in UTF-7 (`+ADw-!DOCTYPE`, `+ADw-+ACE-DOCTYPE`, `+ADwAIQ-DOCTYPE`). Parts `read` parses are checked by its tokenizer, which refuses a `DOCTYPE` in the markup.
+- **Every XML part must be UTF-8 or UTF-16**, as the package format (ECMA-376 Part 2) requires, including the parts `read` parses: a part whose content type ends in `xml` or `+xml` or names a VML drawing, whose name ends in `.xml`, `.rels`, `.vml` or `.svg`, or that a relationship of a non-binary kind targets (anything but images, OLE objects, embedded packages, VBA projects and their signatures, printer settings, ActiveX binaries, thumbnails, fonts, media, hyperlinks and external paths; so a drawing relationship to `d.png` makes `d.png` an XML part). One that begins with a UTF-32 or UCS-4 byte order mark or `<` pattern, a UTF-7 signature or `+ADw` (an encoded `<`), the EBCDIC form of `<?xml`, or whose XML declaration names any encoding other than UTF-8 or UTF-16, is refused with `XML_MALFORMED` and `details: { part, encoding }` (for example `encoding: 'UTF-32LE'`, `'UTF-7'`, `'EBCDIC'`, `'ISO-8859-1'`). No new error code: such a part is not well-formed package XML, and `read` decodes every part as UTF-8 or UTF-16. These refusals come only after the read has succeeded, so `read`'s own errors come first.
+- Parts `read` does not parse are not checked for well-formedness, because Excel's own VML is not well-formed XML. Nested archives and compressed streams inside binary parts are never opened, so a declaration inside them is not seen; nor is one in an EBCDIC (or other non-ASCII-compatible, non-UTF) encoding in a part that is not an XML part.
 
-**What it holds.** No cells, no shared strings, no merges, selections or row properties, and a hyperlink only when its cell could be past `maxColumns`. It still holds the input, the styles table, the relationship lists, the defined names, the warnings `read` would keep (bounded by `maxWarnings`), and for the sheet being checked its column definitions and shared-formula masters. Measured on Node 26 (Apple M2), peak heap while it runs: a 1,000,000-cell sheet, `read` about 120 MB and `inspect` about 30 MB, the same as for 100,000 cells (most of it is garbage the young generation collects); a 19.8 MiB file of 3,420,000 cells over two sheets, `read` about 410 MB in 2.2–2.5 s, `inspect` about 30 MB in 2.0–2.3 s. With the old generation limited to 32 MB (`--max-old-space-size=32`) `inspect` still checks that file; `read` runs out of memory at 256 MB. The time is about `read`'s: every part is parsed and every cell converted.
+**False positives.** The search does not parse, so it also refuses, though no XML parser would read a DTD from them: a `<!DOCTYPE` inside a comment or CDATA section of a part `read` does not parse (drawings, comments, chart sheets, custom XML, …); an SVG image that carries `<!DOCTYPE svg …>` (as some editors export them); and any binary part (image, VBA project, OLE object or embedded file stored without compression, printer settings) whose bytes happen to contain the letters `<!DOCTYPE`, for example an embedded HTML or SVG file. The encoding check refuses an XML part declaring a single-byte code page such as `ISO-8859-1` or `windows-1252` even when its text is plain ASCII. None of these occur in the repository's fixtures or the conformance corpus.
 
-**The signal** is consulted as in `read` (§5.2, Yielding), between the parts `read` does not parse, and between 256 KB pieces of each XML part searched; the event loop gets a turn on the same budget.
+**What it holds.** No cells, no shared strings, no merges, selections or row properties, a hyperlink only when its cell could be past `maxColumns`, and no shared-formula master's text: a master keeps its position, length and relative bounds, and whether its copies fit `maxCellTextLength`, from the shortest and longest text a copy can have; only when `maxCellTextLength` falls between those two does it keep the text, as `read` does, to decide copy by copy. It still holds the input, the relationship lists, the warnings `read` would keep (bounded by `maxWarnings`), the sheet being checked's column definitions, and **the styles table and the defined names, which only `maxItems` bounds**: set it for untrusted input (for example 100,000), because at its default of 10,000,000 a 0.3 MiB file with a million cell formats costs about 100 MB of heap (measured in review). Measured on Node 26 (Apple M2), peak heap while it runs: a 1,000,000-cell sheet, `read` about 120 MB and `inspect` about 30 MB, the same as for 100,000 cells (most of it is garbage the young generation collects); a 19.8 MiB file of 3,420,000 cells over two sheets, `read` about 410 MB in 2.2–2.5 s, `inspect` about 30 MB in 2.0–2.3 s. With the old generation limited to 32 MB (`--max-old-space-size=32`) `inspect` still checks that file; `read` runs out of memory at 256 MB. The time is about `read`'s: every part is parsed and every cell converted.
+
+**The signal** is consulted as in `read` (§5.2, Yielding), between the parts `read` does not parse, and between 256 KB pieces of each part searched; the event loop gets a turn on the same budget.
 
 `inspect` reports no warnings other than `UNSUPPORTED_PART`: missing parts, broken optional parts and damaged cells are found by `read`, which keeps the cells they concern.
 
@@ -964,13 +968,14 @@ How it is kept: `inspect` is `read`'s own code path with every check in the same
 import { isExcelError } from 'javascript-excel';
 import { inspect } from 'javascript-excel/read';
 
-const limits = { maxColumns: 256, maxCells: 1_000_000, maxEntryBytes: 64 * 1024 * 1024, maxTotalBytes: 128 * 1024 * 1024 };
+// maxItems bounds what inspect still holds: the styles table and the defined names (and what read builds besides cells).
+const limits = { maxColumns: 256, maxCells: 1_000_000, maxItems: 100_000, maxEntryBytes: 64 * 1024 * 1024, maxTotalBytes: 128 * 1024 * 1024 };
 try {
   const report = await inspect(upload, { limits, signal: AbortSignal.timeout(10_000) });
   if (report.partKinds.includes('vbaProject') || report.partKinds.includes('externalLink')) refuse('active content');
   else accept(report.sheets.map((s) => `${s.name}: ${s.cells} cells`));
 } catch (err) {
-  if (isExcelError(err)) refuse(err.code);   // LIMIT_EXCEEDED, XML_DTD_FORBIDDEN, ZIP_ENCRYPTED, UNSUPPORTED_FORMAT, NOT_XLSX, ...
+  if (isExcelError(err)) refuse(err.code);   // LIMIT_EXCEEDED, XML_DTD_FORBIDDEN, XML_MALFORMED, ZIP_ENCRYPTED, UNSUPPORTED_FORMAT, NOT_XLSX, ...
   else throw err;                            // the signal's reason
 }
 ```
@@ -1751,7 +1756,7 @@ Aborts are not `ExcelError`s: they reject with `signal.reason`, as `fetch` does.
 | `UNSUPPORTED_FORMAT` | Format | `.xls`/encrypted (CFB), `.xlsb`, `.ods`, and Strict OOXML if not mapped (§5.2); `details.format` says which |
 | `NOT_XLSX` | Format | A zip without a workbook part |
 | `ZIP_INVALID` / `ZIP_UNSUPPORTED_METHOD` / `ZIP_ENCRYPTED` / `ZIP_CRC_MISMATCH` | Format | §6 |
-| `XML_MALFORMED` | Format | Not well-formed XML in a required part |
+| `XML_MALFORMED` | Format | Not well-formed XML in a required part; from `inspect`, also an XML part in an encoding other than UTF-8 or UTF-16 (`details.encoding`) |
 | `XML_DTD_FORBIDDEN` | Format | Any `<!DOCTYPE` (§8) |
 | `SHEET_NOT_FOUND` | Validation | `importDataset`: the `sheet` name or index doesn't exist (§5.6) |
 | `VALIDATION_FAILED` | Validation | Reserved for react-data-import: row validation stopped at an invalid row; `details.issues` |
@@ -1866,7 +1871,7 @@ if (lost.length) throw new Error(`Refused: ${[...new Set(lost.map((w) => w.code)
 | **External references** | External links, OLE objects, DDE and data connections are not read or followed. The reader resolves relationships only within the package. |
 | **ReDoS** | Hot paths (A1 parsing, number detection, CSV) use hand-written scanners or linear regexes with no nested quantifiers. Format codes are bounded by part size. |
 | **Encrypted, legacy and macro content** | CFB containers (`.xls`, encrypted OOXML) throw `UNSUPPORTED_FORMAT`; VBA parts are dropped, never executed. |
-| **Checking an upload without reading it** | `inspect` (§5.2.1) refuses every file `read` refuses under the same limits, with the same error, and returns the part kinds `read` reports (VBA, macro sheets, external links, connections, OLE objects, …), without building cells. It also inflates every part `read` leaves unopened and refuses a `DOCTYPE` in any XML part. |
+| **Checking an upload without reading it** | `inspect` (§5.2.1) refuses every file `read` refuses under the same limits, with the same error, and returns the part kinds `read` reports (VBA, macro sheets, external links, connections, OLE objects, …), without building cells. It also inflates every part `read` leaves unopened, searches the bytes of each for `<!DOCTYPE` (UTF-8, UTF-16, UTF-32 and UTF-7 forms, whatever the part's name or type, with the false positives listed there), and refuses XML parts not in UTF-8 or UTF-16. Set `maxItems` with it: the styles table and defined names are held. |
 
 **Server guidance for untrusted uploads.** The defaults are sized for real workbooks in a browser tab. A server that reads files from strangers should tighten them and isolate the work:
 
@@ -1877,7 +1882,7 @@ if (lost.length) throw new Error(`Refused: ${[...new Set(lost.map((w) => w.code)
 - `maxIssues` around 1,000 for `importDataset`;
 - `formulas: false` on `read` when the formula text is not needed: cells that share a formula then cost no more than other cells (`importDataset` already reads them so);
 - `maxEntryBytes` 64 MiB and `maxTotalBytes` 128 MiB;
-- to accept or refuse an upload without reading it into the model, `inspect` with the same limits (§5.2.1);
+- to accept or refuse an upload without reading it into the model, `inspect` with the same limits (§5.2.1), including `maxItems`, which bounds the styles and defined names it holds;
 - run imports of untrusted files in a worker thread with a memory limit (`resourceLimits` in Node) and a wall-clock timeout that terminates it. An `AbortSignal` is consulted between steps, but it cannot interrupt a synchronous step such as the conversion of a read sheet into a dataset.
 
 Writer-side hygiene: all text and attributes are XML-escaped, and invalid XML characters are encoded (§3.4). A string that starts with `=` is text, never a formula. Sheet names and defined names are validated, and sheet names are quoted correctly in generated references (`'It''s'!A1`).
