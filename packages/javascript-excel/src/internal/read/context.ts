@@ -69,12 +69,13 @@ export class ReadContext {
    * dropped warning adds WARNINGS_TRUNCATED at that point, as in 2.0.0; its
    * `dropped` counts grow until the read ends.
    */
-  warn(code: ExcelWarningCode, message: string, where?: { part?: string; sheet?: string; ref?: string; partKind?: ExcelPartKind }): void {
+  warn(code: ExcelWarningCode, message: string, where?: { part?: string; sheet?: string; ref?: string; partKind?: ExcelPartKind; parts?: string[] }): void {
     const w: ExcelWarning = { code, message };
     if (where?.part !== undefined) w.part = where.part;
     if (where?.sheet !== undefined) w.sheet = where.sheet;
     if (where?.ref !== undefined) w.ref = where.ref;
     if (where?.partKind !== undefined) w.partKind = where.partKind;
+    if (where?.parts !== undefined) w.parts = where.parts;
     const kept = this.cap.add(w, (dropped) => {
       const t: ExcelWarning = { code: "WARNINGS_TRUNCATED", message: `More than maxWarnings (${this.limits.maxWarnings}) warnings; later ones were dropped.`, dropped };
       this.cap.warnings.push(t);
