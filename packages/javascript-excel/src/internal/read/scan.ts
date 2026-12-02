@@ -276,7 +276,7 @@ export async function scanPackageParts(pkg: Package): Promise<PackageScan> {
     if ((i & ABORT_EVERY) === ABORT_EVERY) ctx.checkAbort();
     const e = entries[i]!;
     if (e.name.endsWith("/") || parsed.has(pkg.keyOf(e))) continue;
-    const owner = relsOwner(e.name);
+    const owner = relsOwner(pkg.keyOf(e)); // canonical, so %5Frels and .r%65ls count
     if (owner === undefined) continue;
     queue.push({ source: owner, counts: false });
     await drain();

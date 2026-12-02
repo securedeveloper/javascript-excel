@@ -40,9 +40,11 @@ export interface Relationship {
 
 /**
  * A zip entry name has at most 65,535 bytes, and each character of a target
- * stands for at least a third of a byte once decoded (`%XX` is one byte), so a
- * target or PartName longer than this cannot name any part. It is never
- * canonicalised (that would cost time for nothing) and counts as forbidden.
+ * stands for at least a third of a byte once decoded (`%XX` is one byte). A
+ * target or PartName longer than this is not resolved or canonicalised and
+ * counts as forbidden. The length is taken before dot segments are resolved,
+ * so a padded target (`./` repeated) that would resolve to a real part is
+ * not followed: that part is missing for `read` (2.4.0 read it).
  */
 export const TOO_LONG: number = 3 * 65_535;
 
@@ -145,9 +147,14 @@ export class Package {
     if (badPartName) this.forbiddenNames.push(entry.name);
   }
 
-  /** The content type of a part: the last Override for an equivalent name, else the last Default for its extension (as 2.4.0). */
+  /** The content type of a part for format decisions, exactly as 2.4.0: the last Override with the same raw PartName (case-insensitive), else the last Default for its extension. */
   contentType(name: string): string | undefined {
-    return this.contentTypes(name).at(-1);
+    // Format decisions use 2.4.0's table exactly: raw lower-case PartName, the last given.
+    const key = stripSlash(name).toLowerCase();
+    const o = this.legacyOverrides.get(key);
+    if (o) return o;
+    const dot = key.lastIndexOf(".");
+    return dot === -1 ? undefined : this.defaults.get(key.slice(dot + 1))?.at(-1);
   }
 
   /**

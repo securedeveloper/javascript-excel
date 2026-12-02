@@ -395,6 +395,25 @@ describe("review 3: nothing listed in any relationships part escapes the scan", 
     expect(unsupported(r.warnings).map((w) => w[0])).toEqual(["invalidPartName"]);
   });
 
+  it.each([
+    ["xlsb", "application/vnd.ms-excel.sheet.binary.macroEnabled.main"],
+    ["xlsm", "application/vnd.ms-excel.sheet.macroEnabled.main+xml"],
+  ])("a forbidden Override for the workbook (%s type) does not change the format (as 2.4.0); the scan reports it", async (_, type) => {
+    const bytes = await build({
+      sheets: [CELL],
+      override: { "[Content_Types].xml": contentTypes({}, { "/xl/workbook.xml": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml", "/xl/x/../workbook.xml": type }) },
+    });
+    expect(await detectFormat(bytes)).toBe("xlsx");
+    const r = await read(bytes);
+    expect(r.workbook.sheets[0]!.rows[0]![0]!.value).toBe(1);
+    expect(unsupported(r.warnings)).toEqual([["invalidPartName", "[Content_Types].xml"]]);
+  });
+
+  it.each([["xl/embeddings/%5Frels/ghost.bin.rels"], ["xl/embeddings/_rels/ghost.bin.r%65ls"]])("an orphan relationships part spelled %s is classified too", async (name) => {
+    const r = await readOf({ sheets: [CELL], parts: { [name]: rels([["rO", "oleObject", "/xl/embeddings/ole.bin"]]), "xl/embeddings/ole.bin": "o" } });
+    expect(unsupported(r.warnings).map((w) => w[0])).toEqual(["oleObject", "unreferencedPart"]);
+  });
+
   it("detectFormat without package relationships: duplicate Overrides, the last wins (as 2.4.0)", async () => {
     const bytes = await writeZip([
       { name: "[Content_Types].xml", data: `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>` },
