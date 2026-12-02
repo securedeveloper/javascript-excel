@@ -1,6 +1,7 @@
 // Workbooks for the inspect() tests (JSE-71): a package with one part of every
 // kind the reader reads or reports, and hostile variants of it. Everything is
 // generated here; no third-party files.
+import { crc32 } from "../../src/internal/zip/crc32";
 import { writeZip, type ZipWriteEntry } from "../../src/internal/zip/write";
 import { NS } from "./build";
 
@@ -461,4 +462,93 @@ function findText(bytes: Uint8Array, text: string): number {
     return i;
   }
   throw new Error(`${text} not found`);
+}
+
+/**
+ * A zip written by hand: every part stored, except those given in `deflated`
+ * as raw DEFLATE data of their own making (so a test controls how the
+ * inflater splits them into chunks).
+ */
+export function rawZip(parts: Parts, deflated: Record<string, Uint8Array> = {}): Uint8Array {
+  const enc = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  const central: Uint8Array[] = [];
+  let offset = 0;
+  for (const [name, value] of parts) {
+    const data = typeof value === "string" ? enc.encode(value) : value;
+    const body = deflated[name] ?? data;
+    const method = deflated[name] ? 8 : 0;
+    const nameBytes = enc.encode(name);
+    const crc = crc32(data);
+    const local = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(local.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(8, method, true);
+    lv.setUint16(12, 0x21, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, body.length, true);
+    lv.setUint32(22, data.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    local.set(nameBytes, 30);
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(10, method, true);
+    cv.setUint16(14, 0x21, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, body.length, true);
+    cv.setUint32(24, data.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);
+    cd.set(nameBytes, 46);
+    chunks.push(local, body);
+    central.push(cd);
+    offset += local.length + body.length;
+  }
+  const cdSize = central.reduce((n, c) => n + c.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, parts.size, true);
+  ev.setUint16(10, parts.size, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+  const all = [...chunks, ...central, eocd];
+  const out = new Uint8Array(all.reduce((n, c) => n + c.length, 0));
+  let at = 0;
+  for (const c of all) {
+    out.set(c, at);
+    at += c.length;
+  }
+  return out;
+}
+
+/**
+ * Raw DEFLATE of `data` as stored blocks: the first `first` bytes, then
+ * `empty` empty blocks, then the rest. An inflater hands the first bytes over
+ * as a chunk of their own.
+ */
+export function storedBlocks(data: Uint8Array, first: number, empty: number): Uint8Array {
+  const block = (bytes: Uint8Array, final: boolean): Uint8Array => {
+    const b = new Uint8Array(5 + bytes.length);
+    b[0] = final ? 1 : 0;
+    new DataView(b.buffer).setUint16(1, bytes.length, true);
+    new DataView(b.buffer).setUint16(3, ~bytes.length & 0xffff, true);
+    b.set(bytes, 5);
+    return b;
+  };
+  const blocks: Uint8Array[] = [block(data.subarray(0, first), false)];
+  for (let i = 0; i < empty; i++) blocks.push(block(new Uint8Array(0), false));
+  for (let at = first; at < data.length; at += 65_535) blocks.push(block(data.subarray(at, Math.min(data.length, at + 65_535)), at + 65_535 >= data.length));
+  if (first >= data.length) blocks.push(block(new Uint8Array(0), true));
+  const out = new Uint8Array(blocks.reduce((n, b) => n + b.length, 0));
+  let at = 0;
+  for (const b of blocks) {
+    out.set(b, at);
+    at += b.length;
+  }
+  return out;
 }

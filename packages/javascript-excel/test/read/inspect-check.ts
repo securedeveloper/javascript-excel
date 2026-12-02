@@ -30,6 +30,9 @@ export function describeError(err: unknown): string {
 export function checkPair(label: string, r: Outcome<ReadResult>, i: Outcome<InspectResult>): "both-refuse" | "inspect-only" | "both-accept" {
   if (r.err !== undefined) {
     expect(i.err, `${label}: read threw ${describeError(r.err)}; inspect accepted`).toBeDefined();
+    // The one documented exception (docs/api.md §5.2.1): inspect's own budget for shared-formula reference
+    // records may refuse with maxItems before an error read gives later in the file.
+    if ((i.err as { details?: Record<string, unknown> }).details?.["sharedFormulaReferences"] !== undefined) return "inspect-only";
     const re = r.err as { constructor: unknown; code?: string; details?: unknown };
     const ie = i.err as { constructor: unknown; code?: string; details?: unknown };
     if (!isExcelError(r.err)) {

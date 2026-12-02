@@ -1,7 +1,7 @@
 // JSE-62: the compiled shifter gives exactly what the 2.3.0 shifter gave, for
 // every formula and offset, while each copy costs its own length once.
 import { describe, expect, it } from "vitest";
-import { canShift, colLetters, colNumber, compileFormula, shiftCompiled, shiftFormula, shiftWork } from "../../src/internal/read/formula";
+import { canShift, colLetters, colNumber, compileFormula, lengthParts, shiftCompiled, shiftedLength, shiftedLengthRange, shiftFormula, shiftWork } from "../../src/internal/read/formula";
 
 const MAX_ROW = 1_048_576;
 const MAX_COL = 16_384;
@@ -210,5 +210,44 @@ describe("the compiled shifter equals the 2.3.0 shifter", () => {
     expect(shiftWork.shiftedChars).toBe(0);
     expect(colNumber("XFD")).toBe(MAX_COL);
     expect(MAX_ROW).toBe(1_048_576);
+  });
+});
+
+describe("lengthParts / shiftedLength (JSE-71): a copy's exact length without its text", () => {
+  it("equals the length of the copy shiftCompiled builds, and lies in shiftedLengthRange, for 5,000 seeded formulas and offsets", () => {
+    let seed = 71;
+    const rnd = (n: number) => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed % n;
+    };
+    const col = () => colLetters(1 + rnd(rnd(2) ? 30 : 16_384));
+    const row = () => String(1 + rnd(rnd(2) ? 12 : 1_048_576));
+    const anchor = () => (rnd(3) === 0 ? "$" : "");
+    const ref = () => {
+      switch (rnd(4)) {
+        case 0:
+          return `${anchor()}${col()}:${anchor()}${col()}`;
+        case 1:
+          return `${anchor()}${row()}:${anchor()}${row()}`;
+        default:
+          return `${anchor()}${col()}${anchor()}${row()}`;
+      }
+    };
+    let checked = 0;
+    for (let k = 0; k < 5_000; k++) {
+      const formula = Array.from({ length: 1 + rnd(6) }, () => (rnd(4) ? ref() : `"t${rnd(9)}"`)).join(rnd(2) ? "+" : ",");
+      const c = compileFormula(formula);
+      const dRow = rnd(2) ? rnd(40) - 20 : rnd(2_000_000) - 1_000_000;
+      const dCol = rnd(2) ? rnd(40) - 20 : rnd(30_000) - 15_000;
+      if (!canShift(c, dRow, dCol)) continue;
+      const text = shiftCompiled(c, dRow, dCol) as string;
+      const { fixed, parts } = lengthParts(c);
+      expect(shiftedLength(fixed, parts, dRow, dCol), `${formula} by ${dRow},${dCol}`).toBe(text.length);
+      const [min, max] = shiftedLengthRange(c);
+      expect(text.length).toBeGreaterThanOrEqual(min);
+      expect(text.length).toBeLessThanOrEqual(max);
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(1_000);
   });
 });

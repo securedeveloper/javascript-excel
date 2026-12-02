@@ -6,7 +6,8 @@
 // `details.encoding`.
 import { describe, expect, it } from "vitest";
 import { inspect, read } from "../../src/read";
-import { DTD, richParts, zipParts, type Parts } from "./inspect-files";
+import { build } from "./build";
+import { DTD, rawZip, richParts, storedBlocks, zipParts, type Parts } from "./inspect-files";
 
 const DRAWING = "xl/drawings/drawing1.xml";
 const PLAIN = '<?xml version="1.0"?><r/>';
@@ -135,5 +136,98 @@ describe("inspect: the DOCTYPE search covers every part, whatever its name or co
 
   it("documented false positive: a DOCTYPE inside a comment of a part read does not parse is refused", async () => {
     expect((await refusal(withPart("xl/comments1.xml", `<?xml version="1.0"?><comments><!-- ${DTD} --></comments>`)))?.code).toBe("XML_DTD_FORBIDDEN");
+  });
+});
+
+describe("inspect: the encoding is decided on the whole declaration, however the part is chunked (review 2)", () => {
+  const UTF7_DTD = "<!-- +AC0-+AC0-+AD4-+ADw-!DOCTYPE worksheet +AFs-+ADw-!ENTITY x SYSTEM +ACI-file:///etc/passwd+ACI-+AD4-+AF0-+AD4-+ADw-!-+AC0- -->";
+  const sheet = (decl: string) => `${decl}${UTF7_DTD}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>`;
+
+  it("A: a parsed sheet whose declaration puts encoding=\"UTF-7\" after 1,100 spaces", async () => {
+    const p = richParts();
+    p.set("xl/worksheets/sheet2.xml", sheet(`<?xml version="1.0"${" ".repeat(1100)}encoding="UTF-7"?>`));
+    const bytes = await zipParts(p);
+    await expect(read(bytes)).resolves.toBeDefined();
+    const err = await refusal(p);
+    expect(err?.code).toBe("XML_MALFORMED");
+    expect(err?.details).toMatchObject({ part: "xl/worksheets/sheet2.xml", encoding: "UTF-7" });
+  });
+
+  it("B: a parsed sheet whose first inflated chunk is 10 bytes (stored blocks), then 60,000 empty blocks", async () => {
+    const p = richParts();
+    const xml = sheet('<?xml version="1.0" encoding="UTF-7"?>');
+    p.set("xl/worksheets/sheet2.xml", xml);
+    const bytes = rawZip(p, { "xl/worksheets/sheet2.xml": storedBlocks(new TextEncoder().encode(xml), 10, 60_000) });
+    await expect(read(bytes)).resolves.toBeDefined();
+    const err = await inspect(bytes).then(() => undefined, (e: { code?: string; details?: Record<string, unknown> }) => e);
+    expect(err?.code).toBe("XML_MALFORMED");
+    expect(err?.details).toMatchObject({ part: "xl/worksheets/sheet2.xml", encoding: "UTF-7" });
+  });
+
+  it("B': a byte order mark split over 1-byte chunks is still seen (UTF-32LE)", async () => {
+    const p = richParts();
+    const data = utf32(PLAIN, "le", true);
+    p.set(DRAWING, data);
+    p.set("xl/worksheets/sheet2.xml", data);
+    const bytes = rawZip(p, { [DRAWING]: storedBlocks(data, 1, 3), "xl/worksheets/sheet2.xml": storedBlocks(data, 1, 3) });
+    const err = await inspect(bytes).then(() => undefined, (e: { code?: string; details?: Record<string, unknown> }) => e);
+    expect(err?.code).toMatch(/^XML_MALFORMED$/);
+  });
+
+  it.each([
+    ["+ADw!DOCTYPE (a base64 run ended by '!')", "+ADw!DOCTYPE r+AD4-"],
+    ["+ADwAIQBE-OCTYPE", "+ADwAIQBE-OCTYPE r+AD4-"],
+    ["+AHgAPAAh-DOCTYPE", "+AHgAPAAh-DOCTYPE r+AD4-"],
+  ])("an unparsed drawing with a 1,100-space declaration naming UTF-7 and %s", async (_, body) => {
+    const err = await refusal(withPart(DRAWING, `<?xml version="1.0"${" ".repeat(1100)}encoding="UTF-7"?>${body}<r/>`));
+    expect(err?.code).toBe("XML_MALFORMED");
+    expect(err?.details).toMatchObject({ part: DRAWING, encoding: "UTF-7" });
+  });
+
+  it("an unparsed drawing whose declaration arrives in 10-byte chunks", async () => {
+    const p = richParts();
+    const xml = `<?xml version="1.0" encoding="UTF-7"?><r/>`;
+    p.set(DRAWING, xml);
+    const bytes = rawZip(p, { [DRAWING]: storedBlocks(new TextEncoder().encode(xml), 10, 5_000) });
+    const err = await inspect(bytes).then(() => undefined, (e: { code?: string; details?: Record<string, unknown> }) => e);
+    expect(err?.details).toMatchObject({ part: DRAWING, encoding: "UTF-7" });
+  });
+
+  it("an upper-case <?XML …?> is checked like a declaration (XML parsers reject it as a reserved target)", async () => {
+    const err = await refusal(withPart(DRAWING, `<?XML version="1.0" encoding="UTF-7"?><r/>`));
+    expect(err?.details).toMatchObject({ part: DRAWING, encoding: "UTF-7" });
+  });
+
+  it("an unparsed declaration longer than maxXmlTokenLength is refused as a token would be", async () => {
+    const p = withPart(DRAWING, `<?xml version="1.0"${" ".repeat(500)}?><r/>`);
+    const err = await inspect(await zipParts(p), { limits: { maxXmlTokenLength: 200 } }).then(() => undefined, (e: { code?: string; details?: Record<string, unknown> }) => e);
+    expect(err?.code).toBe("LIMIT_EXCEEDED");
+    expect(err?.details).toMatchObject({ limit: "maxXmlTokenLength", part: DRAWING });
+  });
+
+  it("details.encoding is a short, printable excerpt of what the file declares", async () => {
+    const err = await refusal(withPart(DRAWING, `<?xml version="1.0" encoding="${"x\u0001".repeat(500)}"?><r/>`));
+    expect(err?.code).toBe("XML_MALFORMED");
+    const encoding = err?.details?.["encoding"] as string;
+    expect(encoding.length).toBeLessThanOrEqual(40);
+    expect(encoding).toMatch(/^[\x20-\x7e]*$/);
+  });
+});
+
+describe("inspect: relationship parts read already parsed are not counted twice (review 2)", () => {
+  it("a file read reads at exactly maxTotalBytes is inspected at that limit", async () => {
+    // Every part of this file is parsed by read, so inspect inflates nothing more.
+    const bytes = await build({ sheets: ['<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>'] });
+    let lo = 1;
+    let hi = 1_000_000;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const ok = await read(bytes, { limits: { maxTotalBytes: mid } }).then(() => true, () => false);
+      if (ok) hi = mid;
+      else lo = mid + 1;
+    }
+    await expect(read(bytes, { limits: { maxTotalBytes: lo - 1 } })).rejects.toThrow();
+    const r = await inspect(bytes, { limits: { maxTotalBytes: lo } });
+    expect(r.inflatedBytes).toBe(lo);
   });
 });

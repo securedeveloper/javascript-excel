@@ -307,12 +307,15 @@ describe("inspect: memory does not grow with the cells", () => {
 });
 
 describe("inspect: shared-formula masters (review F1)", () => {
-  /** One sheet of `n` distinct shared-formula masters of about `len` characters, none of them shared by another cell. */
+  /** One sheet of `n` distinct shared-formula masters of `len` characters (at least 6), none of them shared by another cell. */
   function masters(n: number, len: number): Promise<Uint8Array> {
     const unit = "SUM(A1:B2)*C3+";
     const body = unit.repeat(Math.ceil(len / unit.length)).slice(0, len);
     const rows: string[] = [];
-    for (let r = 1; r <= n; r++) rows.push(`<row r="${r}"><c r="A${r}"><f t="shared" ref="A${r}:B${r}" si="${r}">${body}${r}</f><v>1</v></c></row>`);
+    for (let r = 1; r <= n; r++) {
+      const tail = `+${String(r).padStart(5, "0")}`;
+      rows.push(`<row r="${r}"><c r="A${r}"><f t="shared" ref="A${r}:B${r}" si="${r}">${body.slice(0, Math.max(0, len - tail.length))}${tail}</f><v>1</v></c></row>`);
+    }
     const p = richParts({ rows: 1 });
     p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData>${rows.join("")}</sheetData></worksheet>`);
     return zipParts(p);
@@ -338,13 +341,46 @@ describe("inspect: shared-formula masters (review F1)", () => {
 
   it("120,000 masters of 600 characters (72 MB of formula text) cost inspect about what 120,000 short masters cost", async () => {
     const long = await masters(120_000, 600);
-    const short = await masters(120_000, 4);
+    const short = await masters(120_000, 6);
     const s = await peakOf(() => inspect(short));
     const l = await peakOf(() => inspect(long));
-    console.log(`inspect, 120,000 shared-formula masters: 4 characters ${(s / 1e6).toFixed(0)} MB, 600 characters ${(l / 1e6).toFixed(0)} MB (peak heap)`);
+    console.log(`inspect, 120,000 shared-formula masters: 6 characters ${(s / 1e6).toFixed(0)} MB, 600 characters ${(l / 1e6).toFixed(0)} MB (peak heap)`);
     // Holding the masters' text would add at least 72 MB.
     expect(l).toBeLessThan(s + 36e6);
   }, 120_000);
+
+  it("a small maxCellTextLength (the range of a copy's length straddles it) keeps no text: 60,000 masters of 998 characters at 1,000, and of 600 at 605", async () => {
+    for (const [len, limit] of [
+      [998, 1000],
+      [600, 605],
+    ] as const) {
+      const file = await masters(60_000, len);
+      const base = await peakOf(() => inspect(file));
+      const tight = await peakOf(() => inspect(file, { limits: { maxCellTextLength: limit } }));
+      console.log(`inspect, 60,000 masters of ${len} characters: default limits ${(base / 1e6).toFixed(0)} MB, maxCellTextLength ${limit}: ${(tight / 1e6).toFixed(0)} MB (peak heap)`);
+      // Holding the text would add about 60,000 x len bytes (36 to 60 MB).
+      expect(tight).toBeLessThan(base + 24e6);
+    }
+  }, 180_000);
+
+  it("the reference records a straddling master keeps count against maxItems: past it, LIMIT_EXCEEDED with details.sharedFormulaReferences", async () => {
+    // 1,500 distinct relative references in a master (7,892 characters, under Excel's 8,192), 20 masters, each shared by a copy.
+    const master = Array.from({ length: 1500 }, (_, k) => `A${k + 1}`).join("+");
+    const rows: string[] = [];
+    for (let m = 0; m < 20; m++) rows.push(`<row r="${m + 1}"><c r="B${m + 1}"><f t="shared" ref="B${m + 1}:Z${m + 1}" si="${m}">${master}</f></c><c r="Z${m + 1}"><f t="shared" si="${m}"/></c></row>`);
+    const p = richParts({ rows: 1 });
+    p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData>${rows.join("")}</sheetData></worksheet>`);
+    const bytes = await zipParts(p);
+    // The range of a copy's length straddles this limit, so the records are kept.
+    const limits = { maxCellTextLength: master.length + 2000, maxItems: 10_000 };
+    await expect(read(bytes, { limits })).resolves.toBeDefined();
+    const err = await inspect(bytes, { limits }).then(() => undefined, (e: LimitError) => e);
+    expect(err).toBeInstanceOf(LimitError);
+    expect(err!.details).toMatchObject({ limit: "maxItems", max: 10_000, part: "xl/worksheets/sheet2.xml" });
+    expect(err!.details?.["sharedFormulaReferences"]).toBeGreaterThan(0);
+    // Under the default maxItems the same file is accepted, as by read.
+    await expect(inspect(bytes, { limits: { maxCellTextLength: master.length + 2000 } })).resolves.toBeDefined();
+  });
 
   it("whether a shared copy resolves (and so whether a value-less cell counts) is decided as read decides it, for every maxCellTextLength", async () => {
     // A master in C3 shared down and across; copies near the sheet's edges grow longer (XFD1048576 vs A1).
