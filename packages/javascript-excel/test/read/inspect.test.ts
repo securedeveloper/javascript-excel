@@ -297,10 +297,11 @@ describe("inspect: memory does not grow with the cells", () => {
     const r = await peak(() => read(big));
     // Measured on Node 26 (Apple M2): read about 120 MB; inspect about 30 MB for either file (the young generation's garbage).
     console.log(`inspect 100k cells ${(s.peak / 1e6).toFixed(0)} MB, inspect 1M cells ${(i.peak / 1e6).toFixed(0)} MB, read 1M cells ${(r.peak / 1e6).toFixed(0)} MB (peak heap)`);
+    // The young generation's size differs by Node version and machine (CI's Node 24: inspect about 55 MB for
+    // either file, read 137 MB), so the bounds are relative: ten times the cells cost inspect about nothing more,
+    // and read, which keeps the cells, far more.
     expect(r.peak).toBeGreaterThan(80e6);
-    expect(i.peak).toBeLessThan(r.peak / 3);
-    expect(i.peak).toBeLessThan(48e6);
-    // Ten times the cells, about the same memory.
+    expect(i.peak).toBeLessThan(r.peak / 2);
     expect(i.peak).toBeLessThan(s.peak + 16e6);
   }, 60_000);
 });
