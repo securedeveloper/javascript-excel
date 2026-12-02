@@ -466,19 +466,24 @@ describe("inspect: shared-formula masters (review F1)", () => {
     await expect(inspect(bytes, { limits })).resolves.toMatchObject({ format: "xlsx" });
   });
 
-  /** Peak heap and peak memory outside it (external, array buffers) above the start while `fn` runs. */
-  async function peaksOf(fn: () => Promise<unknown>): Promise<{ heap: number; external: number }> {
+  /**
+   * Peak heap and peak memory outside it (external, array buffers) above the start while `fn` runs. With
+   * `retained`, a full collection runs before every sample (every 20 ms), so only what is still reachable
+   * counts, not garbage the collector has yet to free (how much of that waits differs by Node version).
+   */
+  async function peaksOf(fn: () => Promise<unknown>, retained = false): Promise<{ heap: number; external: number }> {
     const gc = await exposeGc();
     gc();
     const before = process.memoryUsage();
     let heap = before.heapUsed;
     let external = before.external + before.arrayBuffers;
     const sample = (): void => {
+      if (retained) gc();
       const m = process.memoryUsage();
       if (m.heapUsed > heap) heap = m.heapUsed;
       if (m.external + m.arrayBuffers > external) external = m.external + m.arrayBuffers;
     };
-    const timer = setInterval(sample, 1);
+    const timer = setInterval(sample, retained ? 20 : 1);
     try {
       await fn();
     } finally {
@@ -506,13 +511,12 @@ describe("inspect: shared-formula masters (review F1)", () => {
     const many = await redefined(50_000, formula);
     const one = await redefined(50_000, formula, true);
     await expect(read(many, { limits })).resolves.toBeDefined();
-    const base = await peaksOf(() => inspect(one, { limits }));
-    const storm = await peaksOf(() => inspect(many, { limits }));
-    console.log(`inspect, 50,000 copies: one master heap ${(base.heap / 1e6).toFixed(0)} MB external ${(base.external / 1e6).toFixed(0)} MB; redefined before each copy heap ${(storm.heap / 1e6).toFixed(0)} MB external ${(storm.external / 1e6).toFixed(0)} MB`);
-    // Nothing is kept per redefinition; what remains is records of replaced masters awaiting collection,
-    // 15 to 17 MB at 25,000 or 100,000 rows alike (Node 26). Before the fix: 256 MB external at 50,000 rows.
-    expect(storm.heap).toBeLessThan(base.heap + 24e6);
-    expect(storm.external).toBeLessThan(base.external + 24e6);
+    const base = await peaksOf(() => inspect(one, { limits }), true);
+    const storm = await peaksOf(() => inspect(many, { limits }), true);
+    console.log(`inspect, 50,000 copies (reachable after a collection): one master heap ${(base.heap / 1e6).toFixed(0)} MB external ${(base.external / 1e6).toFixed(0)} MB; redefined before each copy heap ${(storm.heap / 1e6).toFixed(0)} MB external ${(storm.external / 1e6).toFixed(0)} MB`);
+    // Reachable memory, sampled after a full collection. Before the fix: about 250 MB external at 50,000 rows.
+    expect(storm.heap).toBeLessThan(base.heap + 16e6);
+    expect(storm.external).toBeLessThan(base.external + 16e6);
   }, 180_000);
 
   it("review 4: 300,000 redefinitions of one si with a short master cost what 300,000 ordinary formulas cost", async () => {
