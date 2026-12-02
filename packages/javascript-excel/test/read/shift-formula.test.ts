@@ -1,7 +1,7 @@
 // JSE-62: the compiled shifter gives exactly what the 2.3.0 shifter gave, for
 // every formula and offset, while each copy costs its own length once.
 import { describe, expect, it } from "vitest";
-import { canShift, colLetters, colNumber, compileFormula, formulaShape, lengthParts, partsOf, shiftCompiled, shiftedLength, shiftedLengthRange, shiftFormula, shiftWork } from "../../src/internal/read/formula";
+import { canShift, colLetters, colNumber, compileFormula, formulaShape, partsOf, shiftCompiled, shiftedLength, shiftFormula, shiftWork, type CompiledFormula } from "../../src/internal/read/formula";
 
 const MAX_ROW = 1_048_576;
 const MAX_COL = 16_384;
@@ -266,3 +266,68 @@ describe("lengthParts, formulaShape / shiftedLength (JSE-71): a copy's exact len
     }
   });
 });
+
+// Oracles for formulaShape, from the compiled formula (the references shiftCompiled re-prints).
+// A relative column takes 1 to 3 letters, a relative row 1 to 7 digits; anchored parts and ':' never change.
+type Part = (anchor: string, v: number, isRow: boolean) => void;
+function walkRefs(c: CompiledFormula, part: Part, colon: () => void): void {
+  for (const u of c.slots) {
+    const r = c.uniq[u]!;
+    if (r.kind === 0) {
+      part(r.aAnchor, r.a, false);
+      part(r.bAnchor, r.b, false);
+      colon();
+    } else if (r.kind === 1) {
+      part(r.aAnchor, r.a, true);
+      part(r.bAnchor, r.b, true);
+      colon();
+    } else {
+      part(r.aAnchor, r.a, false);
+      part(r.bAnchor, r.b, true);
+    }
+  }
+}
+
+function shiftedLengthRange(c: CompiledFormula): [number, number] {
+  let min = c.literalLength;
+  let max = c.literalLength;
+  walkRefs(
+    c,
+    (anchor, v, isRow) => {
+      if (anchor === "$") {
+        const n = (isRow ? String(v) : colLetters(v)).length + 1;
+        min += n;
+        max += n;
+      } else {
+        min += 1;
+        max += isRow ? 7 : 3;
+      }
+    },
+    () => {
+      min += 1;
+      max += 1;
+    },
+  );
+  return [min, max];
+}
+
+function lengthParts(c: CompiledFormula): { fixed: number; parts: Int32Array } {
+  let fixed = c.literalLength;
+  const counts = new Map<number, number>();
+  walkRefs(
+    c,
+    (anchor, v, isRow) => {
+      if (anchor === "$") fixed += 1 + (isRow ? String(v) : colLetters(v)).length;
+      else counts.set(v * 2 + (isRow ? 1 : 0), (counts.get(v * 2 + (isRow ? 1 : 0)) ?? 0) + 1);
+    },
+    () => fixed++,
+  );
+  const parts = new Int32Array(counts.size * 3);
+  let i = 0;
+  for (const [key, n] of counts) {
+    parts[i++] = key & 1;
+    parts[i++] = Math.floor(key / 2);
+    parts[i++] = n;
+  }
+  return { fixed, parts };
+}

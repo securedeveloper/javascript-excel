@@ -253,8 +253,10 @@ export class SheetParser implements XmlHandler {
   /** Without keepCells: the shared-formula masters by si, their reference records, and the masters whose text is pending (setLean). */
   private readonly lean = new Map<string, LeanMaster>();
   private leanRecords = 0;
-  private readonly pending: LeanMaster[] = [];
+  private pending: LeanMaster[] = [];
   private pendingHead = 0;
+  /** Masters in `pending` that still wait (have text); the others are dropped by compactPending. */
+  private pendingLive = 0;
   private pendingText = 0;
   /** Without keepCells: the rows that had properties, one bit per row (for counting each once, as `rowProps` does). */
   private rowPropSeen: Uint8Array | undefined;
@@ -954,14 +956,12 @@ export class SheetParser implements XmlHandler {
       m.text = f.length > 12 ? UTF8.encode(f) : (" " + f).slice(1);
       this.pendingText += m.text.length;
       this.pending.push(m);
+      this.pendingLive++;
       while (this.pendingText > PENDING_TEXT) {
         const next = this.pending[this.pendingHead++]!;
         if (next.text !== undefined) this.shape(next, p);
       }
-      if (this.pendingHead === this.pending.length) {
-        this.pending.length = 0;
-        this.pendingHead = 0;
-      }
+      this.compactPending();
     }
     this.budget(p);
   }
@@ -971,6 +971,7 @@ export class SheetParser implements XmlHandler {
     const bytes = m.text!;
     m.text = undefined;
     this.pendingText -= bytes.length;
+    this.pendingLive--;
     const f = typeof bytes === "string" ? bytes : UTF8_TEXT.decode(bytes);
     const limit = this.ctx.limits.maxCellTextLength;
     // A copy is at most 7 times as long as its master (a 1-digit relative row becomes 7 digits): below that, no parts are needed.
@@ -992,9 +993,26 @@ export class SheetParser implements XmlHandler {
   private release(m: LeanMaster): void {
     if (m.text !== undefined) {
       this.pendingText -= m.text.length;
+      this.pendingLive--;
       m.text = undefined;
     }
     if (m.parts) this.leanRecords -= m.parts.length / 3;
+    m.parts = undefined;
+  }
+
+  /**
+   * Drops the masters that no longer wait (shaped, or replaced by a
+   * redefinition) from `pending` once they outnumber the waiting ones, so a
+   * replaced master is unreachable and nothing is kept per redefinition.
+   * Amortised constant time per master.
+   */
+  private compactPending(): void {
+    const queued = this.pending.length - this.pendingHead;
+    if (queued <= 2 * this.pendingLive + 64) return;
+    const live: LeanMaster[] = [];
+    for (let i = this.pendingHead; i < this.pending.length; i++) if (this.pending[i]!.text !== undefined) live.push(this.pending[i]!);
+    this.pending = live;
+    this.pendingHead = 0;
   }
 
   /**

@@ -250,99 +250,7 @@ export function shiftCompiled(c: CompiledFormula, dRow: number, dCol: number, ma
   return out;
 }
 
-/**
- * The shortest and longest text `c` can have when shifted by any offset that
- * `canShift` allows: a relative column takes 1 to 3 letters, a relative row 1
- * to 7 digits. So a copy's length is known to fit maxCellTextLength (or not)
- * without the formula's text whenever the limit is outside this range (JSE-71).
- */
-export function shiftedLengthRange(c: CompiledFormula): [number, number] {
-  let min = c.literalLength;
-  let max = c.literalLength;
-  const col = (anchor: string, v: number): void => {
-    if (anchor === "$") {
-      const n = letters(v).length + 1;
-      min += n;
-      max += n;
-    } else {
-      min += 1;
-      max += 3;
-    }
-  };
-  const row = (anchor: string, v: number): void => {
-    if (anchor === "$") {
-      const n = String(v).length + 1;
-      min += n;
-      max += n;
-    } else {
-      min += 1;
-      max += 7;
-    }
-  };
-  for (const u of c.slots) {
-    const r = c.uniq[u]!;
-    if (r.kind === COLS_REF) {
-      col(r.aAnchor, r.a);
-      col(r.bAnchor, r.b);
-      min += 1;
-      max += 1;
-    } else if (r.kind === ROWS_REF) {
-      row(r.aAnchor, r.a);
-      row(r.bAnchor, r.b);
-      min += 1;
-      max += 1;
-    } else {
-      col(r.aAnchor, r.a);
-      row(r.bAnchor, r.b);
-    }
-  }
-  return [min, max];
-}
-
-/**
- * What the exact length of every shifted copy of `c` depends on, without its
- * text (JSE-71): the characters that never change (`fixed`: the literal text,
- * `$` anchors, `:` and anchored parts) and, for each distinct relative part,
- * whether it is a row, its value and how many times the copy holds it, as
- * triples in `parts`. `shiftedLength` gives the same length as
- * `shiftCompiled`, for any offset `canShift` allows.
- */
-export function lengthParts(c: CompiledFormula): { fixed: number; parts: Int32Array } {
-  let fixed = c.literalLength;
-  const counts = new Map<number, number>(); // (value << 1 | isRow) -> count
-  const part = (anchor: string, v: number, isRow: boolean): void => {
-    if (anchor === "$") fixed += 1 + (isRow ? String(v).length : letters(v).length);
-    else {
-      const key = v * 2 + (isRow ? 1 : 0);
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-  };
-  for (const u of c.slots) {
-    const r = c.uniq[u]!;
-    if (r.kind === COLS_REF) {
-      part(r.aAnchor, r.a, false);
-      part(r.bAnchor, r.b, false);
-      fixed += 1;
-    } else if (r.kind === ROWS_REF) {
-      part(r.aAnchor, r.a, true);
-      part(r.bAnchor, r.b, true);
-      fixed += 1;
-    } else {
-      part(r.aAnchor, r.a, false);
-      part(r.bAnchor, r.b, true);
-    }
-  }
-  const parts = new Int32Array(counts.size * 3);
-  let i = 0;
-  for (const [key, n] of counts) {
-    parts[i++] = key & 1;
-    parts[i++] = Math.floor(key / 2);
-    parts[i++] = n;
-  }
-  return { fixed, parts };
-}
-
-/** The length of a copy shifted by (dRow, dCol), from `lengthParts`; the offset must pass `canShift`. */
+/** The length of a copy shifted by (dRow, dCol), from formulaShape's `fixed` and partsOf's records; the offset must pass `canShift`. */
 export function shiftedLength(fixed: number, parts: Int32Array, dRow: number, dCol: number): number {
   let n = fixed;
   for (let i = 0; i < parts.length; i += 3) {
@@ -367,10 +275,10 @@ export interface FormulaShape {
   rowMax: number;
   colMin: number;
   colMax: number;
-  /** The shortest and longest text a shifted copy can have (shiftedLengthRange). */
+  /** The shortest and longest text a shifted copy can have: a relative column takes 1 to 3 letters, a relative row 1 to 7 digits. */
   min: number;
   max: number;
-  /** The copy's characters that never change; with `parts` (lengthParts), its exact length per offset. */
+  /** The copy's characters that never change; with partsOf(keys), its exact length per offset (shiftedLength). */
   fixed: number;
   /** Relative parts as keys (value * 2 + isRow), with collectParts; else empty. */
   keys: number[];
@@ -378,9 +286,9 @@ export interface FormulaShape {
 
 /**
  * One pass over a master's text (JSE-71), allocating nothing per reference:
- * the relative bounds, the range of a copy's length and the characters that
- * never change, as compileFormula, shiftedLengthRange and lengthParts give
- * them; with `collectParts`, the relative parts too. It walks the text as
+ * the relative bounds as compileFormula gives them, the range of a copy's
+ * length and the characters that never change (the tests compute both from
+ * the compiled formula too); with `collectParts`, the relative parts. It walks the text as
  * compileFormula does and recognises references as parseRef does (the tests
  * compare the two on seeded formulas), so a copy's text is the original's
  * with each reference re-printed as refText prints it.
@@ -523,9 +431,15 @@ function setRef(kind: number, aAnchored: boolean, a: number, bAnchored: boolean,
   return end;
 }
 
-/** formulaShape's keys as lengthParts' triples (isRow, value, count). */
+/** formulaShape's keys as records: triples (isRow, value, count), one per distinct relative part. */
+/** partsOf's sort buffer, reused so that sorting allocates nothing. */
+let sortScratch = new Int32Array(256);
+
 export function partsOf(list: number[]): Int32Array {
-  const keys = Int32Array.from(list).sort();
+  if (sortScratch.length < list.length) sortScratch = new Int32Array(Math.max(list.length, 2 * sortScratch.length));
+  const keys = sortScratch.subarray(0, list.length);
+  keys.set(list);
+  keys.sort();
   let distinct = 0;
   for (let i = 0; i < keys.length; i++) if (i === 0 || keys[i] !== keys[i - 1]) distinct++;
   const out = new Int32Array(distinct * 3);
