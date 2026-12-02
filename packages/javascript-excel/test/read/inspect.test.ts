@@ -466,6 +466,75 @@ describe("inspect: shared-formula masters (review F1)", () => {
     await expect(inspect(bytes, { limits })).resolves.toMatchObject({ format: "xlsx" });
   });
 
+  /** Peak heap and peak memory outside it (external, array buffers) above the start while `fn` runs. */
+  async function peaksOf(fn: () => Promise<unknown>): Promise<{ heap: number; external: number }> {
+    const gc = await exposeGc();
+    gc();
+    const before = process.memoryUsage();
+    let heap = before.heapUsed;
+    let external = before.external + before.arrayBuffers;
+    const sample = (): void => {
+      const m = process.memoryUsage();
+      if (m.heapUsed > heap) heap = m.heapUsed;
+      if (m.external + m.arrayBuffers > external) external = m.external + m.arrayBuffers;
+    };
+    const timer = setInterval(sample, 1);
+    try {
+      await fn();
+    } finally {
+      clearInterval(timer);
+    }
+    sample();
+    return { heap: heap - before.heapUsed, external: external - before.external - before.arrayBuffers };
+  }
+
+  /** `rows` rows of a master in B (si 0, redefined on every row unless `once`) and a copy of it in C. */
+  function redefined(rows: number, formula: string, once = false): Promise<Uint8Array> {
+    const out: string[] = [];
+    for (let r = 1; r <= rows; r++) {
+      const master = !once || r === 1 ? `<c r="B${r}"><f t="shared" ref="B${r}" si="0">${formula}</f></c>` : "";
+      out.push(`<row r="${r}">${master}<c r="C${r}"><f t="shared" si="0"/></c></row>`);
+    }
+    const p = richParts({ rows: 1 });
+    p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData>${out.join("")}</sheetData></worksheet>`);
+    return zipParts(p);
+  }
+
+  it("review 4: a master redefined on every row, each followed by a copy, keeps nothing per redefinition (heap and external memory)", async () => {
+    const formula = Array.from({ length: 200 }, (_, k) => `A${k + 1}`).join("+");
+    const limits = { maxCellTextLength: 1000, maxItems: 100_000 };
+    const many = await redefined(50_000, formula);
+    const one = await redefined(50_000, formula, true);
+    await expect(read(many, { limits })).resolves.toBeDefined();
+    const base = await peaksOf(() => inspect(one, { limits }));
+    const storm = await peaksOf(() => inspect(many, { limits }));
+    console.log(`inspect, 50,000 copies: one master heap ${(base.heap / 1e6).toFixed(0)} MB external ${(base.external / 1e6).toFixed(0)} MB; redefined before each copy heap ${(storm.heap / 1e6).toFixed(0)} MB external ${(storm.external / 1e6).toFixed(0)} MB`);
+    // Nothing is kept per redefinition; what remains is records of replaced masters awaiting collection,
+    // 15 to 17 MB at 25,000 or 100,000 rows alike (Node 26). Before the fix: 256 MB external at 50,000 rows.
+    expect(storm.heap).toBeLessThan(base.heap + 24e6);
+    expect(storm.external).toBeLessThan(base.external + 24e6);
+  }, 180_000);
+
+  it("review 4: 300,000 redefinitions of one si with a short master cost what 300,000 ordinary formulas cost", async () => {
+    const rows: string[] = [];
+    const plain: string[] = [];
+    for (let r = 1; r <= 300_000; r++) {
+      rows.push(`<row r="${r}"><c r="B${r}"><f t="shared" ref="B${r}" si="0">A1</f></c></row>`);
+      plain.push(`<row r="${r}"><c r="B${r}"><f>A1</f></c></row>`);
+    }
+    const file = (body: string[]) => {
+      const p = richParts({ rows: 1 });
+      p.set("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData>${body.join("")}</sheetData></worksheet>`);
+      return zipParts(p);
+    };
+    const storm = await file(rows);
+    const ordinary = await file(plain);
+    const base = await peaksOf(() => inspect(ordinary));
+    const many = await peaksOf(() => inspect(storm));
+    console.log(`inspect, 300,000 formulas: ordinary heap ${(base.heap / 1e6).toFixed(0)} MB; one si redefined heap ${(many.heap / 1e6).toFixed(0)} MB`);
+    expect(many.heap).toBeLessThan(base.heap + 16e6);
+  }, 180_000);
+
   it("whether a shared copy resolves (and so whether a value-less cell counts) is decided as read decides it, for every maxCellTextLength", async () => {
     // A master in C3 shared down and across; copies near the sheet's edges grow longer (XFD1048576 vs A1).
     const master = Array.from({ length: 40 }, (_, k) => `A${k + 1}`).join("+");
