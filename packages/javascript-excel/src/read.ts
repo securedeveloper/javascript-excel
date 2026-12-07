@@ -214,8 +214,10 @@ export interface ReadLimits {
    * bounded by the byte limits. Each further use is charged its length, before
    * it is used: a shared string taken by a cell after the first cell that took
    * it (rich text: its runs together), a hyperlink target taken by a link after
-   * the first link through the same relationship, in `importDataset` a header
-   * key in each data row after the first, and in the worker client
+   * the first link through the same relationship, in `importDataset` each
+   * deduplicated key built from a title (`Title_2`, `Title_3`, …, the title's
+   * own first use is free) and, per data row after the first, the part of
+   * each key past 256 characters, and in the worker client
    * (`javascript-excel/worker`) each repeated string value of the result it
    * posts, which structured clone copies once per reference (charged before
    * posting, against the same budget as the worker-side call). Inline strings,

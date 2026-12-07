@@ -2,8 +2,9 @@
  * ReadLimits.maxTotalTextLength (JSE-63): one budget per call for text taken
  * again. A string's first use is free (distinct file text is bounded by the
  * byte limits); each further use is charged its length: a shared-string
- * reference after the first (internal/read/sheet.ts), a header key in each
- * data row after the first (dataset.ts), a hyperlink target per link after the
+ * reference after the first (internal/read/sheet.ts), a deduplicated dataset
+ * key and, per data row after the first, a key's length past 256 characters
+ * (dataset.ts), a hyperlink target per link after the
  * first (sheet.ts), and each repeated string value the worker client posts
  * (worker.ts, chargeCopies below). Internal.
  */
@@ -23,7 +24,7 @@ export class TextBudget {
     if (this.used > this.max) {
       throw new LimitError(
         "LIMIT_EXCEEDED",
-        `The text taken more than once (shared strings used again, header keys per row, hyperlink targets used again, worker copies) passes maxTotalTextLength (${this.max}) characters.`,
+        `The text taken more than once (shared strings used again, dataset keys, hyperlink targets used again, worker copies) passes maxTotalTextLength (${this.max}) characters.`,
         { details: { limit: "maxTotalTextLength", value: this.used, max: this.max } },
       );
     }
@@ -45,8 +46,9 @@ export function textLength(v: string | RichText): number {
  * reference is charged its length, and an object reached again is not walked
  * again (a rich-text value shared by many cells is copied once). Property
  * names are not charged: the model's own names are fixed and bounded by
- * maxCells, and a dataset row's keys (header text) are charged once per row
- * by the dataset already (toDatasetDetailed), which stands for their copies.
+ * maxCells, and a dataset row's keys (header text) are charged per row by
+ * the dataset already for their length past 256 characters (toDatasetDetailed),
+ * which stands for their copies; shorter keys are bounded like the model's names.
  * A Set of the values seen: V8 keeps a string's hash on the string, so a
  * value shared by many references is hashed once, and hashing a distinct
  * value costs what the value's memory already cost. The signal is consulted

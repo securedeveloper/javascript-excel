@@ -7,6 +7,8 @@ import { readCsv } from "../../src/csv";
 import { LimitError } from "../../src/errors";
 import { importDataset } from "../../src/import";
 import { DEFAULT_READ_LIMITS, read } from "../../src/read";
+import { toDatasetDetailed } from "../../src/dataset";
+import { TextBudget } from "../../src/internal/text-budget";
 import { build } from "./build";
 
 const MI = 1_048_576;
@@ -176,27 +178,52 @@ describe("maxTotalTextLength: the charge model is exact", () => {
     await expect(read(await hyperlinks(target, 1, { distinct: 5 }), { limits: { maxTotalTextLength: 1 } })).resolves.toBeDefined();
   });
 
-  it("a header key of length L over n data rows charges (n - 1) * L (CSV)", async () => {
-    const csv = "abc,de\n1,2\n3,4\n5,6\n";
-    await exactCharge((max) => importDataset(csv, { limits: { maxTotalTextLength: max } }), 2 * 5);
+  it("dataset keys: a deduplicated key is charged its length once; per data row only a key's length past 256 (CSV)", async () => {
+    // Ordinary titles, even repeated in every row, cost nothing.
+    const plain = "abc,de\n1,2\n3,4\n5,6\n";
+    await expect(importDataset(plain, { limits: { maxTotalTextLength: 1 } })).resolves.toBeDefined();
+    // Two 300-character titles that are equal (the second key is title_2, 302 characters) and a short one, over 3 rows:
+    // 302 for building title_2, then 2 rows x ((300 - 256) + (302 - 256)).
+    const t = "t".repeat(300);
+    const csv = `${t},${t},ab\n1,2,3\n4,5,6\n7,8,9\n`;
+    await exactCharge((max) => importDataset(csv, { limits: { maxTotalTextLength: max } }), 302 + 2 * (44 + 46));
+    // Short duplicates: a,a_2,a_3 over 3 rows charge only the two built keys.
+    await exactCharge((max) => importDataset("a,a,a\n1,2,3\n4,5,6\n7,8,9\n", { limits: { maxTotalTextLength: max } }), 3 + 3);
     // readCsv itself takes every field from the text once.
     await expect(readCsv(csv, { maxTotalTextLength: 1 })).resolves.toBeDefined();
   });
 
-  it("an xlsx import charges the read and the keys against one budget", async () => {
-    const L = 50;
-    // Header "k" (inline), then 6 data rows that all use shared string 0 (length L).
-    const rows = ['<row r="1"><c r="A1" t="inlineStr"><is><t>kk</t></is></c></row>'];
-    for (let r = 2; r <= 7; r++) rows.push(`<row r="${r}"><c r="A${r}" t="s"><v>0</v></c></row>`);
-    const bytes = await build({ sheets: [`<sheetData>${rows.join("")}</sheetData>`], sharedStrings: ["v".repeat(L)] });
-    await exactCharge((max) => importDataset(bytes, { header: 0, limits: { maxTotalTextLength: max } }), 5 * L + 5 * 2);
-    // The deferred read (maxRows) charges the same.
-    await exactCharge((max) => importDataset(bytes, { header: 0, maxRows: 10, limits: { maxTotalTextLength: max } }), 5 * L + 5 * 2);
+  it("the dataset alone refuses the 1,000-title reproducer (titles that are one 1 Mi string, not shared strings)", () => {
+    const text = "S".repeat(MI);
+    const header = Array.from({ length: 1000 }, () => ({ type: "string" as const, value: text }));
+    const data = Array.from({ length: 1000 }, (_, i) => ({ type: "number" as const, value: i }));
+    const sheet = { name: "S", rows: [header, data] };
+    const budget = new TextBudget(DEFAULT_READ_LIMITS.maxTotalTextLength);
+    const t0 = performance.now();
+    expect(() => toDatasetDetailed(sheet, {}, { maxCells: DEFAULT_READ_LIMITS.maxCells, text: budget })).toThrow(expect.objectContaining({ details: expect.objectContaining({ limit: "maxTotalTextLength" }) }));
+    // Refused while the keys are built: about 256 of the 999 copies.
+    expect(budget.used).toBeGreaterThan(256 * MI);
+    expect(budget.used).toBeLessThan(258 * MI);
+    expect(performance.now() - t0).toBeLessThan(10_000);
   });
 
-  it("a realistic shape (10 text columns, half distinct, half from a 50-value list) charges only its category repeats and keys", { timeout: 60_000 }, async () => {
+  it("an xlsx import charges the read and the keys against one budget", async () => {
+    const L = 50;
+    // Two equal 300-character inline titles (keys t and t_2), then 6 data rows that all use shared string 0 (length L).
+    const t = "t".repeat(300);
+    const rows = [`<row r="1"><c r="A1" t="inlineStr"><is><t>${t}</t></is></c><c r="B1" t="inlineStr"><is><t>${t}</t></is></c></row>`];
+    for (let r = 2; r <= 7; r++) rows.push(`<row r="${r}"><c r="A${r}" t="s"><v>0</v></c></row>`);
+    // The read: 5 repeats of the shared string. The dataset: t_2 built (302), then 5 rows x (44 + 46).
+    const charge = 5 * L + 302 + 5 * (44 + 46);
+    const bytes = await build({ sheets: [`<sheetData>${rows.join("")}</sheetData>`], sharedStrings: ["v".repeat(L)] });
+    await exactCharge((max) => importDataset(bytes, { header: 0, limits: { maxTotalTextLength: max } }), charge);
+    // The deferred read (maxRows) charges the same.
+    await exactCharge((max) => importDataset(bytes, { header: 0, maxRows: 10, limits: { maxTotalTextLength: max } }), charge);
+  });
+
+  it("a realistic shape (10 text columns, half distinct, half from a 50-value list) charges only its category repeats", { timeout: 60_000 }, async () => {
     // The 1,000,000-row size of this shape is measured outside the suite (docs/api.md §5.2); here 2,000
-    // rows check the formula: each category value after its first cell, plus (rows - 1) x the keys.
+    // rows check the formula: each category value after its first cell (the short keys add nothing).
     const head = ["Customer name", "Email", "Street", "Order ID", "Note", "Status", "Region", "Segment", "Channel", "Product line"];
     const cats = Array.from({ length: 50 }, (_, i) => `Category ${i} ${"x".repeat(i % 7)}`);
     const sst: string[] = [];
@@ -223,7 +250,7 @@ describe("maxTotalTextLength: the charge model is exact", () => {
     const xml = rows.map((cells) => `<row>${cells.map((i) => `<c t="s"><v>${i}</v></c>`).join("")}</row>`).join("");
     const bytes = await build({ sheets: [`<sheetData>${xml}</sheetData>`], sharedStrings: sst });
     await exactCharge((max) => read(bytes, { limits: { maxTotalTextLength: max } }), expected);
-    const keys = head.reduce((k, t) => k + t.length, 0);
-    await exactCharge((max) => importDataset(bytes, { header: 0, limits: { maxTotalTextLength: max } }), expected + (n - 1) * keys);
+    // Distinct titles of ordinary length: the keys add nothing.
+    await exactCharge((max) => importDataset(bytes, { header: 0, limits: { maxTotalTextLength: max } }), expected);
   });
 });

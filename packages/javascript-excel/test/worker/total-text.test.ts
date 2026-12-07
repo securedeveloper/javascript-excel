@@ -100,8 +100,8 @@ describe("worker client: maxTotalTextLength covers the copies it posts (JSE-63)"
     const n = 50;
     const key = "k".repeat(L);
     const csv = `${key}\n${Array.from({ length: n }, (_, i) => `${i}`).join("\n")}\n`;
-    // The dataset charges (n - 1) * L for the key; the posted columns repeat it at least once more (title and key).
-    const max = (n - 1) * L + L / 2;
+    // The dataset charges (n - 1) * (L - 256) for the long key; the posted columns repeat it at least once more (title and key).
+    const max = (n - 1) * (L - 256) + L / 2;
     const options = { limits: { maxTotalTextLength: max } };
     await expect(importDataset(csv, options)).resolves.toBeDefined();
     const { client } = pair();

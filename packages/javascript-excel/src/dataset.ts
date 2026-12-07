@@ -666,14 +666,19 @@ export interface DetailedDataset {
   range: string | undefined;
 }
 
+/** Key length up to which a key costs nothing per data row (maxTotalTextLength, JSE-63). */
+const LONG_KEY = 256;
+
 /** @internal What javascript-excel/import bounds while it builds the dataset (JSE-68). */
 export interface DatasetBudget {
   /** Empty fields the rows may be padded with: a column where a data row has no cell, or a cell with neither value nor formula. */
   maxCells: number;
   /**
-   * maxTotalTextLength (JSE-63): every row object built after the first takes each column's key
-   * again, and is charged the keys' total length before it is kept (a key is header text that
-   * every copy of a row, such as the worker's, repeats).
+   * maxTotalTextLength (JSE-63). Row objects share the key strings, so keys do not multiply memory
+   * per row; what does: a deduplicated key (`Title_2`, `Title_3`, …) is a new string built from the
+   * title, charged its full length before it is built (a title's own first use is free), and every
+   * data row after the first does work on each key, charged only for the part of a key past
+   * LONG_KEY (256) characters, so ordinary titles cost nothing per row.
    */
   text?: TextBudget | undefined;
 }
@@ -740,12 +745,15 @@ export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDataset
   const titleOf = headerRow === false ? undefined : headerRows === 1 ? (c: number) => cellText(s.rows[headerRow]?.[c]).trim() : multiRowTitles(s, headerRow, headerRows, join, rng.start.col);
   const columns: DetailedDataset["columns"] = [];
   const used = new Map<string, number>();
+  const text = budget?.text;
   for (let c = rng.start.col; c <= rng.end.col; c++) {
     const letter = encodeCol(c);
     const title = titleOf ? titleOf(c) : letter;
     const base = title === "" ? letter : title;
     const n = (used.get(base) ?? 0) + 1;
     used.set(base, n);
+    // maxTotalTextLength: `${base}_${n}` is a new string, charged before it is built.
+    if (text && n > 1) text.charge(base.length + 1 + String(n).length);
     columns.push({ title, key: n === 1 ? base : `${base}_${n}`, letter });
   }
 
@@ -754,9 +762,9 @@ export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDataset
   let lastRaw: ReadonlyArray<CellInput> | undefined;
   const firstData = headerRow === false ? rng.start.row : Math.max(rng.start.row, headerRow + headerRows);
   if (budget) checkPadding(s, rng, firstData, budget.maxCells);
-  const text = budget?.text;
-  let keyChars = 0;
-  if (text) for (const c of columns) keyChars += c.key.length;
+  // maxTotalTextLength: each data row after the first is charged the keys' length past LONG_KEY.
+  let longKeyChars = 0;
+  if (text) for (const c of columns) longKeyChars += Math.max(0, c.key.length - LONG_KEY);
   // Row objects built: the totals row that skipTotals drops later was built, and charged, too.
   let built = 0;
   for (let r = firstData; r <= rng.end.row; r++) {
@@ -771,7 +779,7 @@ export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDataset
       obj[key] = asCell ? (c === undefined ? null : isCellObject(c) ? c : { value: c }) : c === undefined || c === null ? null : isCellObject(c) ? (c.value ?? null) : c;
     });
     if (any) {
-      if (text && built++ > 0) text.charge(keyChars);
+      if (text && built++ > 0 && longKeyChars > 0) text.charge(longKeyChars);
       data.push(obj);
       rowNumbers.push(r + 1);
       lastRaw = row.slice(rng.start.col, rng.end.col + 1);

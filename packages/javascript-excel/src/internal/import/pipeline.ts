@@ -66,7 +66,7 @@ export interface ImportDatasetOptions {
    * and `maxColumns` the fields of one record. For both formats, `maxCells` also bounds
    * the empty fields the dataset pads short rows with (since 2.4; docs/api.md §5.6), and
    * `maxTotalTextLength` bounds the text taken again: shared strings and hyperlink targets as
-   * `read` charges them, plus each header key in every data row after the first (since 2.7).
+   * `read` charges them, plus each deduplicated key (`Title_2`, …) and, per data row after the first, the part of each key past 256 characters (since 2.7).
    */
   limits?: Partial<ReadLimits> | undefined;
   signal?: AbortSignalLike | undefined;
