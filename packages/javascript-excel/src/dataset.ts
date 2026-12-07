@@ -795,13 +795,19 @@ function multiRowTitles(s: Sheet<CellInput>, top: number, count: number, join: s
   );
   const mergeAt = (r: number, c: number) => merges.covering(r, c);
   const textAt = (r: number, c: number) => cellText(s.rows[r]?.[c]).trim();
+  // The text a group title leaves to its right: for column c, the nearest
+  // non-empty text left of c in the row, or "" when a merged cell comes first.
+  // Built left to right per row on demand, so the headers cost one pass.
+  const fills = new Map<number, string[]>();
   const filledFromLeft = (r: number, c: number): string => {
-    for (let k = c - 1; k >= firstCol; k--) {
-      if (mergeAt(r, k)) return "";
-      const t = textAt(r, k);
-      if (t !== "") return t;
+    if (c <= firstCol) return "";
+    let row = fills.get(r);
+    if (!row) fills.set(r, (row = [""])); // row[i] is the value for column firstCol + i
+    while (row.length <= c - firstCol) {
+      const k = firstCol + row.length - 1;
+      row.push(mergeAt(r, k) ? "" : textAt(r, k) || row[row.length - 1]!);
     }
-    return "";
+    return row[c - firstCol]!;
   };
   return (c) => {
     const parts: string[] = [];

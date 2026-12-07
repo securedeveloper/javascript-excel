@@ -101,9 +101,30 @@ describe("detectHeader and toDataset with merges", () => {
     }
     expect(h).toBe(GOLDEN_HASH);
   });
+
+  // Multi-row headers with gaps, with and without merges (group titles
+  // written once over the first of their columns, as in CSV).
+  it("gives the titles 2.6.0 gave for 2,000 seeded multi-row headers with gaps", () => {
+    let h = 0;
+    for (let seed = 1; seed <= 2000; seed++) {
+      const s = randomSheet(seed + 100_000);
+      if (seed % 3 === 0) delete s.merges;
+      const headerRows = 2 + (seed % 3);
+      let ds: unknown;
+      try {
+        ds = toDataset(s as Sheet, { headerRow: seed % 2, headerRows });
+      } catch (e) {
+        ds = String(e);
+      }
+      const str = JSON.stringify(ds);
+      for (let i = 0; i < str.length; i++) h = (Math.imul(h, 31) + str.charCodeAt(i)) | 0;
+    }
+    expect(h).toBe(GOLDEN_HASH_MULTI);
+  });
 });
 
 const GOLDEN_HASH = 162517036;
+const GOLDEN_HASH_MULTI = 408449809;
 
 describe("MergeIndex work", () => {
   it("stays within 4 x (cells + merges) for 25 rows x 16,384 columns with 50,000 merges", () => {
@@ -128,18 +149,22 @@ describe("MergeIndex work", () => {
     expect(counter.n).toBeLessThanOrEqual(4 * (rows * cols + count));
   });
 
-  it("detectHeader handles 25 x 16,384 cells with 50,000 merges without scanning merges per cell", () => {
-    const rows: CellInput[][] = [];
-    for (let r = 0; r < 25; r++) rows.push(new Array<CellInput>(16_384).fill(null));
-    rows[0]![0] = "h";
-    const merges: string[] = [];
-    for (let i = 0; i < 50_000; i++) {
-      const r = i % 25;
-      const c = (i * 7) % 16_000;
-      merges.push(`${encodeCol(c)}${r + 1}:${encodeCol(c + 1)}${r + 1}`);
-    }
-    const t0 = performance.now();
-    detectHeader({ name: "S", rows, merges, dimension: "A1:XFD25" } as Sheet<CellInput>);
-    expect(performance.now() - t0).toBeLessThan(5_000);
+  it("multi-row header titles read each cell a bounded number of times at 16,384 columns", () => {
+    const cols = 16_384;
+    let reads = 0;
+    const upper = new Array<CellInput>(cols).fill(null);
+    const lower = new Array<CellInput>(cols).fill("x");
+    upper[0] = "G"; // one group title over all the empty cells to its right
+    const rows = new Proxy([upper, lower, ["v"]] as CellInput[][], {
+      get(t, k, rcv) {
+        if (typeof k === "string" && /^\d+$/.test(k)) reads++;
+        return Reflect.get(t, k, rcv);
+      },
+    });
+    const sheet = { name: "S", rows } as unknown as Sheet;
+    const res = toDataset(sheet, { headerRows: 2 });
+    expect(res.columns[100]!.title).toBe("G / x");
+    // 2.6.0 scanned back to the group title for every column: about cols^2 / 2 reads here.
+    expect(reads).toBeLessThanOrEqual(40 * cols);
   });
 });
