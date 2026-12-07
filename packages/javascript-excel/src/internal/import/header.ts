@@ -4,7 +4,7 @@
  */
 
 import { decodeRange } from "../../address";
-import { MergeIndex } from "../merge-index";
+import { MergeIndex, mergesCrossing } from "../merge-index";
 import type { CellInput, Sheet } from "../../model";
 import { checkTwoDigitYearPivot, dateFromParts, dateParts, parseBoolean, parseNumber, type NumberGroup } from "./parse";
 import { parseIsoDate } from "../csv/infer";
@@ -101,6 +101,11 @@ export function cellKind(c: CellInput | undefined, locale: ImportLocale): Kind {
 }
 
 export function detectHeader(sheet: Sheet<CellInput>, options: DetectHeaderOptions = {}): HeaderDetection {
+  return detectHeaderImpl(sheet, options);
+}
+
+/** @internal detectHeader with `checkAbort`, consulted while the merges are indexed (importDataset passes its signal). */
+export function detectHeaderImpl(sheet: Sheet<CellInput>, options: DetectHeaderOptions = {}, checkAbort?: () => void): HeaderDetection {
   const maxScan = options.maxScan ?? DEFAULT_MAX_SCAN;
   if (!Number.isInteger(maxScan) || maxScan < 1) throw new TypeError(`maxScan must be a positive integer, got ${String(maxScan)}`);
   const locale = options.locale ?? {};
@@ -110,11 +115,7 @@ export function detectHeader(sheet: Sheet<CellInput>, options: DetectHeaderOptio
   const top = rng.start.row;
   const last = Math.min(rng.end.row, top + maxScan - 1);
   const width = rng.end.col - rng.start.col + 1;
-  const merges = new MergeIndex(
-    (sheet.merges ?? []).map((m) => decodeRange(m)).filter((m) => m.start.row <= last && m.end.row >= top),
-    top,
-    last,
-  );
+  const merges = new MergeIndex(mergesCrossing(sheet.merges, top, last, checkAbort), top, last, undefined, checkAbort);
 
   interface RowInfo {
     r: number;

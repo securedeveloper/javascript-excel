@@ -8,7 +8,7 @@ import { LimitError } from "../../src/errors";
 import { importDataset } from "../../src/import";
 import { DEFAULT_READ_LIMITS, read } from "../../src/read";
 import { toDatasetDetailed } from "../../src/dataset";
-import { chargeCopies, ChunkedSet, TextBudget } from "../../src/internal/text-budget";
+import { TextBudget } from "../../src/internal/text-budget";
 import { build } from "./build";
 
 const MI = 1_048_576;
@@ -178,15 +178,15 @@ describe("maxTotalTextLength: the charge model is exact", () => {
     await expect(read(await hyperlinks(target, 1, { distinct: 5 }), { limits: { maxTotalTextLength: 1 } })).resolves.toBeDefined();
   });
 
-  it("dataset keys: a deduplicated key is charged its length once; per data row only a key's length past 256 (CSV)", async () => {
+  it("dataset keys: a deduplicated key is charged its length once, nothing per row (CSV)", async () => {
     // Ordinary titles, even repeated in every row, cost nothing.
     const plain = "abc,de\n1,2\n3,4\n5,6\n";
     await expect(importDataset(plain, { limits: { maxTotalTextLength: 1 } })).resolves.toBeDefined();
     // Two 300-character titles that are equal (the second key is title_2, 302 characters) and a short one, over 3 rows:
-    // 302 for building title_2, then 2 rows x ((300 - 256) + (302 - 256)).
+    // 302 for building title_2; the rows share the key strings and add nothing.
     const t = "t".repeat(300);
     const csv = `${t},${t},ab\n1,2,3\n4,5,6\n7,8,9\n`;
-    await exactCharge((max) => importDataset(csv, { limits: { maxTotalTextLength: max } }), 302 + 2 * (44 + 46));
+    await exactCharge((max) => importDataset(csv, { limits: { maxTotalTextLength: max } }), 302);
     // Short duplicates: a,a_2,a_3 over 3 rows charge only the two built keys.
     await exactCharge((max) => importDataset("a,a,a\n1,2,3\n4,5,6\n7,8,9\n", { limits: { maxTotalTextLength: max } }), 3 + 3);
     // readCsv itself takes every field from the text once.
@@ -213,8 +213,8 @@ describe("maxTotalTextLength: the charge model is exact", () => {
     const t = "t".repeat(300);
     const rows = [`<row r="1"><c r="A1" t="inlineStr"><is><t>${t}</t></is></c><c r="B1" t="inlineStr"><is><t>${t}</t></is></c></row>`];
     for (let r = 2; r <= 7; r++) rows.push(`<row r="${r}"><c r="A${r}" t="s"><v>0</v></c></row>`);
-    // The read: 5 repeats of the shared string. The dataset: t_2 built (302), then 5 rows x (44 + 46).
-    const charge = 5 * L + 302 + 5 * (44 + 46);
+    // The read: 5 repeats of the shared string. The dataset: t_2 built (302).
+    const charge = 5 * L + 302;
     const bytes = await build({ sheets: [`<sheetData>${rows.join("")}</sheetData>`], sharedStrings: ["v".repeat(L)] });
     await exactCharge((max) => importDataset(bytes, { header: 0, limits: { maxTotalTextLength: max } }), charge);
     // The deferred read (maxRows) charges the same.
@@ -286,38 +286,13 @@ describe("maxTotalTextLength: the charge model is exact", () => {
     expect((err as LimitError).details!["value"]).toBeLessThan(256 * MI + MI);
     expect(performance.now() - t0).toBeLessThan(10_000);
   });
-});
 
-describe("chargeCopies (the worker's walk)", () => {
-  it("charges each repeated value once per extra reference, across Set chunks", () => {
-    const shared = { richText: [{ text: "r".repeat(10) }] };
-    const root = Array.from({ length: 50 }, (_, i) => ({ type: "string", value: `v${i % 5}`, rich: shared, own: {} }));
-    const byChunk = (chunk: number): number => {
-      const b = new TextBudget(Number.MAX_SAFE_INTEGER);
-      chargeCopies(root, b, undefined, chunk);
-      return b.used;
-    };
-    // "string" 49 times more (6 each), v0..v4 45 times more (2 each); the shared object is walked once.
-    const expected = 49 * 6 + 45 * 2;
-    expect(byChunk(1 << 23)).toBe(expected);
-    expect(byChunk(7)).toBe(expected);
-    expect(byChunk(1)).toBe(expected);
-  });
-
-  it("walks more than 2^24 objects (V8's cap on one Set) without a RangeError", { timeout: 300_000 }, () => {
-    const n = (1 << 24) + 1000;
-    const root = new Array<object>(n);
-    for (let i = 0; i < n; i++) root[i] = {};
-    const b = new TextBudget(256 * MI);
-    expect(() => chargeCopies(root, b)).not.toThrow();
-    expect(b.used).toBe(0);
-  });
-
-  it("ChunkedSet holds more than one chunk", () => {
-    const set = new ChunkedSet<number>(3);
-    for (let i = 0; i < 10; i++) set.add(i);
-    expect(set.size).toBe(10);
-    for (let i = 0; i < 10; i++) expect(set.has(i)).toBe(true);
-    expect(set.has(10)).toBe(false);
+  it("a survey export (50 questions of 500 characters, 50,000 responses) is accepted: rows share the key strings", { timeout: 300_000 }, async () => {
+    const titles = Array.from({ length: 50 }, (_, i) => `Q${i} ${"How satisfied were you with this part of the service? ".repeat(10).slice(0, 495)}`);
+    const row = Array.from({ length: 50 }, (_, i) => String(i % 5)).join(",");
+    const csv = `${titles.join(",")}\n${`${row}\n`.repeat(50_000)}`;
+    const r = await importDataset(csv, { types: "none" });
+    expect(r.data).toHaveLength(50_000);
+    expect(r.columns[49]!.key).toBe(titles[49]);
   });
 });

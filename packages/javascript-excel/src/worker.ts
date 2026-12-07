@@ -31,7 +31,7 @@ import type { ReadOptions, ReadResult } from "./read";
 import { importDatasetImpl, type ImportDatasetOptions, type ImportDatasetResult } from "./internal/import/pipeline";
 import { DEFAULT_LIMITS } from "./internal/read/limits";
 import { readImpl } from "./internal/read/reader";
-import { chargeCopies, TextBudget } from "./internal/text-budget";
+import { chargeRowKeys, TextBudget } from "./internal/text-budget";
 import type { AbortSignalLike } from "./signal";
 import type { ExcelWarning } from "./warnings";
 import { toUint8Array, type Progress, type WriteOptions } from "./write";
@@ -157,12 +157,9 @@ async function run(ep: MessageEndpoint, req: Request, signal: { aborted: boolean
     const options: Record<string, unknown> = { ...(req.options ?? {}), signal: signal as AbortSignalLike };
     if (req.progress) options["onProgress"] = (p: Progress) => post({ progress: p });
     if (req.warnings) options["onWarning"] = (w: ExcelWarning) => post({ warning: w });
-    // JSE-63: structured clone copies a string once per reference. One maxTotalTextLength budget
-    // per call: the worker-side call charges it, then chargeCopies charges each repeated string
-    // value of the result, before it is posted, so a refused copy is never made.
-    const check = (): void => {
-      if (signal.aborted) throw signal.reason;
-    };
+    // JSE-63: one maxTotalTextLength budget per call. The worker-side call charges it as on the
+    // main thread; for importDataset, the row keys structured clone writes once per row object are
+    // charged too (chargeRowKeys), before the result is posted, so a refused copy is never made.
     switch (req.op) {
       case "write": {
         const bytes = await toUint8Array(req.input as Workbook, options as WriteOptions);
@@ -173,7 +170,6 @@ async function run(ep: MessageEndpoint, req: Request, signal: { aborted: boolean
         const text = budgetOf((options as ReadOptions).limits?.maxTotalTextLength);
         const { workbook, warnings } = await readImpl(req.input as BinaryInput, options as ReadOptions, { text });
         const result: ReadResult = { workbook, warnings };
-        chargeCopies(result, text, check);
         post({ done: true, result });
         return;
       }
@@ -184,14 +180,13 @@ async function run(ep: MessageEndpoint, req: Request, signal: { aborted: boolean
       }
       case "parseCsv": {
         const result = await readCsv(req.input as string | BinaryInput, options as CsvReadOptions);
-        chargeCopies(result, budgetOf((options as CsvReadOptions).maxTotalTextLength), check);
         post({ done: true, result });
         return;
       }
       case "importDataset": {
         const text = budgetOf((options as ImportDatasetOptions).limits?.maxTotalTextLength);
         const result = await importDatasetImpl(req.input as string | BinaryInput, options as ImportDatasetOptions, text);
-        chargeCopies(result, text, check);
+        chargeRowKeys(result, text);
         post({ done: true, result });
         return;
       }

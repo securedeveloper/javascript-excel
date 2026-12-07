@@ -18,7 +18,7 @@ import { DEFAULT_LIMITS } from "../read/limits";
 import { TextBudget } from "../text-budget";
 import { checkBlobSize, toBytes } from "../input";
 import { checkMaxWarnings } from "../warning-cap";
-import { DEFAULT_MAX_SCAN, detectHeader, type ImportLocale } from "./header";
+import { DEFAULT_MAX_SCAN, detectHeaderImpl, type ImportLocale } from "./header";
 import { applyMappingDetailed, mapColumns, mappingPlan, type ColumnMapping, type ImportedColumn, type ImportSchema } from "./mapping";
 import { checkTwoDigitYearPivot } from "./parse";
 import { coerceInto, inferDetailed, throwIfAborted, type ColumnType, type ImportIssue, type ImportIssueCode, type InferredColumn } from "./types";
@@ -66,7 +66,7 @@ export interface ImportDatasetOptions {
    * and `maxColumns` the fields of one record. For both formats, `maxCells` also bounds
    * the empty fields the dataset pads short rows with (since 2.4; docs/api.md §5.6), and
    * `maxTotalTextLength` bounds the text taken again: shared strings and hyperlink targets as
-   * `read` charges them, plus each deduplicated key (`Title_2`, …) and, per data row after the first, the part of each key past 256 characters (since 2.7).
+   * `read` charges them, plus each key built as a new string: a title joined from a multi-row header and a deduplicated key (`Title_2`, …) (since 2.7).
    */
   limits?: Partial<ReadLimits> | undefined;
   signal?: AbortSignalLike | undefined;
@@ -358,14 +358,15 @@ export async function importDatasetImpl(input: string | BinaryInput, options: Im
   throwIfAborted(o.signal);
   progress("dataset", 0.9);
 
-  // 4. Header and dataset.
+  // 4. Header and dataset. The merge index of header detection and of multi-row titles consults the signal (JSE-53).
+  const checkAbort = (): void => throwIfAborted(o.signal);
   const header = o.header ?? "auto";
   let headerRows: number[];
   let detected = false;
   let confidence: "high" | "low" | undefined;
   let join: string | undefined;
   if (header === "auto") {
-    const d = detectHeader(sheet, { range: o.range, locale });
+    const d = detectHeaderImpl(sheet, { range: o.range, locale }, checkAbort);
     headerRows = d.rows;
     detected = true;
     confidence = d.confidence;
@@ -374,7 +375,7 @@ export async function importDatasetImpl(input: string | BinaryInput, options: Im
   else {
     let start = header.row;
     if (start === undefined) {
-      const d = detectHeader(sheet, { range: o.range, locale });
+      const d = detectHeaderImpl(sheet, { range: o.range, locale }, checkAbort);
       start = d.rows[0]!;
       detected = true;
       confidence = d.confidence;
@@ -392,7 +393,7 @@ export async function importDatasetImpl(input: string | BinaryInput, options: Im
     join,
     range: o.range,
     skipTotals: o.skipTotals ?? "auto",
-  }, { maxCells: maxCells ?? DEFAULT_LIMITS.maxCells, text });
+  }, { maxCells: maxCells ?? DEFAULT_LIMITS.maxCells, text, checkAbort });
   const issueCap = new IssueCap(o.maxIssues ?? DEFAULT_MAX_ISSUES);
   const issues = issueCap.issues;
   const base = { header: { rows: headerRows, detected, ...(confidence ? { confidence } : {}) }, range: ds.range ?? "", totalsRowSkipped: ds.totalsSkipped };

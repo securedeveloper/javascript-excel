@@ -6,7 +6,7 @@
  * with the first of them, as `merges.find` did.
  */
 
-import type { RangeAddress } from "../address";
+import { decodeRange, type RangeAddress } from "../address";
 
 type Range = RangeAddress;
 
@@ -31,7 +31,27 @@ export interface MergeIndexCounter {
   n: number;
 }
 
+/** Steps between two calls of `checkAbort`, as the reader's ABORT_EVERY + 1. */
+const CHECK_EVERY = 4096;
+
+/**
+ * Decodes a sheet's merge references and keeps those crossing rows top..bottom, consulting
+ * `checkAbort` every 4,096 references (a sheet can list millions of merges).
+ */
+export function mergesCrossing(refs: readonly string[] | undefined, top: number, bottom: number, checkAbort?: () => void): RangeAddress[] {
+  const out: RangeAddress[] = [];
+  if (!refs) return out;
+  for (let i = 0; i < refs.length; i++) {
+    if (checkAbort && (i & (CHECK_EVERY - 1)) === CHECK_EVERY - 1) checkAbort();
+    const m = decodeRange(refs[i]!);
+    if (m.start.row <= bottom && m.end.row >= top) out.push(m);
+  }
+  return out;
+}
+
 export class MergeIndex {
+  private steps = 0;
+  private nextCheck = CHECK_EVERY;
   private readonly byRow = new Map<number, number[]>();
   private readonly built = new Map<number, Segment[]>();
   private readonly starts = new Map<number, Range[]>();
@@ -46,6 +66,8 @@ export class MergeIndex {
     top: number,
     bottom: number,
     private readonly counter?: MergeIndexCounter,
+    /** Consulted every 4,096 steps (merges placed in rows, segments built, cells visited). */
+    private readonly checkAbort?: () => void,
   ) {
     for (let i = 0; i < merges.length; i++) {
       const m = merges[i]!;
@@ -67,6 +89,13 @@ export class MergeIndex {
 
   private tick(by = 1): void {
     if (this.counter) this.counter.n += by;
+    if (this.checkAbort) {
+      this.steps += by;
+      if (this.steps >= this.nextCheck) {
+        this.nextCheck = this.steps + CHECK_EVERY;
+        this.checkAbort();
+      }
+    }
   }
 
   /** The first merge covering the cell, or undefined. */

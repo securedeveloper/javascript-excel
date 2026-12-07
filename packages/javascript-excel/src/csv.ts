@@ -133,11 +133,10 @@ export interface CsvReadOptions extends CsvParseOptions {
   maxInputBytes?: number | undefined;
   /**
    * `ReadLimits.maxTotalTextLength` for CSV (added in 2.7): characters of text taken more than
-   * once. `readCsv` takes every field from the text once, so it charges nothing itself; the
-   * worker client's `parseCsv` charges each field value of the result it posts that equals
-   * one before it, before posting: values are compared by value, so equal fields count as
-   * repeats although each is its own string (structured clone copies each once anyway). A positive number or
-   * `Infinity`; default 268,435,456 (256 Mi).
+   * once. CSV takes every field from the text once and its rows are arrays, so neither
+   * `readCsv` nor the worker client's `parseCsv` charges anything against it; it is accepted
+   * and validated as for the other formats. A positive number or `Infinity`; default
+   * 268,435,456 (256 Mi).
    */
   maxTotalTextLength?: number | undefined;
   /** Rejects with `signal.reason` when aborted. */

@@ -12,7 +12,7 @@ import { cellText } from "./cells";
 import { dateToSerial } from "./dates";
 import { LimitError, ValidationError } from "./errors";
 import { isoDate, parseIsoDate } from "./internal/iso-date";
-import { MergeIndex } from "./internal/merge-index";
+import { MergeIndex, mergesCrossing } from "./internal/merge-index";
 import type { TextBudget } from "./internal/text-budget";
 import { AUTO_WIDTH, textWidth } from "./internal/write/sheet-features";
 import type { Cell, CellInput, CellValue, ColumnProps, ColumnWidth, NumFmt, RichText, Sheet, Style } from "./model";
@@ -666,21 +666,20 @@ export interface DetailedDataset {
   range: string | undefined;
 }
 
-/** Key length up to which a key costs nothing per data row (maxTotalTextLength, JSE-63). */
-const LONG_KEY = 256;
-
 /** @internal What javascript-excel/import bounds while it builds the dataset (JSE-68). */
 export interface DatasetBudget {
   /** Empty fields the rows may be padded with: a column where a data row has no cell, or a cell with neither value nor formula. */
   maxCells: number;
   /**
-   * maxTotalTextLength (JSE-63). Row objects share the key strings, so keys do not multiply memory
-   * per row; what does: a title joined from a multi-row header (multiRowTitles) and a deduplicated key (`Title_2`, `Title_3`, …) is a new string built from the
-   * title, charged its full length before it is built (a title's own first use is free), and every
-   * data row after the first does work on each key, charged only for the part of a key past
-   * LONG_KEY (256) characters, so ordinary titles cost nothing per row.
+   * maxTotalTextLength (JSE-63). Row objects share the key strings, so keys cost nothing per row on
+   * this thread; what is charged is each key built as a new string: a title joined from a
+   * multi-row header (multiRowTitles) and a deduplicated key (`Title_2`, `Title_3`, …), each its
+   * full length before it is built (a title that is one cell's own text is free). The worker
+   * client charges the keys' copies per row object when it posts the result.
    */
   text?: TextBudget | undefined;
+  /** Consulted while a multi-row header's merges are indexed (importDataset's signal). */
+  checkAbort?: (() => void) | undefined;
 }
 
 /**
@@ -742,7 +741,7 @@ export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDataset
   if (typeof join !== "string") throw new TypeError("join must be a string");
   const asCell = options.values === "cell";
 
-  const titleOf = headerRow === false ? undefined : headerRows === 1 ? (c: number) => cellText(s.rows[headerRow]?.[c]).trim() : multiRowTitles(s, headerRow, headerRows, join, rng.start.col, budget?.text);
+  const titleOf = headerRow === false ? undefined : headerRows === 1 ? (c: number) => cellText(s.rows[headerRow]?.[c]).trim() : multiRowTitles(s, headerRow, headerRows, join, rng.start.col, budget?.text, budget?.checkAbort);
   const columns: DetailedDataset["columns"] = [];
   const used = new Map<string, number>();
   const text = budget?.text;
@@ -762,11 +761,6 @@ export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDataset
   let lastRaw: ReadonlyArray<CellInput> | undefined;
   const firstData = headerRow === false ? rng.start.row : Math.max(rng.start.row, headerRow + headerRows);
   if (budget) checkPadding(s, rng, firstData, budget.maxCells);
-  // maxTotalTextLength: each data row after the first is charged the keys' length past LONG_KEY.
-  let longKeyChars = 0;
-  if (text) for (const c of columns) longKeyChars += Math.max(0, c.key.length - LONG_KEY);
-  // Row objects built: the totals row that skipTotals drops later was built, and charged, too.
-  let built = 0;
   for (let r = firstData; r <= rng.end.row; r++) {
     const row = s.rows[r];
     if (!row) continue;
@@ -779,7 +773,6 @@ export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDataset
       obj[key] = asCell ? (c === undefined ? null : isCellObject(c) ? c : { value: c }) : c === undefined || c === null ? null : isCellObject(c) ? (c.value ?? null) : c;
     });
     if (any) {
-      if (text && built++ > 0 && longKeyChars > 0) text.charge(longKeyChars);
       data.push(obj);
       rowNumbers.push(r + 1);
       lastRaw = row.slice(rng.start.col, rng.end.col + 1);
@@ -807,13 +800,9 @@ export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDataset
  * stops at the table's first column and at a merged cell, whose extent the
  * merge already gives.
  */
-function multiRowTitles(s: Sheet<CellInput>, top: number, count: number, join: string, firstCol: number, text?: TextBudget): (c: number) => string {
+function multiRowTitles(s: Sheet<CellInput>, top: number, count: number, join: string, firstCol: number, text?: TextBudget, checkAbort?: () => void): (c: number) => string {
   const bottom = top + count - 1;
-  const merges = new MergeIndex(
-    (s.merges ?? []).map((m) => decodeRange(m)).filter((m) => m.start.row <= bottom && m.end.row >= top),
-    top,
-    bottom,
-  );
+  const merges = new MergeIndex(mergesCrossing(s.merges, top, bottom, checkAbort), top, bottom, undefined, checkAbort);
   const mergeAt = (r: number, c: number) => merges.covering(r, c);
   const textAt = (r: number, c: number) => cellText(s.rows[r]?.[c]).trim();
   // The text a group title leaves to its right: for column c, the nearest
