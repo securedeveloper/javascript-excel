@@ -12,6 +12,7 @@ import type { ZipEntryInfo, ZipReader } from "../zip/read";
 import { XmlTokenizer, type XmlHandler } from "./xml-reader";
 import { throttleProgress } from "../progress";
 import { createYielder } from "../yield";
+import { TextBudget } from "../text-budget";
 
 export interface ReaderLimits {
   maxXmlDepth: number;
@@ -23,6 +24,7 @@ export interface ReaderLimits {
   maxCellTextLength: number;
   maxColumns: number;
   maxWarnings: number;
+  maxTotalTextLength: number;
 }
 
 export interface ProgressInfo {
@@ -47,6 +49,8 @@ export class ReadContext {
   cells = 0;
   /** Items other than cells built so far (maxItems). */
   items = 0;
+  /** Text taken more than once (maxTotalTextLength, JSE-63); shared with the dataset and the worker when the caller gives one. */
+  readonly totalText: TextBudget;
 
   constructor(
     readonly zip: ZipReader,
@@ -54,7 +58,9 @@ export class ReadContext {
     readonly signal: SignalLike | undefined,
     private readonly onWarning: ((w: ExcelWarning) => void) | undefined,
     onProgress: ((p: ProgressInfo) => void) | undefined,
+    text?: TextBudget,
   ) {
+    this.totalText = text ?? new TextBudget(limits.maxTotalTextLength);
     this.onProgress = throttleProgress(onProgress);
     this.cap = new WarningCap(limits.maxWarnings);
     this.warnings = this.cap.warnings;

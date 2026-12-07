@@ -13,6 +13,7 @@ import { dateToSerial } from "./dates";
 import { LimitError, ValidationError } from "./errors";
 import { isoDate, parseIsoDate } from "./internal/iso-date";
 import { MergeIndex } from "./internal/merge-index";
+import type { TextBudget } from "./internal/text-budget";
 import { AUTO_WIDTH, textWidth } from "./internal/write/sheet-features";
 import type { Cell, CellInput, CellValue, ColumnProps, ColumnWidth, NumFmt, RichText, Sheet, Style } from "./model";
 import { validateSheetName } from "./sheet-names";
@@ -669,6 +670,12 @@ export interface DetailedDataset {
 export interface DatasetBudget {
   /** Empty fields the rows may be padded with: a column where a data row has no cell, or a cell with neither value nor formula. */
   maxCells: number;
+  /**
+   * maxTotalTextLength (JSE-63): every row object built after the first takes each column's key
+   * again, and is charged the keys' total length before it is kept (a key is header text that
+   * every copy of a row, such as the worker's, repeats).
+   */
+  text?: TextBudget | undefined;
 }
 
 /**
@@ -747,6 +754,11 @@ export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDataset
   let lastRaw: ReadonlyArray<CellInput> | undefined;
   const firstData = headerRow === false ? rng.start.row : Math.max(rng.start.row, headerRow + headerRows);
   if (budget) checkPadding(s, rng, firstData, budget.maxCells);
+  const text = budget?.text;
+  let keyChars = 0;
+  if (text) for (const c of columns) keyChars += c.key.length;
+  // Row objects built: the totals row that skipTotals drops later was built, and charged, too.
+  let built = 0;
   for (let r = firstData; r <= rng.end.row; r++) {
     const row = s.rows[r];
     if (!row) continue;
@@ -759,6 +771,7 @@ export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDataset
       obj[key] = asCell ? (c === undefined ? null : isCellObject(c) ? c : { value: c }) : c === undefined || c === null ? null : isCellObject(c) ? (c.value ?? null) : c;
     });
     if (any) {
+      if (text && built++ > 0) text.charge(keyChars);
       data.push(obj);
       rowNumbers.push(r + 1);
       lastRaw = row.slice(rng.start.col, rng.end.col + 1);

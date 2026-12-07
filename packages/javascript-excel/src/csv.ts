@@ -131,6 +131,14 @@ export interface CsvReadOptions extends CsvParseOptions {
    * `TypeError`) (added in 2.5).
    */
   maxInputBytes?: number | undefined;
+  /**
+   * `ReadLimits.maxTotalTextLength` for CSV (added in 2.7): characters of text taken more than
+   * once. `readCsv` takes every field from the text once, so it charges nothing itself; the
+   * worker client's `parseCsv` charges each repeated field value of the result it posts
+   * (structured clone copies a string once per reference) before posting. A positive number or
+   * `Infinity`; default 268,435,456 (256 Mi).
+   */
+  maxTotalTextLength?: number | undefined;
   /** Rejects with `signal.reason` when aborted. */
   signal?: AbortSignalLike | undefined;
 }
@@ -241,6 +249,8 @@ export async function readCsv(input: string | BinaryInput, options?: CsvReadOpti
   // As limits.maxInputBytes for read: undefined is the default, anything else must be a positive number.
   const maxInputBytes = options?.maxInputBytes === undefined ? Number.POSITIVE_INFINITY : options.maxInputBytes;
   if (typeof maxInputBytes !== "number" || !(maxInputBytes > 0)) throw new TypeError("maxInputBytes must be a positive number");
+  const maxTotalText = options?.maxTotalTextLength;
+  if (maxTotalText !== undefined && (typeof maxTotalText !== "number" || !(maxTotalText > 0))) throw new TypeError("maxTotalTextLength must be a positive number");
   const config = parseConfig(options);
   const signal = options?.signal;
   throwIfAborted(signal);

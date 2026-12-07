@@ -27,8 +27,11 @@ import type { CsvParseOptions, CsvParseResult, CsvReadOptions, CsvWriteOptions }
 import { readCsv, toCsv } from "./csv";
 import { CsvError, EnvironmentError, ExcelError, FormatError, isExcelError, LimitError, ValidationError, type ExcelErrorCode } from "./errors";
 import type { CellInput, Sheet, Workbook } from "./model";
-import { read, type ReadOptions, type ReadResult } from "./read";
-import { importDataset, type ImportDatasetOptions, type ImportDatasetResult } from "./internal/import/pipeline";
+import type { ReadOptions, ReadResult } from "./read";
+import { importDatasetImpl, type ImportDatasetOptions, type ImportDatasetResult } from "./internal/import/pipeline";
+import { DEFAULT_LIMITS } from "./internal/read/limits";
+import { readImpl } from "./internal/read/reader";
+import { chargeCopies, TextBudget } from "./internal/text-budget";
 import type { AbortSignalLike } from "./signal";
 import type { ExcelWarning } from "./warnings";
 import { toUint8Array, type Progress, type WriteOptions } from "./write";
@@ -61,7 +64,7 @@ export interface WorkerClient {
   write(wb: Workbook, options?: WriteOptions & TransferOption): Promise<Uint8Array>;
   read(input: BinaryInput, options?: ReadOptions & TransferOption): Promise<ReadResult>;
   toCsv(source: Sheet | CellInput[][], options?: CsvWriteOptions): Promise<string>;
-  parseCsv(input: string | BinaryInput, options?: (CsvParseOptions & Pick<CsvReadOptions, "encoding" | "signal" | "rejectBinary" | "maxInputBytes">) & TransferOption): Promise<CsvParseResult>;
+  parseCsv(input: string | BinaryInput, options?: (CsvParseOptions & Pick<CsvReadOptions, "encoding" | "signal" | "rejectBinary" | "maxInputBytes" | "maxTotalTextLength">) & TransferOption): Promise<CsvParseResult>;
   /** Runs javascript-excel/import's `importDataset` in the worker (docs/api.md §5.6). */
   importDataset(input: string | BinaryInput, options?: ImportDatasetOptions & TransferOption): Promise<ImportDatasetResult>;
   /** Terminates the worker. Calls still in flight reject with an `AbortError`. */
@@ -154,6 +157,12 @@ async function run(ep: MessageEndpoint, req: Request, signal: { aborted: boolean
     const options: Record<string, unknown> = { ...(req.options ?? {}), signal: signal as AbortSignalLike };
     if (req.progress) options["onProgress"] = (p: Progress) => post({ progress: p });
     if (req.warnings) options["onWarning"] = (w: ExcelWarning) => post({ warning: w });
+    // JSE-63: structured clone copies a string once per reference. One maxTotalTextLength budget
+    // per call: the worker-side call charges it, then chargeCopies charges each repeated string
+    // value of the result, before it is posted, so a refused copy is never made.
+    const check = (): void => {
+      if (signal.aborted) throw signal.reason;
+    };
     switch (req.op) {
       case "write": {
         const bytes = await toUint8Array(req.input as Workbook, options as WriteOptions);
@@ -161,7 +170,10 @@ async function run(ep: MessageEndpoint, req: Request, signal: { aborted: boolean
         return;
       }
       case "read": {
-        const result = await read(req.input as BinaryInput, options as ReadOptions);
+        const text = budgetOf((options as ReadOptions).limits?.maxTotalTextLength);
+        const { workbook, warnings } = await readImpl(req.input as BinaryInput, options as ReadOptions, { text });
+        const result: ReadResult = { workbook, warnings };
+        chargeCopies(result, text, check);
         post({ done: true, result });
         return;
       }
@@ -172,11 +184,14 @@ async function run(ep: MessageEndpoint, req: Request, signal: { aborted: boolean
       }
       case "parseCsv": {
         const result = await readCsv(req.input as string | BinaryInput, options as CsvReadOptions);
+        chargeCopies(result, budgetOf((options as CsvReadOptions).maxTotalTextLength), check);
         post({ done: true, result });
         return;
       }
       case "importDataset": {
-        const result = await importDataset(req.input as string | BinaryInput, options as ImportDatasetOptions);
+        const text = budgetOf((options as ImportDatasetOptions).limits?.maxTotalTextLength);
+        const result = await importDatasetImpl(req.input as string | BinaryInput, options as ImportDatasetOptions, text);
+        chargeCopies(result, text, check);
         post({ done: true, result });
         return;
       }
@@ -186,6 +201,11 @@ async function run(ep: MessageEndpoint, req: Request, signal: { aborted: boolean
   } catch (err) {
     post({ done: true, error: serializeError(err) });
   }
+}
+
+/** The call's budget. The call itself validates the option first, so an invalid one never charges. */
+function budgetOf(max: unknown): TextBudget {
+  return new TextBudget(typeof max === "number" && max > 0 ? max : DEFAULT_LIMITS.maxTotalTextLength);
 }
 
 function serializeError(err: unknown): SerializedError {

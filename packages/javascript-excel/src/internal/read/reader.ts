@@ -12,6 +12,7 @@ import type { ExcelPartKind, ExcelWarning } from "../../warnings";
 import { toBytes } from "../input";
 import { openZip, type ZipEntryInfo } from "../zip/read";
 import { ReadContext } from "./context";
+import type { TextBudget } from "../text-budget";
 import { relationshipKindOf, REPORTED_ANYWHERE, SCANNED_KINDS, scanPackageParts, UNSUPPORTED_RELATIONSHIPS } from "./scan";
 import { ODS_MIME, OTHER_FORMATS, sniffContainer, WORKBOOK_FORMATS, workbookFormat, type FormatName, type WorkbookFormat } from "./formats";
 import { DEFAULT_LIMITS } from "./limits";
@@ -253,6 +254,12 @@ export interface InternalReadOptions {
    * cells and no shared strings; what inspect reports is collected here.
    */
   inspect?: InspectSink;
+  /**
+   * The call's maxTotalTextLength budget (JSE-63), when the read is one step
+   * of a call that charges more against it (importDataset, the worker client).
+   * Otherwise the read has its own, from `limits`.
+   */
+  text?: TextBudget;
 }
 
 /** What a read for inspect collects (internal/read/inspect.ts). */
@@ -293,7 +300,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
   throwIfAborted(o.signal);
   let ctx!: ReadContext;
   const { pkg, workbookPart, format } = await openPackage(bytes, limits, (zip) => {
-    ctx = new ReadContext(zip, limits, o.signal, o.onWarning, o.onProgress);
+    ctx = new ReadContext(zip, limits, o.signal, o.onWarning, o.onProgress, internal?.text);
     if (internal?.inspect) {
       ctx.sniff = internal.inspect.sniff;
       ctx.relsParsed = internal.inspect.relsParsed;
@@ -366,6 +373,11 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
     }
   }
 
+  // maxTotalTextLength (JSE-63): which shared strings a cell has taken already (the first use is free).
+  const sstSeen = new Uint8Array(sst.length);
+  // And which relationships a hyperlink has taken (the first link through one is free).
+  const linked = new Set<Relationship>();
+
   const properties = await readProperties(pkg, ctx);
 
   // Sheets.
@@ -399,6 +411,8 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
       keepCells: !inspect,
     }, rel?.target ?? workbookPart);
     parser.sharedStrings = sst;
+    parser.sharedStringsSeen = sstSeen;
+    parser.linkedRelationships = linked;
     if (inspect) parser.sharedStringCount = inspect.sharedStrings;
     parser.deferred = deferred;
     const part = rel ? pkg.part(rel.target) : undefined;
@@ -436,6 +450,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
     deferred.resolve(sst, (ref, sheet, part, index) =>
       ctx.warn("INVALID_SHARED_STRING", `Cell ${ref} refers to shared string ${index}, which does not exist; the cell was left empty.`, { part, sheet, ref }),
       () => ctx.checkAbort(),
+      ctx.totalText,
     );
   }
 
