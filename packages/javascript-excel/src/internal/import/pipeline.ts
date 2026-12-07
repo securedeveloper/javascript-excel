@@ -93,6 +93,13 @@ export interface ImportMeta {
 export interface DroppedIssues {
   total: number;
   byCode: Partial<Record<ImportIssueCode, number>>;
+  /**
+   * Added in 2.7. Present only when at least one dropped issue had severity `error`: the spreadsheet row
+   * numbers (`ImportIssue.row`, rows above 0) of every row that had at least one dropped `error` issue,
+   * also when another error of the same row was kept. Ascending, without duplicates. A consumer that
+   * leaves out rows with an error leaves out these rows too, besides those with a kept `error` issue.
+   */
+  errorRows?: number[] | undefined;
 }
 
 /** Default `maxIssues`. */
@@ -108,6 +115,7 @@ class IssueCap {
   readonly issues: ImportIssue[] = [];
   dropped: DroppedIssues | undefined;
   private readonly codes = new Set<ImportIssueCode>();
+  private readonly errorRows = new Set<number>();
 
   constructor(private readonly max: number) {}
 
@@ -120,6 +128,14 @@ class IssueCap {
     const d = (this.dropped ??= { total: 0, byCode: {} });
     d.total++;
     d.byCode[issue.code] = (d.byCode[issue.code] ?? 0) + 1;
+    if (issue.severity === "error" && issue.row > 0) this.errorRows.add(issue.row);
+  }
+
+  /** The dropped issues, with `errorRows` (sorted) when an error was dropped; undefined when nothing was dropped. */
+  finish(): DroppedIssues | undefined {
+    const d = this.dropped;
+    if (d && this.errorRows.size > 0) d.errorRows = [...this.errorRows].sort((a, b) => a - b);
+    return d;
   }
 }
 
@@ -459,6 +475,7 @@ export async function importDataset(input: string | BinaryInput, options: Import
     meta.unmappedColumns = mapped.unmapped;
   } else result = { columns: typedColumns, data: coerced.data, rowNumbers };
   progress("dataset", 1);
-  if (issueCap.dropped) meta.droppedIssues = issueCap.dropped;
+  const droppedIssues = issueCap.finish();
+  if (droppedIssues) meta.droppedIssues = droppedIssues;
   return { ...result, issues, warnings, meta: { ...(meta as ImportMeta), ...base, truncated } };
 }

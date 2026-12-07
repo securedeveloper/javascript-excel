@@ -148,7 +148,7 @@ describe("worker client over a MessageChannel", () => {
     await expect(client.importDataset(bytes, { limits: { maxCellTextLength: 5 } })).rejects.toMatchObject({ details: { limit: "maxCellTextLength" } });
     const r = await client.importDataset("n\nx\ny\nz", { types: { n: "number" }, maxIssues: 1 });
     expect(r.issues).toHaveLength(1);
-    expect(r.meta.droppedIssues).toEqual({ total: 2, byCode: { TYPE: 2 } });
+    expect(r.meta.droppedIssues).toMatchObject({ total: 2, byCode: { TYPE: 2 } });
   });
 
   it("maxColumns and the dataset's maxCells cross the boundary (JSE-68)", async () => {
