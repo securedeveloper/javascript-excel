@@ -8,6 +8,8 @@ import { isoDate } from "../iso-date";
 import type { ImportLocale } from "./header";
 import { checkTwoDigitYearPivot, dateFromParts, dateParts, parseBoolean, parseDate, parseNumber, type DateOrder } from "./parse";
 import { parseIsoDate } from "../csv/infer";
+import { ABORT_EVERY } from "../read/sheet";
+import type { AbortSignalLike } from "../../signal";
 
 /**
  * A column's type. `'day'` is never inferred: forced (by `types` or a schema
@@ -29,7 +31,12 @@ export interface TypeOptions {
   dateZone?: "local" | "utc" | undefined;
 }
 
-interface DetailedTypeOptions extends TypeOptions {
+/** @internal The options importDataset adds: its abort signal, consulted every 4,096 cells (JSE-61). */
+interface PassOptions extends TypeOptions {
+  signal?: AbortSignalLike | undefined;
+}
+
+interface DetailedTypeOptions extends PassOptions {
   /** false: text is never converted, so text columns are 'string' ('none' mode). Default true. */
   convertText?: boolean | undefined;
 }
@@ -59,6 +66,93 @@ export interface ImportIssue {
 export interface CoerceResult {
   data: Array<Record<string, unknown>>;
   issues: ImportIssue[];
+}
+
+/**
+ * @internal Work counters for tests (JSE-61): `textWork` counts each time a cell text longer than
+ * SHORT_TEXT is worked on whole (trimmed, parsed) and each time rich-text runs are joined; `cells`
+ * each cell (or distinct text) an inference or conversion pass works on. Not exported by any entry
+ * point.
+ */
+export const __importCounters = { textWork: 0, cells: 0 };
+
+/** @internal Throws `signal.reason`, or an AbortError when it has none. */
+export function throwIfAborted(signal: AbortSignalLike | undefined): void {
+  if (signal?.aborted) throw signal.reason ?? Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
+}
+
+/**
+ * One inference or conversion pass: its signal, consulted once per ABORT_EVERY + 1 (4,096) cells as
+ * the reader does (JSE-52), and the joined text of each rich-text object it met.
+ */
+class Pass {
+  private n = 0;
+  private readonly joined = new Map<object, string>();
+
+  constructor(private readonly signal: AbortSignalLike | undefined) {}
+
+  /** Called once per cell (or distinct text) the pass works on. */
+  step(): void {
+    if ((this.n & ABORT_EVERY) === ABORT_EVERY) throwIfAborted(this.signal);
+    this.n++;
+    __importCounters.cells++;
+  }
+
+  /** A rich-text value's runs joined, once per object: a shared string is one object in every cell that uses it. */
+  richText(v: object): string {
+    let t = this.joined.get(v);
+    if (t === undefined) {
+      __importCounters.textWork++;
+      t = (v as { richText: Array<{ text: string }> }).richText.map((r) => r.text).join("");
+      this.joined.set(v, t);
+    }
+    return t;
+  }
+}
+
+/**
+ * Texts up to this length are worked on in each cell, as before: the work per cell is small and
+ * bounded, and caching them would cost more than it saves on ordinary files.
+ */
+const SHORT_TEXT = 64;
+
+/**
+ * Strings up to this length are Map keys. V8 hashes a string longer than 16,383 characters by its
+ * length only, so such strings of one length all collide in a Map: 2,000 distinct ones of 17,000
+ * characters took 5 s to insert (measured on Node 26), quadratic in their number.
+ */
+const HASHED_MAX = 8192;
+
+/**
+ * What one column pass worked out for each distinct text longer than SHORT_TEXT, so a text
+ * referenced by many cells (a shared string) is worked on once, not once per cell (JSE-61). A
+ * cache lives for one column of one pass, so everything that changes a result (locale, zone, the
+ * column's type) is fixed while it lives, and it holds at most one entry per distinct text of the
+ * column. A text longer than HASHED_MAX keeps one entry per length: the same string in many cells
+ * is found by `===`, which compares the same string object in constant time; a different text of
+ * the same length replaces the entry, so text that alternates costs what it did before, and no more.
+ */
+class TextCache<R> {
+  private readonly short = new Map<string, R>();
+  private readonly long = new Map<number, { text: string; value: R }>();
+
+  get(text: string, make: (text: string) => R): R {
+    if (text.length <= HASHED_MAX) {
+      let r = this.short.get(text);
+      if (r === undefined) {
+        __importCounters.textWork++;
+        r = make(text);
+        this.short.set(text, r);
+      }
+      return r;
+    }
+    const slot = this.long.get(text.length);
+    if (slot !== undefined && slot.text === text) return slot.value;
+    __importCounters.textWork++;
+    const value = make(text);
+    this.long.set(text.length, { text, value });
+    return value;
+  }
 }
 
 function isEmpty(v: unknown): boolean {
@@ -125,10 +219,11 @@ function numberOptions(locale: ImportLocale): { decimal: "." | ","; group: NonNu
  * With a two-digit-year pivot, a two-digit year makes the column ambiguous:
  * 31.10.26 may be D.M.YY or YY.MM.DD, so 'auto' never guesses it.
  */
-function dateOrderOf(texts: string[], requested: ImportLocale["dateOrder"], pivot: number | undefined): { order?: DateOrder; ambiguous: boolean } {
+function dateOrderOf(texts: string[], requested: ImportLocale["dateOrder"], pivot: number | undefined, pass: Pass): { order?: DateOrder; ambiguous: boolean } {
   if (requested && requested !== "auto") return { order: requested, ambiguous: false };
   let ymd = 0, dmy = 0, mdy = 0, any = 0, twoDigit = 0;
   for (const t of texts) {
+    pass.step();
     const p = dateParts(t, pivot !== undefined);
     if (!p) continue;
     any++;
@@ -161,34 +256,72 @@ interface Inference extends InferredColumn {
   ambiguousDates: boolean;
 }
 
-function inferOne(key: string, values: unknown[], locale: ImportLocale, zone: "local" | "utc", convertText: boolean): Inference {
-  const present = values.filter((v) => !isEmpty(v) && !(v && typeof v === "object" && "error" in v));
-  if (present.length === 0) return { key, type: "empty", ambiguousDates: false };
+interface SeenText {
+  /** Whitespace only: an empty cell as a string; still text in a rich-text value. */
+  blank: boolean;
+  /** Already in the column's list of distinct texts. */
+  listed: boolean;
+}
+
+const seenText = (t: string): SeenText => ({ blank: t.trim() === "", listed: false });
+
+function inferOne(key: string, data: DatasetLike["data"], locale: ImportLocale, zone: "local" | "utc", convertText: boolean, pass: Pass): Inference {
+  // The type rules below depend only on which texts occur, not on how often, so they run over the
+  // column's distinct texts (JSE-61).
+  const seen = new TextCache<SeenText>();
   const texts: string[] = [];
+  const list = (t: string): void => {
+    if (t.length <= SHORT_TEXT) {
+      texts.push(t);
+      return;
+    }
+    const e = seen.get(t, seenText);
+    if (!e.listed) {
+      e.listed = true;
+      texts.push(t);
+    }
+  };
+  let present = 0;
   let nums = 0, bools = 0, dates = 0, others = 0, timed = false;
-  for (const v of present) {
-    const t = textOf(v);
-    if (t !== undefined) texts.push(t);
-    else if (typeof v === "number") nums++;
-    else if (typeof v === "boolean") bools++;
-    else if (v instanceof Date) {
-      dates++;
-      if (hasTime(v, zone)) timed = true;
-    } else others++;
+  for (let i = 0; i < data.length; i++) {
+    pass.step();
+    const v = data[i]![key];
+    if (v === null || v === undefined) continue;
+    if (typeof v === "string") {
+      if (v.length <= SHORT_TEXT ? v.trim() === "" : seen.get(v, seenText).blank) continue;
+      present++;
+      list(v);
+    } else if (typeof v === "object" && "error" in v) continue;
+    else {
+      present++;
+      if (typeof v === "object" && "richText" in v) list(pass.richText(v));
+      else if (typeof v === "number") nums++;
+      else if (typeof v === "boolean") bools++;
+      else if (v instanceof Date) {
+        dates++;
+        if (hasTime(v, zone)) timed = true;
+      } else others++;
+    }
   }
+  if (present === 0) return { key, type: "empty", ambiguousDates: false };
+  const every = (f: (t: string) => unknown): boolean =>
+    texts.every((t) => {
+      pass.step();
+      return f(t);
+    });
   if (others > 0) return { key, type: "mixed", ambiguousDates: false };
   const typedKinds = (nums ? 1 : 0) + (bools ? 1 : 0) + (dates ? 1 : 0);
   if (typedKinds > 1) return { key, type: "mixed", ambiguousDates: false };
   const no = numberOptions(locale);
   // Which types can every text value take?
-  const textNumbers = texts.length > 0 && texts.every((t) => parseNumber(t, no) !== undefined);
-  const textBools = texts.length > 0 && texts.every((t) => parseBoolean(t) !== undefined);
+  const textNumbers = texts.length > 0 && every((t) => parseNumber(t, no) !== undefined);
+  const textBools = texts.length > 0 && every((t) => parseBoolean(t) !== undefined);
   const pivot = locale.twoDigitYearPivot;
-  const { order, ambiguous } = dateOrderOf(texts, locale.dateOrder, pivot);
+  const { order, ambiguous } = dateOrderOf(texts, locale.dateOrder, pivot, pass);
   let textDates = false;
   let textTimed = false;
   if (texts.length > 0 && !textNumbers) {
-    textDates = texts.every((t) => {
+    textDates = every((t) => {
       const d = textToDate(t, order, zone, pivot);
       if (d && hasTime(d, zone)) textTimed = true;
       return d !== undefined;
@@ -204,7 +337,7 @@ function inferOne(key: string, values: unknown[], locale: ImportLocale, zone: "l
   if ((dates || typedKinds === 0) && textDates && !nums && !bools) return { key, type: dateType(), dateOrder: order, ambiguousDates: false };
   if (typedKinds === 0) {
     // All text: it stays text. Flag a column that would have been dates with a known order.
-    const looksLikeDates = ambiguous && texts.every((t) => dateParts(t, pivot !== undefined) !== undefined || (t.trim().length >= 10 && parseIsoDate(t.trim(), zone)));
+    const looksLikeDates = ambiguous && every((t) => dateParts(t, pivot !== undefined) !== undefined || (t.trim().length >= 10 && parseIsoDate(t.trim(), zone)));
     return { key, type: "string", ambiguousDates: looksLikeDates };
   }
   return { key, type: "mixed", ambiguousDates: false };
@@ -220,53 +353,104 @@ export function inferDetailed(dataset: DatasetLike, options: DetailedTypeOptions
   checkTwoDigitYearPivot("locale.twoDigitYearPivot", locale.twoDigitYearPivot);
   const zone = options.dateZone ?? "local";
   const convertText = options.convertText ?? true;
-  return dataset.columns.map(({ key }) => inferOne(key, dataset.data.map((row) => row[key]), locale, zone, convertText));
+  const pass = new Pass(options.signal);
+  return dataset.columns.map(({ key }) => inferOne(key, dataset.data, locale, zone, convertText, pass));
 }
 
+type Converted = { ok: true; value: unknown } | { ok: false };
+
+const NULL: Converted = { ok: true, value: null };
+
 /** Converts one value to `type`; undefined when it can't be. */
-function convert(v: unknown, col: InferredColumn, locale: ImportLocale, zone: "local" | "utc"): { ok: true; value: unknown } | { ok: false } {
-  if (isEmpty(v)) return { ok: true, value: null };
+function convert(v: unknown, col: InferredColumn, locale: ImportLocale, zone: "local" | "utc"): Converted {
+  if (isEmpty(v)) return NULL;
   // Error cells kept with errorCells: 'keep' pass through whatever the column's type.
   if (col.type !== "string" && typeof v === "object" && v !== null && !(v instanceof Date) && "error" in v) return { ok: true, value: v };
   const t = textOf(v);
+  if (t !== undefined && isTextType(col.type)) return convertText(t, col, locale, zone);
   switch (col.type) {
     case "string":
-      if (t !== undefined) return { ok: true, value: t };
       if (v instanceof Date) return { ok: true, value: isoDate(v, zone) };
       if (typeof v === "object" && v && "error" in v) return { ok: true, value: (v as { error: string }).error };
       return { ok: true, value: String(v) };
+    case "number":
+      return typeof v === "number" ? { ok: true, value: v } : { ok: false };
+    case "boolean":
+      return typeof v === "boolean" ? { ok: true, value: v } : { ok: false };
+    case "date":
+    case "datetime":
+    case "day": {
+      if (!(v instanceof Date)) return { ok: false };
+      if (col.type !== "day") return { ok: true, value: v };
+      // A time-only cell (Excel's day 0) has no day. Text such as "1899-12-31" does.
+      if (isExcelDayZero(v, zone)) return { ok: false };
+      return { ok: true, value: startOfDay(v, zone) };
+    }
+    default:
+      return { ok: true, value: v };
+  }
+}
+
+/** The types text converts to; any other type keeps the value as it is. */
+function isTextType(type: ColumnType): boolean {
+  return type === "string" || type === "number" || type === "boolean" || type === "date" || type === "datetime" || type === "day";
+}
+
+/** Converts a cell's text (not whitespace only, or rich text) to a text type: depends on `t` and the column only. */
+function convertText(t: string, col: InferredColumn, locale: ImportLocale, zone: "local" | "utc"): Converted {
+  switch (col.type) {
     case "number": {
-      if (typeof v === "number") return { ok: true, value: v };
-      const n = t === undefined ? undefined : parseNumber(t, numberOptions(locale));
+      const n = parseNumber(t, numberOptions(locale));
       return n === undefined ? { ok: false } : { ok: true, value: n };
     }
     case "boolean": {
-      if (typeof v === "boolean") return { ok: true, value: v };
-      const b = t === undefined ? undefined : parseBoolean(t);
+      const b = parseBoolean(t);
       return b === undefined ? { ok: false } : { ok: true, value: b };
     }
     case "date":
     case "datetime":
     case "day": {
-      let d: Date | undefined;
-      if (v instanceof Date) d = v;
-      else if (t !== undefined) {
-        // 'day': ISO text with an offset is the day as written, not the day of the instant in dateZone (JSE-69).
-        if (col.type === "day") d = isoDayAsWritten(t, zone);
-        if (d === undefined) {
-          const order = col.dateOrder ?? (locale.dateOrder && locale.dateOrder !== "auto" ? locale.dateOrder : undefined);
-          d = order ? textToDate(t, order, zone, locale.twoDigitYearPivot) : parseDate(t, { zone });
-        }
+      // 'day': ISO text with an offset is the day as written, not the day of the instant in dateZone (JSE-69).
+      let d = col.type === "day" ? isoDayAsWritten(t, zone) : undefined;
+      if (d === undefined) {
+        const order = col.dateOrder ?? (locale.dateOrder && locale.dateOrder !== "auto" ? locale.dateOrder : undefined);
+        d = order ? textToDate(t, order, zone, locale.twoDigitYearPivot) : parseDate(t, { zone });
       }
       if (d === undefined) return { ok: false };
-      if (col.type !== "day") return { ok: true, value: d };
-      // A time-only cell (Excel's day 0) has no day. Text such as "1899-12-31" does.
-      if (v instanceof Date && isExcelDayZero(v, zone)) return { ok: false };
-      return { ok: true, value: startOfDay(d, zone) };
+      return { ok: true, value: col.type === "day" ? startOfDay(d, zone) : d };
     }
     default:
-      return { ok: true, value: v };
+      return { ok: true, value: t };
   }
+}
+
+interface CachedText {
+  blank: boolean;
+  converted?: Converted;
+}
+
+const cachedText = (t: string): CachedText => ({ blank: t.trim() === "" });
+
+/**
+ * `convert`, working on each distinct text of the column once (JSE-61). A date is cached once and
+ * copied for each cell, so no two cells share a Date.
+ */
+function convertCached(v: unknown, col: InferredColumn, locale: ImportLocale, zone: "local" | "utc", cache: TextCache<CachedText>, pass: Pass): Converted {
+  let r: Converted;
+  if (typeof v === "string") {
+    if (v.length <= SHORT_TEXT) return convert(v, col, locale, zone);
+    const e = cache.get(v, cachedText);
+    if (e.blank) return NULL;
+    r = e.converted ??= isTextType(col.type) ? convertText(v, col, locale, zone) : { ok: true, value: v };
+  } else if (typeof v === "object" && v !== null && !(v instanceof Date) && "richText" in v && !(col.type !== "string" && "error" in v)) {
+    // Rich text is never empty, whatever its text; its text converts as the same plain text does.
+    const t = pass.richText(v);
+    if (!isTextType(col.type)) return { ok: true, value: v };
+    if (t.length <= SHORT_TEXT) return convertText(t, col, locale, zone);
+    const e = cache.get(t, cachedText);
+    r = e.converted ??= convertText(t, col, locale, zone);
+  } else return convert(v, col, locale, zone);
+  return r.ok && r.value instanceof Date ? { ok: true, value: new Date(r.value.getTime()) } : r;
 }
 
 export function coerceColumns(dataset: DatasetLike, types: Record<string, ColumnType | InferredColumn>, options: TypeOptions = {}): CoerceResult {
@@ -283,7 +467,7 @@ export function coerceColumns(dataset: DatasetLike, types: Record<string, Column
 export function coerceInto(
   dataset: DatasetLike,
   types: Record<string, ColumnType | InferredColumn>,
-  options: TypeOptions,
+  options: PassOptions,
   onIssue: (issue: ImportIssue, index: number) => void,
 ): Array<Record<string, unknown>> {
   const locale = options.locale ?? {};
@@ -295,12 +479,20 @@ export function coerceInto(
       if (t === undefined) return undefined;
       return { column: c, spec: typeof t === "string" ? { key: c.key, type: t } : t };
     })
-    .filter((x): x is { column: DatasetLike["columns"][number]; spec: InferredColumn } => x !== undefined);
+    .filter((x): x is { column: DatasetLike["columns"][number]; spec: InferredColumn } => x !== undefined)
+    // One cache per column, for this pass only (JSE-61).
+    .map((p) => ({ ...p, cache: new TextCache<CachedText>() }));
+  const pass = new Pass(options.signal);
   return dataset.data.map((row, i) => {
     const out = Object.create(null) as Record<string, unknown>;
-    for (const k of Object.keys(row)) out[k] = row[k];
-    for (const { column, spec } of plan) {
-      const r = convert(row[column.key], spec, locale, zone);
+    for (const k of Object.keys(row)) {
+      pass.step();
+      out[k] = row[k];
+    }
+    for (const { column, spec, cache } of plan) {
+      pass.step();
+      const v = row[column.key];
+      const r = convertCached(v, spec, locale, zone, cache, pass);
       if (r.ok) out[column.key] = r.value;
       else {
         const rowNumber = dataset.rowNumbers?.[i] ?? i + 2;
@@ -313,7 +505,7 @@ export function coerceInto(
             ...(column.letter ? { ref: `${column.letter}${rowNumber}` } : {}),
             code: "TYPE",
             // An excerpt of the value, never all of it (JSE-58).
-            message: `${column.letter ? `${column.letter}${rowNumber}` : `Row ${rowNumber}`}: ${quoted(String(textOf(row[column.key]) ?? row[column.key]))} is not a ${spec.type}.`,
+            message: `${column.letter ? `${column.letter}${rowNumber}` : `Row ${rowNumber}`}: ${quoted(String(typeof v === "object" && v !== null && "richText" in v ? pass.richText(v) : v))} is not a ${spec.type}.`,
             severity: "error",
           },
           i,

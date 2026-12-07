@@ -20,7 +20,7 @@ import { checkMaxWarnings } from "../warning-cap";
 import { DEFAULT_MAX_SCAN, detectHeader, type ImportLocale } from "./header";
 import { applyMappingDetailed, mapColumns, mappingPlan, type ColumnMapping, type ImportedColumn, type ImportSchema } from "./mapping";
 import { checkTwoDigitYearPivot } from "./parse";
-import { coerceInto, inferDetailed, type ColumnType, type ImportIssue, type ImportIssueCode, type InferredColumn } from "./types";
+import { coerceInto, inferDetailed, throwIfAborted, type ColumnType, type ImportIssue, type ImportIssueCode, type InferredColumn } from "./types";
 
 export interface ImportProgress {
   phase: "unzip" | "parse" | "dataset";
@@ -157,10 +157,6 @@ function checkEnum(name: string, v: unknown, allowed: readonly string[]): void {
 
 function checkCount(name: string, v: unknown, min: number): void {
   if (v !== undefined && (!Number.isInteger(v) || (v as number) < min)) throw new TypeError(`${name} must be an integer of at least ${min}, got ${String(v)}`);
-}
-
-function throwIfAborted(signal: AbortSignalLike | undefined): void {
-  if (signal?.aborted) throw signal.reason ?? Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
 }
 
 function bomEncoding(bytes: Uint8Array): string | undefined {
@@ -446,7 +442,7 @@ export async function importDataset(input: string | BinaryInput, options: Import
   }
   const mode = typeof o.types === "string" ? o.types : "infer";
   const dsLike = { columns: ds.columns, data, rowNumbers };
-  const inferred = inferDetailed(dsLike, { locale, dateZone: zone, convertText: mode === "infer" });
+  const inferred = inferDetailed(dsLike, { locale, dateZone: zone, convertText: mode === "infer", signal: o.signal });
   const plan: Record<string, ColumnType | InferredColumn> = Object.create(null) as Record<string, ColumnType | InferredColumn>;
   const typeOf = new Map<string, ColumnType>();
   for (const inf of inferred) {
@@ -462,7 +458,7 @@ export async function importDataset(input: string | BinaryInput, options: Import
       }
     }
   }
-  const coerced = { data: coerceInto(dsLike, plan, { locale, dateZone: zone }, report) };
+  const coerced = { data: coerceInto(dsLike, plan, { locale, dateZone: zone, signal: o.signal }, report) };
   const typedColumns = ds.columns.map((c) => ({ key: c.key, title: c.title, letter: c.letter, type: typeOf.get(c.key) ?? "mixed" }));
   progress("dataset", 0.97);
 
