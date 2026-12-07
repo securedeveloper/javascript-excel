@@ -3,7 +3,8 @@
  * mapping"): exact matching after normalisation, no fuzzy guesses.
  */
 
-import type { ColumnType, DatasetLike, ImportIssue } from "./types";
+import type { AbortSignalLike } from "../../signal";
+import { BlankTexts, Pass, type ColumnType, type DatasetLike, type ImportIssue } from "./types";
 
 export interface FieldSpec {
   /** Titles that match this field, besides the field name itself. */
@@ -123,9 +124,17 @@ export function applyMappingDetailed(
   mapping: ColumnMapping,
   schema: ImportSchema,
   onIssue?: (issue: ImportIssue, index: number) => void,
+  options: { signal?: AbortSignalLike | undefined } = {},
 ): MappedDataset & { sources: Map<string, string> } {
   const { columns, plan, issues: fieldIssues, sources, byKey, fields } = mappingPlan(dataset.columns, mapping, schema);
-  const rowNumbers = dataset.data.map((_, i) => dataset.rowNumbers?.[i] ?? i + 2);
+  // The signal is consulted every 4,096 cells, and a long text is checked for blankness once, not in
+  // every row that holds it (JSE-61).
+  const pass = new Pass(options.signal);
+  const blank = new BlankTexts();
+  const rowNumbers = dataset.data.map((_, i) => {
+    pass.step();
+    return dataset.rowNumbers?.[i] ?? i + 2;
+  });
   const issues: ImportIssue[] = [];
   const report = onIssue ?? ((issue: ImportIssue): void => void issues.push(issue));
   for (const issue of fieldIssues) report(issue, -1);
@@ -133,10 +142,14 @@ export function applyMappingDetailed(
   const required = fields.filter(([name, spec]) => spec.required && plan.some((p) => p.out === name && p.from !== null)).map(([name]) => name);
   const data = dataset.data.map((row, i) => {
     const out = Object.create(null) as Record<string, unknown>;
-    for (const { out: k, from } of plan) out[k] = from === null ? null : (row[from] ?? null);
+    for (const { out: k, from } of plan) {
+      pass.step();
+      out[k] = from === null ? null : (row[from] ?? null);
+    }
     for (const name of required) {
+      pass.step();
       const v = out[name];
-      if (v === null || v === undefined || (typeof v === "string" && v.trim() === "")) {
+      if (v === null || v === undefined || (typeof v === "string" && blank.is(v))) {
         const from = plan.find((p) => p.out === name)!.from!;
         const letter = byKey.get(from)?.letter;
         report(
