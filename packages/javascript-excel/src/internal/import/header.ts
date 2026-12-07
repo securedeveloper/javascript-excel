@@ -4,6 +4,7 @@
  */
 
 import { decodeRange } from "../../address";
+import { MergeIndex } from "../merge-index";
 import type { CellInput, Sheet } from "../../model";
 import { checkTwoDigitYearPivot, dateFromParts, dateParts, parseBoolean, parseNumber, type NumberGroup } from "./parse";
 import { parseIsoDate } from "../csv/infer";
@@ -109,7 +110,11 @@ export function detectHeader(sheet: Sheet<CellInput>, options: DetectHeaderOptio
   const top = rng.start.row;
   const last = Math.min(rng.end.row, top + maxScan - 1);
   const width = rng.end.col - rng.start.col + 1;
-  const merges = (sheet.merges ?? []).map((m) => decodeRange(m)).filter((m) => m.start.row <= last && m.end.row >= top);
+  const merges = new MergeIndex(
+    (sheet.merges ?? []).map((m) => decodeRange(m)).filter((m) => m.start.row <= last && m.end.row >= top),
+    top,
+    last,
+  );
 
   interface RowInfo {
     r: number;
@@ -133,11 +138,13 @@ export function detectHeader(sheet: Sheet<CellInput>, options: DetectHeaderOptio
         nonEmpty++;
         filled++;
         if (k === 2) other++;
-      } else if (merges.some((m) => r >= m.start.row && r <= m.end.row && c >= m.start.col && c <= m.end.col && (r !== m.start.row || c !== m.start.col))) {
-        filled++; // covered by a merged cell
       }
     }
-    const fullWidthMerge = width > 1 && merges.some((m) => m.start.row === r && m.start.col <= rng.start.col && m.end.col >= rng.end.col);
+    // An empty cell covered by a merged cell counts as filled.
+    merges.forEachCovered(r, rng.start.col, rng.end.col, (c) => {
+      if (kinds[c - rng.start.col] === 0) filled++;
+    });
+    const fullWidthMerge = width > 1 && merges.startingAt(r).some((m) => m.start.col <= rng.start.col && m.end.col >= rng.end.col);
     rows.push({ r, kinds, filled, nonEmpty, allText: nonEmpty > 0 && other === 0, fullWidthMerge });
   }
 
@@ -220,8 +227,8 @@ export function detectHeader(sheet: Sheet<CellInput>, options: DetectHeaderOptio
   // into that row (a vertically merged "Name") or holds a group merge
   // narrower than the table (a "Q1" over its months).
   const joinsBelow = (x: RowInfo): boolean =>
-    merges.some((m) => m.start.row === x.r && m.end.row > x.r) ||
-    merges.some((m) => m.start.row === x.r && m.end.row === x.r && m.end.col > m.start.col && !(m.start.col <= rng.start.col && m.end.col >= rng.end.col));
+    merges.startingAt(x.r).some((m) => m.end.row > x.r) ||
+    merges.startingAt(x.r).some((m) => m.end.row === x.r && m.end.col > m.start.col && !(m.start.col <= rng.start.col && m.end.col >= rng.end.col));
   const result = [header.r];
   let at = rows.indexOf(header);
   while (at + 1 < rows.length && joinsBelow(rows[at]!) && rows[at + 1]!.allText && rows[at + 1]!.r === rows[at]!.r + 1) {

@@ -55,12 +55,23 @@ interface Rel {
 /** One .rels part. Ids are allocated in order (rId1, rId2, ...); an identical relationship is reused. */
 export class Rels {
   private readonly rels: Rel[] = [];
+  private readonly byKey = new Map<string, Rel>();
+  private mapOps = 0;
+  /** Map lookups and inserts so far; read by tests. */
+  get ops(): number {
+    return this.mapOps;
+  }
 
   add(type: string, target: string, external = false): string {
-    const found = this.rels.find((r) => r.type === type && r.target === target && r.external === external);
+    const key = `${type}\0${target}\0${external}`;
+    this.mapOps++;
+    const found = this.byKey.get(key);
     if (found) return found.id;
     const id = `rId${this.rels.length + 1}`;
-    this.rels.push({ id, type, target, external });
+    const rel = { id, type, target, external };
+    this.rels.push(rel);
+    this.mapOps++;
+    this.byKey.set(key, rel);
     return id;
   }
 
