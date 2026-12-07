@@ -1,5 +1,17 @@
 # javascript-excel
 
+## 2.7.0
+
+### Minor Changes
+
+- 137a1ed: `importDataset` now lists, in `meta.droppedIssues.errorRows`, the spreadsheet row numbers of every row that had at least one `error` issue dropped by `maxIssues`, also when another error of the same row was kept (ascending, without duplicates; present only when a dropped issue had severity `error`). Before, a consumer that leaves out rows with an error could not tell which rows past the cap were bad, because dropped issues were only counted. Nothing else in the output changes, and without `maxIssues` being reached the output is identical.
+- 5fdff1b: New reader limit `maxTotalTextLength` (`ReadLimits`, default 256 Mi characters, `Infinity` turns it off): a per-call budget for text taken more than once. A string's first use is free; each further use is charged its length: a shared string taken by a cell after the first, a hyperlink target taken by a link after the first through the same relationship, and in `importDataset` each key built as a new string (a title joined from a header of several rows, a deduplicated key such as `Title_2`). In the worker client, `importDataset` also charges the part of each key longer than 256 characters that structured clone writes once per row object, before the result is posted, against the same budget as the worker-side call. `readCsv` accepts the option too (CSV charges nothing). Past it the call throws `LimitError` (`LIMIT_EXCEEDED`, `details: { limit: 'maxTotalTextLength', value, max }`). Before, a few kilobytes of file could make gigabytes: a header of 1,000 cells on one 1 Mi shared string took `importDataset` 76 s and 1 GB, one long relationship target behind 10,000 hyperlinks cost 2.9 GB, and 1,000 cells sharing one 1 Mi string were 1.05 GB in a worker message. Files within the budget give the same results as before. Formula text is not counted yet, including a shared formula's per-cell copies in a worker `read` result; read untrusted files with `formulas: false`.
+
+### Patch Changes
+
+- 3ac24b9: Header detection, multi-row header titles and package relationship ids no longer scan every merged range or every relationship for each cell or relationship. Merges are indexed once per scanned row and relationships are looked up in a map, so a sheet with tens of thousands of merges is no longer quadratic. The detected header rows, titles, keys and relationship ids are unchanged.
+- c60b454: `importDataset`, `inferColumnTypes` and `coerceColumns` work on each distinct cell text once per column instead of once per cell (JSE-61). Before, one long text referenced by many cells, such as a shared string of 1,048,576 spaces in 100,000 rows of one column (a 53 KB file), was trimmed and parsed again in every cell: 106 seconds with the event loop blocked. It now takes well under a second. Texts longer than 64 characters are cached per column for one pass only, so the cache never outlives the call and holds at most one entry per distinct text of the column; a cached date is copied for each cell, so no two cells share a `Date`. `importDataset` also consults its `signal` every 4,096 cells while it infers and converts column types and checks required fields, and checks each long text for blankness once there too; before, an abort was only noticed after the whole conversion. Results are unchanged: types, data and issues are the same as in 2.6.0.
+
 ## 2.6.0
 
 ### Minor Changes
