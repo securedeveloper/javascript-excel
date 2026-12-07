@@ -17,6 +17,7 @@ import { cellTextTooLong, StringItem, TextBudget, XstringLength, decodeXstring }
 import { bool, color, int, num, type StyleTable } from "./styles";
 import type { XmlAttrs, XmlControl, XmlHandler } from "./xml-reader";
 import { parseIsoDate } from "../csv/infer";
+import { textLength, type TextBudget as TotalTextBudget } from "../text-budget";
 
 export const MAX_ROWS = 1_048_576;
 export const MAX_COLS = 16_384;
@@ -44,7 +45,10 @@ export class DeferredStrings {
   maxIndex = -1;
 
   /** Fills each cell from `sst`; a missing entry is reported and the cell dropped unless it has a formula or style, as on the full path. */
-  resolve(sst: ReadonlyArray<string | RichText>, warn: (ref: string, sheet: string, part: string, index: number) => void, checkAbort?: () => void): void {
+  resolve(sst: ReadonlyArray<string | RichText>, warn: (ref: string, sheet: string, part: string, index: number) => void, checkAbort?: () => void, text?: TotalTextBudget): void {
+    // maxTotalTextLength (JSE-63): as on the eager path (SheetParser.convert), every cell that takes
+    // a string after the first is charged its length, in the order the cells were read.
+    const seen = new Uint8Array(sst.length);
     for (let i = 0; i < this.cells.length; i++) {
       if (checkAbort && (i & ABORT_EVERY) === ABORT_EVERY) checkAbort();
       const cell = this.cells[i]!;
@@ -57,6 +61,11 @@ export class DeferredStrings {
         // Only if the slot still holds this cell (a later duplicate may have replaced it).
         if (cell.formula === undefined && cell.style === undefined && row[this.cols[i]!] === cell) row[this.cols[i]!] = undefined;
         continue;
+      }
+      if (text) {
+        const idx = this.indexes[i]!;
+        if (seen[idx] === 1) text.charge(textLength(str));
+        else seen[idx] = 1;
       }
       cell.value = str;
       cell.type = typeof str === "string" ? "string" : "richText";
@@ -760,6 +769,14 @@ export class SheetParser implements XmlHandler {
           });
           break;
         }
+        if (count === undefined) {
+          // maxTotalTextLength (JSE-63): the first cell to take a shared string takes it free; each
+          // later one is charged its length (rich text: its runs together), whether or not a later
+          // duplicate of the cell replaces it, as on the deferred path (DeferredStrings.resolve).
+          const seen = this.sharedStringsSeen;
+          if (seen[idx] === 1) this.ctx.totalText.charge(textLength(str));
+          else seen[idx] = 1;
+        }
         value = str;
         type = typeof str === "string" ? "string" : "richText";
         break;
@@ -1038,6 +1055,14 @@ export class SheetParser implements XmlHandler {
 
   /** Set before parsing; the shared strings table. */
   sharedStrings: ReadonlyArray<string | RichText> = [];
+  /** One flag per shared string, set once a cell has taken it; shared by the sheets of a read (maxTotalTextLength). */
+  sharedStringsSeen: Uint8Array = new Uint8Array(0);
+  /**
+   * The relationships a hyperlink has taken already, shared by the sheets of a read
+   * (maxTotalTextLength): relationship parts are cached, so sheet entries that name one
+   * part share its Relationship objects and their targets.
+   */
+  linkedRelationships: Set<Relationship> = new Set();
   /** Set instead of `sharedStrings` when they were counted, not kept (inspect, JSE-71). */
   sharedStringCount: number | undefined;
   /** When set, shared-string cells are collected here and filled in later (ReadOptions.maxRows). */
@@ -1157,9 +1182,10 @@ export class SheetParser implements XmlHandler {
         const r = rels[i]!;
         if (!byId.has(r.id)) byId.set(r.id, r);
       }
+      const linked = this.linkedRelationships;
       for (let i = 0; i < this.hyperlinks.length; i++) {
         if ((i & ABORT_EVERY) === ABORT_EVERY) this.ctx.checkAbort();
-        this.attachHyperlink(this.hyperlinks[i]!, byId);
+        this.attachHyperlink(this.hyperlinks[i]!, byId, linked);
       }
     }
     if (this.maxRow >= 0) {
@@ -1170,7 +1196,8 @@ export class SheetParser implements XmlHandler {
     return sheet;
   }
 
-  private attachHyperlink(h: RawHyperlink, rels: ReadonlyMap<string, Relationship>): void {
+  /** `linked`: the relationships a link of this read has taken already (maxTotalTextLength). */
+  private attachHyperlink(h: RawHyperlink, rels: ReadonlyMap<string, Relationship>, linked: Set<Relationship>): void {
     const first = h.ref.split(":")[0]!;
     const pos = parseRef(first);
     if (!pos) return;
@@ -1182,8 +1209,9 @@ export class SheetParser implements XmlHandler {
       });
     }
     let link: Hyperlink | undefined;
+    let rel: Relationship | undefined;
     if (h.relId) {
-      const rel = rels.get(h.relId);
+      rel = rels.get(h.relId);
       if (rel) {
         const target = h.location ? `${rel.target}#${h.location}` : rel.target;
         link = h.tooltip !== undefined ? { target, tooltip: h.tooltip } : { target };
@@ -1196,6 +1224,12 @@ export class SheetParser implements XmlHandler {
     if (r >= MAX_ROWS || c >= MAX_COLS) return;
     if (c >= this.ctx.limits.maxColumns) this.tooWide(c, `${colLetters(c + 1)}${r + 1}`);
     if (!this.keep) return;
+    if (rel) {
+      // maxTotalTextLength (JSE-63): the first link through a relationship takes its target free;
+      // each later one is charged the target's length (a location after "#" is the link's own text).
+      if (linked.has(rel)) this.ctx.totalText.charge(rel.target.length);
+      else linked.add(rel);
+    }
     let row = this.rows[r];
     if (!row) row = this.rows[r] = [];
     const cell = row[c] ?? (row[c] = { type: "empty" });

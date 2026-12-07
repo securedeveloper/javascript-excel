@@ -41,7 +41,8 @@ describe("maxCellTextLength: the measured hostile file (one 16,000,000-character
   });
 
   it("maxXmlTokenLength does not limit text: with only that limit lowered the string still reads", async () => {
-    const { workbook } = await read(await file, { limits: { maxXmlTokenLength: 64 * 1024, maxCellTextLength: 16_000_000 } });
+    // The string is used by several cells: maxTotalTextLength (JSE-63) is turned off to test the token limit alone.
+    const { workbook } = await read(await file, { limits: { maxXmlTokenLength: 64 * 1024, maxCellTextLength: 16_000_000, maxTotalTextLength: Number.POSITIVE_INFINITY } });
     expect((workbook.sheets[0]!.rows[1]![0]!.value as string).length).toBe(16_000_000);
   });
 

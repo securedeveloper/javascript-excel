@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { decodeRange, encodeCell, encodeCol, type RangeAddress } from "../../src/address";
 import { toDataset } from "../../src/dataset";
-import { MergeIndex, type MergeIndexCounter } from "../../src/internal/merge-index";
+import { MergeIndex, mergesCrossing, type MergeIndexCounter } from "../../src/internal/merge-index";
+import { detectHeaderImpl } from "../../src/internal/import/header";
 import { detectHeader } from "../../src/import";
 import type { CellInput, Sheet } from "../../src/model";
 
@@ -166,5 +167,55 @@ describe("MergeIndex work", () => {
     expect(res.columns[100]!.title).toBe("G / x");
     // 2.6.0 scanned back to the group title for every column: about cols^2 / 2 reads here.
     expect(reads).toBeLessThanOrEqual(40 * cols);
+  });
+});
+
+describe("MergeIndex consults the abort check every 4,096 steps (review of 2.7.0)", () => {
+  const stop = (): never => {
+    throw Object.assign(new Error("stop"), { name: "AbortError" });
+  };
+
+  it("while the merges are placed in rows (constructor)", () => {
+    const merges = Array.from({ length: 10_000 }, (_, i) => decodeRange(range(i, 0, i, 1)));
+    const counter: MergeIndexCounter = { n: 0 };
+    expect(() => new MergeIndex(merges, 0, 10_000, counter, stop)).toThrow("stop");
+    expect(counter.n).toBeLessThanOrEqual(4096);
+  });
+
+  it("while a row's segments are built", () => {
+    // 10,000 one-cell merges in row 0: placing them costs 10,000 steps, then building the row's segments as many again.
+    const merges = Array.from({ length: 10_000 }, (_, i) => decodeRange(range(0, i, 0, i)));
+    let armed = false;
+    const counter: MergeIndexCounter = { n: 0 };
+    const index = new MergeIndex(merges, 0, 0, counter, () => {
+      if (armed) stop();
+    });
+    armed = true;
+    const before = counter.n;
+    expect(() => index.covering(0, 5)).toThrow("stop");
+    // The row's merges are counted in one step before they are sorted (10,000), then the check comes within 4,096 more.
+    expect(counter.n - before).toBeLessThanOrEqual(10_000 + 4096);
+  });
+
+  it("while the merge references are decoded, and through detectHeader and toDataset of importDataset", async () => {
+    const refs = Array.from({ length: 10_000 }, (_, i) => range(i, 0, i, 1));
+    let calls = 0;
+    expect(() => mergesCrossing(refs, 0, 20_000, () => (++calls === 1 ? stop() : undefined))).toThrow("stop");
+    const sheet: Sheet<CellInput> = { name: "S", rows: [["a", "b"], ["c", "d"], [1, 2]], merges: refs };
+    let checks = 0;
+    detectHeaderImpl(sheet, {}, () => void checks++);
+    expect(checks).toBeGreaterThan(0);
+    const { importDataset } = await import("../../src/import");
+    const { toUint8Array } = await import("../../src/write");
+    const bytes = await toUint8Array({ sheets: [{ name: "S", rows: Array.from({ length: 30 }, (_, r) => [`t${r}`, r]), merges: Array.from({ length: 12 }, (_, i) => range(i, 0, i, 1)) }] });
+    let reads = 0;
+    const signal = {
+      get aborted(): boolean {
+        return ++reads > 1_000_000;
+      },
+    };
+    // A signal that never fires: the import completes, and the signal was consulted.
+    await expect(importDataset(bytes, { signal, header: { row: 0, rows: 2 } })).resolves.toBeDefined();
+    expect(reads).toBeGreaterThan(0);
   });
 });

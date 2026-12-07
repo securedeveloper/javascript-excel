@@ -209,6 +209,31 @@ export interface ReadLimits {
    */
   maxColumns?: number;
   /**
+   * Characters (UTF-16 code units) of text taken more than once, per call
+   * (added in 2.7). A string's first use is free: distinct text in the file is
+   * bounded by the byte limits. Each further use is charged its length, before
+   * it is used: a shared string taken by a cell after the first cell that took
+   * it (rich text: its runs together), a hyperlink target taken by a link after
+   * the first link through the same relationship, in `importDataset` each
+   * key built as a new string (a title joined from a header of several rows,
+   * a deduplicated key such as `Title_2`; a title that is one cell's own text
+   * is free, and rows share the key strings), and in the worker client
+   * (`javascript-excel/worker`) the keys structured clone writes once per row
+   * object of an `importDataset` result, (rows - 1) x their length past 256
+   * characters, charged before posting against the same budget as the
+   * worker-side call. Inline strings and CSV fields are not charged; formula
+   * text, including a shared formula's per-cell copies, is not counted yet
+   * (use `formulas: false` for untrusted files).
+   * A thousand cells that share one 1 Mi string are a few kilobytes of file
+   * but a gigabyte in a dataset, a JSON export or a worker message. Default
+   * 268,435,456 (256 Mi, `DEFAULT_READ_LIMITS`); `Infinity` turns it off. On a
+   * `LimitError`, `details.value` is the total charged when it passed `max`.
+   *
+   * Optional only so that a complete `ReadLimits` object written for 2.0 to
+   * 2.6 still compiles; when it is left out the default applies.
+   */
+  maxTotalTextLength?: number;
+  /**
    * Warnings kept before the cap applies. Past it, informational warnings are dropped and
    * counted in one `WARNINGS_TRUNCATED` (added where the first one is dropped); data-loss
    * warnings (`isDataLossWarning`) are still kept, up to the first 100 of each code.

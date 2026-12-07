@@ -15,9 +15,10 @@ import type { ExcelWarning } from "../../warnings";
 import { DEFAULT_MAX_FIELD_BYTES } from "../csv/parse";
 import { excerpt } from "../excerpt";
 import { DEFAULT_LIMITS } from "../read/limits";
+import { TextBudget } from "../text-budget";
 import { checkBlobSize, toBytes } from "../input";
 import { checkMaxWarnings } from "../warning-cap";
-import { DEFAULT_MAX_SCAN, detectHeader, type ImportLocale } from "./header";
+import { DEFAULT_MAX_SCAN, detectHeaderImpl, type ImportLocale } from "./header";
 import { applyMappingDetailed, mapColumns, mappingPlan, type ColumnMapping, type ImportedColumn, type ImportSchema } from "./mapping";
 import { checkTwoDigitYearPivot } from "./parse";
 import { coerceInto, inferDetailed, throwIfAborted, type ColumnType, type ImportIssue, type ImportIssueCode, type InferredColumn } from "./types";
@@ -63,7 +64,9 @@ export interface ImportDatasetOptions {
    * `maxWarnings` caps its warnings,
    * `maxCellTextLength` limits its fields (raising CSV's 1 MiB `maxFieldBytes` to match)
    * and `maxColumns` the fields of one record. For both formats, `maxCells` also bounds
-   * the empty fields the dataset pads short rows with (since 2.4; docs/api.md §5.6).
+   * the empty fields the dataset pads short rows with (since 2.4; docs/api.md §5.6), and
+   * `maxTotalTextLength` bounds the text taken again: shared strings and hyperlink targets as
+   * `read` charges them, plus each key built as a new string: a title joined from a multi-row header and a deduplicated key (`Title_2`, …) (since 2.7).
    */
   limits?: Partial<ReadLimits> | undefined;
   signal?: AbortSignalLike | undefined;
@@ -207,7 +210,16 @@ function issueSink(cap: IssueCap, sources: Map<string, string> | undefined, rows
   };
 }
 
-export async function importDataset(input: string | BinaryInput, options: ImportDatasetOptions = {}): Promise<ImportDatasetResult> {
+export function importDataset(input: string | BinaryInput, options: ImportDatasetOptions = {}): Promise<ImportDatasetResult> {
+  return importDatasetImpl(input, options);
+}
+
+/**
+ * importDataset with the call's maxTotalTextLength budget (JSE-63) given by the caller (the
+ * worker client, which charges the copies of the result against it too); otherwise its own.
+ * The read and the dataset charge the one budget.
+ */
+export async function importDatasetImpl(input: string | BinaryInput, options: ImportDatasetOptions = {}, given?: TextBudget): Promise<ImportDatasetResult> {
   const o = options;
   checkEnum("format", o.format, ["auto", "xlsx", "csv"]);
   checkEnum("types", typeof o.types === "string" ? o.types : undefined, ["infer", "none"]);
@@ -229,6 +241,10 @@ export async function importDataset(input: string | BinaryInput, options: Import
   // JSE-68: maxColumns also limits CSV records (read checks it for xlsx).
   const maxColumns = o.limits?.maxColumns;
   if (maxColumns !== undefined && (typeof maxColumns !== "number" || !(maxColumns > 0))) throw new TypeError("limits.maxColumns must be a positive number");
+  // JSE-63: one budget for the read and the dataset keys, for both formats.
+  const maxTotalText = o.limits?.maxTotalTextLength;
+  if (maxTotalText !== undefined && (typeof maxTotalText !== "number" || !(maxTotalText > 0))) throw new TypeError("limits.maxTotalTextLength must be a positive number");
+  const text = given ?? new TextBudget(maxTotalText ?? DEFAULT_LIMITS.maxTotalTextLength);
   if (typeof o.header === "object" && o.header !== null) {
     checkCount("header.rows", o.header.rows, 1);
     checkCount("header.row", o.header.row, 0);
@@ -334,7 +350,7 @@ export async function importDataset(input: string | BinaryInput, options: Import
         if (w.code === "ROWS_TRUNCATED") truncatedRead = true;
         warn(w);
       },
-    }, { sharedFormulaText: "master" });
+    }, { sharedFormulaText: "master", text });
     sheet = workbook.sheets[info.index] as Sheet<CellInput>;
     meta.sheet = { name: info.name, index: info.index };
     meta.sheets = sheets;
@@ -342,14 +358,15 @@ export async function importDataset(input: string | BinaryInput, options: Import
   throwIfAborted(o.signal);
   progress("dataset", 0.9);
 
-  // 4. Header and dataset.
+  // 4. Header and dataset. The merge index of header detection and of multi-row titles consults the signal (JSE-53).
+  const checkAbort = (): void => throwIfAborted(o.signal);
   const header = o.header ?? "auto";
   let headerRows: number[];
   let detected = false;
   let confidence: "high" | "low" | undefined;
   let join: string | undefined;
   if (header === "auto") {
-    const d = detectHeader(sheet, { range: o.range, locale });
+    const d = detectHeaderImpl(sheet, { range: o.range, locale }, checkAbort);
     headerRows = d.rows;
     detected = true;
     confidence = d.confidence;
@@ -358,7 +375,7 @@ export async function importDataset(input: string | BinaryInput, options: Import
   else {
     let start = header.row;
     if (start === undefined) {
-      const d = detectHeader(sheet, { range: o.range, locale });
+      const d = detectHeaderImpl(sheet, { range: o.range, locale }, checkAbort);
       start = d.rows[0]!;
       detected = true;
       confidence = d.confidence;
@@ -376,7 +393,7 @@ export async function importDataset(input: string | BinaryInput, options: Import
     join,
     range: o.range,
     skipTotals: o.skipTotals ?? "auto",
-  }, { maxCells: maxCells ?? DEFAULT_LIMITS.maxCells });
+  }, { maxCells: maxCells ?? DEFAULT_LIMITS.maxCells, text, checkAbort });
   const issueCap = new IssueCap(o.maxIssues ?? DEFAULT_MAX_ISSUES);
   const issues = issueCap.issues;
   const base = { header: { rows: headerRows, detected, ...(confidence ? { confidence } : {}) }, range: ds.range ?? "", totalsRowSkipped: ds.totalsSkipped };

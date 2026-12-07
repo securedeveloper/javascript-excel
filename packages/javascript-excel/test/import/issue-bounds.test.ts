@@ -31,7 +31,9 @@ describe("the measured hostile files (JSE-58)", () => {
 
   it("with the limit raised, 10,000 TYPE issues on that string stay short (2.2.0: 160 billion characters, out of memory)", { timeout: 60_000 }, async () => {
     const bytes = await oneLongString(16_000_000, 10_000);
-    const r = await importDataset(bytes, { types: { date: "date" }, limits: { maxCellTextLength: 16_000_000 } });
+    // The file repeats one long shared string in every cell, which maxTotalTextLength (JSE-63) refuses at
+    // its default; this test is about the issue messages, so the budget is off.
+    const r = await importDataset(bytes, { types: { date: "date" }, limits: { maxCellTextLength: 16_000_000, maxTotalTextLength: Number.POSITIVE_INFINITY } });
     expect(r.issues).toHaveLength(10_000);
     for (const i of r.issues) expect(i.message.length).toBeLessThanOrEqual(120);
     expect(r.issues[0]).toMatchObject({ row: 2, field: "date", column: "date", ref: "A2", code: "TYPE", severity: "error" });
@@ -42,7 +44,9 @@ describe("the measured hostile files (JSE-58)", () => {
   it("a 60,000-character string in every column: 20,000 issues of at most 120 characters (2.2.0: 1.2 billion)", { timeout: 60_000 }, async () => {
     const bytes = await longEverywhere(60_000, 20, 1000);
     const types = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`c${i}`, "number" as const]));
-    const r = await importDataset(bytes, { types });
+    // The file repeats one long shared string in every cell, which maxTotalTextLength (JSE-63) refuses at
+    // its default; this test is about the issue messages, so the budget is off.
+    const r = await importDataset(bytes, { types, limits: { maxTotalTextLength: Number.POSITIVE_INFINITY } });
     expect(r.issues).toHaveLength(20_000);
     expect(Math.max(...r.issues.map((i) => i.message.length))).toBeLessThanOrEqual(120);
     expect(totalChars(r.issues)).toBeLessThan(2_400_000);

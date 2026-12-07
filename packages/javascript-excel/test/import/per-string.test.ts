@@ -12,6 +12,9 @@ import * as oracleMapping from "./oracle-mapping-2.6.0";
 import * as oracle from "./oracle-types-2.6.0";
 
 const MI = 1_048_576;
+// These shapes repeat a 1 Mi string in every row, which maxTotalTextLength (JSE-63) refuses at its
+// default; the tests below measure the per-text work, so they turn the budget off.
+const NO_TEXT_BUDGET = { maxTotalTextLength: Number.POSITIVE_INFINITY };
 
 /** One shared string `text` as the only cell of `rows` data rows under the header "a". */
 function oneSharedString(text: string, rows: number): Promise<Uint8Array> {
@@ -51,7 +54,7 @@ describe("work once per distinct text (JSE-61)", () => {
     const bytes = await oneSharedString(" ".repeat(MI), 100_000);
     resetCounters();
     const t0 = performance.now();
-    const r = await importDataset(bytes);
+    const r = await importDataset(bytes, { limits: NO_TEXT_BUDGET });
     const ms = performance.now() - t0;
     // Inference and conversion each look at the text once.
     expect(__importCounters.textWork).toBeLessThanOrEqual(2);
@@ -72,7 +75,7 @@ describe("work once per distinct text (JSE-61)", () => {
     const text = `${" ".repeat(MI / 2)}12${" ".repeat(MI / 2 - 4)}`;
     const bytes = await oneSharedString(text, 10_000);
     resetCounters();
-    const r = await importDataset(bytes, { types: { a: type }, maxIssues: 10 });
+    const r = await importDataset(bytes, { types: { a: type }, maxIssues: 10, limits: NO_TEXT_BUDGET });
     expect(__importCounters.textWork).toBeLessThanOrEqual(2);
     expect(r.data[9_999]!.a).toBe(value === undefined ? null : value);
     if (value === undefined) expect(r.meta.droppedIssues).toBeDefined();
@@ -81,7 +84,7 @@ describe("work once per distinct text (JSE-61)", () => {
   it("types: 'none' with a required field: the mapping's blank check also works once per text", { timeout: 60_000 }, async () => {
     const bytes = await oneSharedString(" ".repeat(MI), 100_000);
     resetCounters();
-    const r = await importDataset(bytes, { types: "none", schema: { fields: { a: { required: true } } }, maxIssues: 10 });
+    const r = await importDataset(bytes, { types: "none", schema: { fields: { a: { required: true } } }, maxIssues: 10, limits: NO_TEXT_BUDGET });
     // Inference once; no conversion ('none'); the required check once.
     expect(__importCounters.textWork).toBeLessThanOrEqual(3);
     expect(r.data).toHaveLength(100_000);
@@ -228,11 +231,21 @@ describe("abort checks in inference and conversion (JSE-61)", () => {
     expect(__importCounters.cells - s.flippedAt()).toBeLessThanOrEqual(4_096);
   });
 
+  it("the 1 Mi-space reproducer at the default limits is refused by maxTotalTextLength before inference (JSE-63)", { timeout: 60_000 }, async () => {
+    const bytes = await oneSharedString(" ".repeat(MI), 100_000);
+    resetCounters();
+    const t0 = performance.now();
+    await expect(importDataset(bytes)).rejects.toMatchObject({ code: "LIMIT_EXCEEDED", details: { limit: "maxTotalTextLength", max: 256 * MI } });
+    // Refused while reading, at the 258th cell: no cell reached inference.
+    expect(__importCounters.cells).toBe(0);
+    expect(performance.now() - t0).toBeLessThan(10_000);
+  });
+
   it("the 1 Mi-space reproducer honours a signal that is already aborted at inference", { timeout: 60_000 }, async () => {
     const bytes = await oneSharedString(" ".repeat(MI), 100_000);
     resetCounters();
     const s = abortAtCell(1);
-    await expect(importDataset(bytes, { signal: s.signal })).rejects.toMatchObject({ name: "AbortError" });
+    await expect(importDataset(bytes, { signal: s.signal, limits: NO_TEXT_BUDGET })).rejects.toMatchObject({ name: "AbortError" });
     expect(__importCounters.cells).toBeLessThanOrEqual(4_096);
   });
 });

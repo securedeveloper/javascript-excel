@@ -72,7 +72,8 @@ export interface CoerceResult {
  * @internal Work counters for tests (JSE-61): `textWork` counts each time a cell text longer than
  * SHORT_TEXT is worked on whole (trimmed, parsed) and each time rich-text runs are joined; `cells`
  * each cell (or distinct text) an inference or conversion pass works on. Not exported by any entry
- * point.
+ * point. Test-only instrumentation: one module-level object shared by every call, never read by
+ * the library itself.
  */
 export const __importCounters = { textWork: 0, cells: 0 };
 
@@ -84,12 +85,13 @@ export function throwIfAborted(signal: AbortSignalLike | undefined): void {
 /**
  * @internal One inference, conversion or mapping pass: its signal, consulted once per ABORT_EVERY + 1
  * (4,096) cells as the reader does (JSE-52), and the joined text of each rich-text object it met.
- * The joined texts are kept for the whole pass, across all its columns: one string per distinct
- * rich-text object the pass visits, dropped with the pass.
+ * The joined texts are kept per column (`column()` starts a new one; a row-by-row pass gives each
+ * column its own map), so a map holds at most one entry per row of one column, far below V8's
+ * 2^24-entry cap on a Map at any `maxCells` a heap can hold.
  */
 export class Pass {
   private n = 0;
-  private readonly joined = new Map<object, string>();
+  private joined = new Map<object, string>();
 
   constructor(private readonly signal: AbortSignalLike | undefined) {}
 
@@ -100,13 +102,21 @@ export class Pass {
     __importCounters.cells++;
   }
 
-  /** A rich-text value's runs joined, once per object: a shared string is one object in every cell that uses it. */
-  richText(v: object): string {
-    let t = this.joined.get(v);
+  /** Starts a new column: the joined texts of the previous one are dropped. */
+  column(): void {
+    if (this.joined.size) this.joined = new Map();
+  }
+
+  /**
+   * A rich-text value's runs joined, once per object per column: a shared string is one object in
+   * every cell that uses it. `joined`: the column's own map, for passes that go row by row.
+   */
+  richText(v: object, joined: Map<object, string> = this.joined): string {
+    let t = joined.get(v);
     if (t === undefined) {
       __importCounters.textWork++;
       t = (v as { richText: Array<{ text: string }> }).richText.map((r) => r.text).join("");
-      this.joined.set(v, t);
+      joined.set(v, t);
     }
     return t;
   }
@@ -374,7 +384,10 @@ export function inferDetailed(dataset: DatasetLike, options: DetailedTypeOptions
   const zone = options.dateZone ?? "local";
   const convertText = options.convertText ?? true;
   const pass = new Pass(options.signal);
-  return dataset.columns.map(({ key }) => inferOne(key, dataset.data, locale, zone, convertText, pass));
+  return dataset.columns.map(({ key }) => {
+    pass.column();
+    return inferOne(key, dataset.data, locale, zone, convertText, pass);
+  });
 }
 
 type Converted = { ok: true; value: unknown } | { ok: false };
@@ -460,7 +473,7 @@ const cachedText = (t: string): CachedText => ({ blank: t.trim() === "" });
  * `convert`, working on each distinct text of the column once (JSE-61). A date is cached once and
  * copied for each cell, so no two cells share a Date.
  */
-function convertCached(v: unknown, col: InferredColumn, locale: ImportLocale, zone: "local" | "utc", cache: TextCache<CachedText>, pass: Pass): Converted {
+function convertCached(v: unknown, col: InferredColumn, locale: ImportLocale, zone: "local" | "utc", cache: TextCache<CachedText>, pass: Pass, joined: Map<object, string>): Converted {
   let r: Converted;
   if (typeof v === "string") {
     if (v.length <= SHORT_TEXT) return convert(v, col, locale, zone);
@@ -469,7 +482,7 @@ function convertCached(v: unknown, col: InferredColumn, locale: ImportLocale, zo
     r = e.converted ??= isTextType(col.type) ? convertText(v, col, locale, zone) : { ok: true, value: v };
   } else if (typeof v === "object" && v !== null && !(v instanceof Date) && "richText" in v && !(col.type !== "string" && "error" in v)) {
     // Rich text is never empty, whatever its text; its text converts as the same plain text does.
-    const t = pass.richText(v);
+    const t = pass.richText(v, joined);
     if (!isTextType(col.type)) return { ok: true, value: v };
     if (t.length <= SHORT_TEXT) return convertText(t, col, locale, zone);
     const e = cache.get(t, cachedText);
@@ -506,7 +519,7 @@ export function coerceInto(
     })
     .filter((x): x is { column: DatasetLike["columns"][number]; spec: InferredColumn } => x !== undefined)
     // One cache per column, for this pass only (JSE-61).
-    .map((p) => ({ ...p, cache: new TextCache<CachedText>() }));
+    .map((p) => ({ ...p, cache: new TextCache<CachedText>(), joined: new Map<object, string>() }));
   const pass = new Pass(options.signal);
   return dataset.data.map((row, i) => {
     const out = Object.create(null) as Record<string, unknown>;
@@ -514,10 +527,10 @@ export function coerceInto(
       pass.step();
       out[k] = row[k];
     }
-    for (const { column, spec, cache } of plan) {
+    for (const { column, spec, cache, joined } of plan) {
       pass.step();
       const v = row[column.key];
-      const r = convertCached(v, spec, locale, zone, cache, pass);
+      const r = convertCached(v, spec, locale, zone, cache, pass, joined);
       if (r.ok) out[column.key] = r.value;
       else {
         const rowNumber = dataset.rowNumbers?.[i] ?? i + 2;
@@ -530,7 +543,7 @@ export function coerceInto(
             ...(column.letter ? { ref: `${column.letter}${rowNumber}` } : {}),
             code: "TYPE",
             // An excerpt of the value, never all of it (JSE-58).
-            message: `${column.letter ? `${column.letter}${rowNumber}` : `Row ${rowNumber}`}: ${quoted(String(typeof v === "object" && v !== null && "richText" in v ? pass.richText(v) : v))} is not a ${spec.type}.`,
+            message: `${column.letter ? `${column.letter}${rowNumber}` : `Row ${rowNumber}`}: ${quoted(String(typeof v === "object" && v !== null && "richText" in v ? pass.richText(v, joined) : v))} is not a ${spec.type}.`,
             severity: "error",
           },
           i,
