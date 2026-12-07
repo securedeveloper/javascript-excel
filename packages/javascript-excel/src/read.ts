@@ -219,9 +219,11 @@ export interface ReadLimits {
    * a deduplicated key such as `Title_2`; a title that is one cell's own text
    * is free, and rows share the key strings), and in the worker client
    * (`javascript-excel/worker`) the keys structured clone writes once per row
-   * object of an `importDataset` result, (rows - 1) x their total length,
-   * charged before posting against the same budget as the worker-side call.
-   * Inline strings, formulas and CSV fields are not charged.
+   * object of an `importDataset` result, (rows - 1) x their length past 256
+   * characters, charged before posting against the same budget as the
+   * worker-side call. Inline strings and CSV fields are not charged; formula
+   * text, including a shared formula's per-cell copies, is not counted yet
+   * (use `formulas: false` for untrusted files).
    * A thousand cells that share one 1 Mi string are a few kilobytes of file
    * but a gigabyte in a dataset, a JSON export or a worker message. Default
    * 268,435,456 (256 Mi, `DEFAULT_READ_LIMITS`); `Infinity` turns it off. On a
