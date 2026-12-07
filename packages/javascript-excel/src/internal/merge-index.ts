@@ -22,7 +22,11 @@ interface Segment {
   firstUnanchored: Range | undefined;
 }
 
-/** Work counter for tests: one unit per merge placed, segment built, search step or cell visited. */
+/**
+ * Work counter for tests: one unit per merge placed in a row, segment built,
+ * search step or cell visited. Sorting and heap steps are not counted (they
+ * add a log factor on the merges of a row).
+ */
 export interface MergeIndexCounter {
   n: number;
 }

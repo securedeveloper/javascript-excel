@@ -56,18 +56,21 @@ interface Rel {
 export class Rels {
   private readonly rels: Rel[] = [];
   private readonly byKey = new Map<string, Rel>();
-  /** Map lookups and inserts; read by tests. */
-  ops = 0;
+  private mapOps = 0;
+  /** Map lookups and inserts so far; read by tests. */
+  get ops(): number {
+    return this.mapOps;
+  }
 
   add(type: string, target: string, external = false): string {
     const key = `${type}\0${target}\0${external}`;
-    this.ops++;
+    this.mapOps++;
     const found = this.byKey.get(key);
     if (found) return found.id;
     const id = `rId${this.rels.length + 1}`;
     const rel = { id, type, target, external };
     this.rels.push(rel);
-    this.ops++;
+    this.mapOps++;
     this.byKey.set(key, rel);
     return id;
   }
