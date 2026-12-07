@@ -7,6 +7,8 @@ import { coerceColumns, importDataset, inferColumnTypes, type ColumnType } from 
 import type { ImportLocale } from "../../src/internal/import/header";
 import { __importCounters, coerceInto, inferDetailed, type DatasetLike, type ImportIssue, type InferredColumn } from "../../src/internal/import/types";
 import { build } from "../read/build";
+import { applyMappingDetailed, mapColumns, type ImportSchema } from "../../src/internal/import/mapping";
+import * as oracleMapping from "./oracle-mapping-2.6.0";
 import * as oracle from "./oracle-types-2.6.0";
 
 const MI = 1_048_576;
@@ -74,6 +76,17 @@ describe("work once per distinct text (JSE-61)", () => {
     expect(__importCounters.textWork).toBeLessThanOrEqual(2);
     expect(r.data[9_999]!.a).toBe(value === undefined ? null : value);
     if (value === undefined) expect(r.meta.droppedIssues).toBeDefined();
+  });
+
+  it("types: 'none' with a required field: the mapping's blank check also works once per text", { timeout: 60_000 }, async () => {
+    const bytes = await oneSharedString(" ".repeat(MI), 100_000);
+    resetCounters();
+    const r = await importDataset(bytes, { types: "none", schema: { fields: { a: { required: true } } }, maxIssues: 10 });
+    // Inference once; no conversion ('none'); the required check once.
+    expect(__importCounters.textWork).toBeLessThanOrEqual(3);
+    expect(r.data).toHaveLength(100_000);
+    expect(r.issues[0]).toMatchObject({ row: 2, field: "a", code: "REQUIRED" });
+    expect(r.meta.droppedIssues).toBeDefined();
   });
 
   it("a rich-text object shared by 100,000 rows of a dataset is joined and classified once per pass", () => {
@@ -170,6 +183,30 @@ describe("abort checks in inference and conversion (JSE-61)", () => {
       await expect(importDataset(csv, { signal: s.signal })).rejects.toMatchObject({ name: "AbortError" });
       expect(__importCounters.cells - s.flippedAt()!).toBeLessThanOrEqual(4_096);
     }
+  });
+
+  it("the mapping's required check throws the AbortError within 4,096 cells of the flip", () => {
+    const schema: ImportSchema = { fields: { x: { aliases: ["a"], required: true }, y: { aliases: ["b"], required: true } } };
+    const { mapping } = mapColumns(ds.columns, schema);
+    for (const at of [1, 4_096, 30_000, 3 * rows + 5_000]) {
+      resetCounters();
+      const s = abortAtCell(at);
+      expect(thrown(() => applyMappingDetailed(ds, mapping, schema, () => {}, { signal: s.signal }))).toMatchObject({ name: "AbortError" });
+      expect(__importCounters.cells - s.flippedAt()).toBeLessThanOrEqual(4_096);
+    }
+  });
+
+  it("importDataset passes its signal to the mapping", async () => {
+    const csv = `a,b\n${Array.from({ length: rows }, (_, i) => `${i},x`).join("\n")}`;
+    // types: 'none' with no forced type: inference 2 * rows cells plus its texts, conversion copies
+    // 2 * rows; the mapping comes after both.
+    resetCounters();
+    await importDataset(csv, { types: "none", schema: { fields: { a: { required: true } } } });
+    const before = __importCounters.cells;
+    resetCounters();
+    const s = abortAtCell(before - 10_000); // inside the mapping (2 * rows cells), more than 4,096 before its end
+    await expect(importDataset(csv, { types: "none", schema: { fields: { a: { required: true } } }, signal: s.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(__importCounters.cells - s.flippedAt()).toBeLessThanOrEqual(4_096);
   });
 
   it("the 1 Mi-space reproducer honours a signal that is already aborted at inference", { timeout: 60_000 }, async () => {
@@ -308,6 +345,14 @@ describe("differential against 2.6.0 (JSE-61)", () => {
           const forced = Object.fromEntries(ds.columns.map((c) => [c.key, FORCED[Math.floor(r() * FORCED.length)]!]));
           const y = both(ds, forced, opts);
           expect(y.got, `${ctx} ${JSON.stringify(forced)}`).toStrictEqual(y.want);
+          // The required-field check of a mapping, on the unconverted values (types: 'none').
+          const schema: ImportSchema = { fields: Object.fromEntries(ds.columns.map((c, i) => [`f${i}`, { aliases: [c.title], required: r() < 0.6 }])) };
+          const { mapping } = mapColumns(ds.columns, schema);
+          const gotIssues: Array<[ImportIssue, number]> = [];
+          const wantIssues: Array<[ImportIssue, number]> = [];
+          const { sources: _a, ...gotMapped } = applyMappingDetailed(ds, mapping, schema, (i, n) => gotIssues.push([i, n]));
+          const { sources: _b, ...wantMapped } = oracleMapping.applyMappingDetailed(ds, mapping, schema, (i, n) => wantIssues.push([i, n]));
+          expect({ ...gotMapped, issues: gotIssues }, `${ctx} mapping`).toStrictEqual({ ...wantMapped, issues: wantIssues });
           compared++;
         }
       }

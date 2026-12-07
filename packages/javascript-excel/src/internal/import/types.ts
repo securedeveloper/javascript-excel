@@ -82,10 +82,10 @@ export function throwIfAborted(signal: AbortSignalLike | undefined): void {
 }
 
 /**
- * One inference or conversion pass: its signal, consulted once per ABORT_EVERY + 1 (4,096) cells as
- * the reader does (JSE-52), and the joined text of each rich-text object it met.
+ * @internal One inference, conversion or mapping pass: its signal, consulted once per ABORT_EVERY + 1
+ * (4,096) cells as the reader does (JSE-52), and the joined text of each rich-text object it met.
  */
-class Pass {
+export class Pass {
   private n = 0;
   private readonly joined = new Map<object, string>();
 
@@ -112,7 +112,8 @@ class Pass {
 
 /**
  * Texts up to this length are worked on in each cell, as before: the work per cell is small and
- * bounded, and caching them would cost more than it saves on ordinary files.
+ * bounded, and caching them would cost more than it saves on ordinary files (a cache on every text
+ * cost 10–20% on a 200,000-row, 10-column CSV). A judgment call, as is HASHED_MAX below.
  */
 const SHORT_TEXT = 64;
 
@@ -131,6 +132,11 @@ const HASHED_MAX = 8192;
  * column. A text longer than HASHED_MAX keeps one entry per length: the same string in many cells
  * is found by `===`, which compares the same string object in constant time; a different text of
  * the same length replaces the entry, so text that alternates costs what it did before, and no more.
+ *
+ * Accepted limit: distinct long texts of one length that alternate down a column (A, B, A, B, …)
+ * are each worked on in every cell, O(length) per cell as in 2.6.0. Every such cell after a text's
+ * first use is a repeat, and repeats are what the maxTotalTextLength budget charges, so at the
+ * default limits that work is bounded by the budget (JSE-63).
  */
 class TextCache<R> {
   private readonly short = new Map<string, R>();
@@ -152,6 +158,18 @@ class TextCache<R> {
     const value = make(text);
     this.long.set(text.length, { text, value });
     return value;
+  }
+}
+
+/**
+ * @internal Whether a string is whitespace only (an empty cell), worked out once per distinct text
+ * longer than SHORT_TEXT, for the required-field check of a mapping pass (JSE-61).
+ */
+export class BlankTexts {
+  private readonly cache = new TextCache<boolean>();
+
+  is(v: string): boolean {
+    return v.length <= SHORT_TEXT ? v.trim() === "" : this.cache.get(v, (t) => t.trim() === "");
   }
 }
 

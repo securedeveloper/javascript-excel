@@ -465,7 +465,7 @@ export async function importDataset(input: string | BinaryInput, options: Import
   // 6. Mapping.
   let result: { columns: ImportedColumn[]; data: Array<Record<string, unknown>>; rowNumbers: number[] };
   if (mapped) {
-    const { sources: _sources, issues: _none, ...m } = applyMappingDetailed({ columns: typedColumns, data: coerced.data, rowNumbers }, mapped.mapping, o.schema!, report);
+    const { sources: _sources, issues: _none, ...m } = applyMappingDetailed({ columns: typedColumns, data: coerced.data, rowNumbers }, mapped.mapping, o.schema!, report, { signal: o.signal });
     result = m;
     meta.mapping = mapped.mapping;
     meta.unmappedColumns = mapped.unmapped;
