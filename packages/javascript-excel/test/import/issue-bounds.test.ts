@@ -92,15 +92,14 @@ describe("maxIssues bounds the list (JSE-58)", () => {
     const r = await importDataset(bad(50), { types: { n: "number" }, maxIssues: 10 });
     expect(r.issues).toHaveLength(10);
     expect(r.issues.map((i) => i.row)).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
-    expect(r.meta.droppedIssues).toMatchObject({ total: 40, byCode: { TYPE: 40 } });
-    expect(r.meta.droppedIssues!.errorRows).toEqual(Array.from({ length: 40 }, (_, i) => i + 12));
+    expect(r.meta.droppedIssues).toEqual({ total: 40, byCode: { TYPE: 40 }, errorRows: Array.from({ length: 40 }, (_, i) => i + 12) });
   });
 
   it("past the cap, the first issue of a code not listed yet is still kept, so every kind of issue shows", async () => {
     const csv = "a,b\n1,x\n2,y\n3,z";
     const r = await importDataset(csv, { schema: { fields: { a: {}, b: { type: "number" }, c: { required: true } } }, maxIssues: 1 });
     expect(r.issues.map((i) => i.code)).toEqual(["TYPE", "MAPPING_MISSING"]);
-    expect(r.meta.droppedIssues).toMatchObject({ total: 2, byCode: { TYPE: 2 } });
+    expect(r.meta.droppedIssues).toEqual({ total: 2, byCode: { TYPE: 2 }, errorRows: [3, 4] });
     expect(r.issues.some((i) => i.severity === "error")).toBe(true);
   });
 
@@ -113,7 +112,7 @@ describe("maxIssues bounds the list (JSE-58)", () => {
     });
     expect(r.issues.map((i) => i.code)).toEqual(["TYPE", "TYPE", "TYPE", "TYPE", "TYPE"]);
     expect(r.issues.every((i) => i.field === "qty" && i.column === "qty")).toBe(true);
-    expect(r.meta.droppedIssues).toMatchObject({ total: 15, byCode: { TYPE: 15 } });
+    expect(r.meta.droppedIssues).toEqual({ total: 15, byCode: { TYPE: 15 }, errorRows: Array.from({ length: 15 }, (_, i) => i + 7) });
   });
 
   it("must be an integer of at least 1", async () => {
@@ -141,6 +140,7 @@ describe("review fixes", () => {
     const r = await importDataset(csv, { types: { n: "number" } });
     expect(r.issues).toHaveLength(100_000);
     expect(r.meta.droppedIssues).toMatchObject({ total: 400_000, byCode: { TYPE: 400_000 } });
+    expect(r.meta.droppedIssues!.errorRows).toHaveLength(400_000);
   });
 
   it("maxIssues: Infinity means no cap", async () => {
