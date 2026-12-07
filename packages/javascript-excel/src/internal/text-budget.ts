@@ -2,8 +2,8 @@
  * ReadLimits.maxTotalTextLength (JSE-63): one budget per call for text taken
  * again. A string's first use is free (distinct file text is bounded by the
  * byte limits); each further use is charged its length: a shared-string
- * reference after the first (internal/read/sheet.ts), a deduplicated dataset
- * key and, per data row after the first, a key's length past 256 characters
+ * reference after the first (internal/read/sheet.ts), a title joined from a
+ * multi-row header, a deduplicated dataset key and, per data row after the first, a key's length past 256 characters
  * (dataset.ts), a hyperlink target per link after the
  * first (sheet.ts), and each repeated string value the worker client posts
  * (worker.ts, chargeCopies below). Internal.
@@ -53,11 +53,16 @@ export function textLength(v: string | RichText): number {
  * value shared by many references is hashed once, and hashing a distinct
  * value costs what the value's memory already cost. The signal is consulted
  * every 4,096 objects. With the budget turned off (`Infinity`) nothing is walked.
+ * The values are compared by value, not by reference: equal strings that are
+ * separate objects (CSV fields, inline strings, the model's type names) are
+ * charged like one shared string, a little more than structured clone copies.
+ * V8 caps a Set at 2^24 entries, fewer than a result within the limits can
+ * hold, so the seen values are kept in a ChunkedSet.
  */
-export function chargeCopies(root: unknown, budget: TextBudget, checkAbort?: () => void): void {
+export function chargeCopies(root: unknown, budget: TextBudget, checkAbort?: () => void, chunk: number = SET_CHUNK): void {
   if (budget.max === Number.POSITIVE_INFINITY) return; // turned off: nothing to charge
-  const strings = new Set<string>();
-  const objects = new Set<object>();
+  const strings = new ChunkedSet<string>(chunk);
+  const objects = new ChunkedSet<object>(chunk);
   const stack: unknown[] = [root];
   let walked = 0;
   while (stack.length > 0) {
@@ -82,5 +87,37 @@ export function chargeCopies(root: unknown, budget: TextBudget, checkAbort?: () 
       const o = v as Record<string, unknown>;
       for (const k of Object.keys(o)) stack.push(o[k]);
     }
+  }
+}
+
+/** Entries per Set of a ChunkedSet: half V8's 2^24 cap. */
+const SET_CHUNK = 1 << 23;
+
+/**
+ * A set of any size: entries go into Sets of at most `chunk` entries each, so
+ * V8's cap on one Set (2^24 entries) is never reached. `has` looks in every
+ * Set; a result within the default limits needs a handful.
+ */
+export class ChunkedSet<T> {
+  private readonly sets: Array<Set<T>> = [new Set()];
+
+  constructor(private readonly chunk: number = SET_CHUNK) {}
+
+  has(v: T): boolean {
+    for (let i = 0; i < this.sets.length; i++) if (this.sets[i]!.has(v)) return true;
+    return false;
+  }
+
+  /** Adds `v`, which the caller has checked is not in the set. */
+  add(v: T): void {
+    let last = this.sets[this.sets.length - 1]!;
+    if (last.size >= this.chunk) this.sets.push((last = new Set()));
+    last.add(v);
+  }
+
+  get size(): number {
+    let n = 0;
+    for (const s of this.sets) n += s.size;
+    return n;
   }
 }

@@ -8,7 +8,7 @@ import { LimitError } from "../../src/errors";
 import { importDataset } from "../../src/import";
 import { DEFAULT_READ_LIMITS, read } from "../../src/read";
 import { toDatasetDetailed } from "../../src/dataset";
-import { TextBudget } from "../../src/internal/text-budget";
+import { chargeCopies, ChunkedSet, TextBudget } from "../../src/internal/text-budget";
 import { build } from "./build";
 
 const MI = 1_048_576;
@@ -252,5 +252,72 @@ describe("maxTotalTextLength: the charge model is exact", () => {
     await exactCharge((max) => read(bytes, { limits: { maxTotalTextLength: max } }), expected);
     // Distinct titles of ordinary length: the keys add nothing.
     await exactCharge((max) => importDataset(bytes, { header: 0, limits: { maxTotalTextLength: max } }), expected);
+  });
+
+  it("multi-row titles: a joined title is a new string, charged its full length as each column's title is built", async () => {
+    // CSV: "Q1" filled from the left over Jan, Feb, Mar gives "Q1 / Jan", … (8 characters each).
+    const csv = "Q1,,\nJan,Feb,Mar\n1,2,3\n4,5,6\n";
+    await exactCharge((max) => importDataset(csv, { header: { row: 0, rows: 2 }, limits: { maxTotalTextLength: max } }), 3 * 8);
+    // xlsx: "Group" merged over A1:C1 above a, b, c; column D has only its own text (one part, not charged).
+    const xml =
+      '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Group</t></is></c></row>' +
+      '<row r="2"><c r="A2" t="inlineStr"><is><t>a</t></is></c><c r="B2" t="inlineStr"><is><t>b</t></is></c><c r="C2" t="inlineStr"><is><t>c</t></is></c><c r="D2" t="inlineStr"><is><t>d</t></is></c></row>' +
+      '<row r="3"><c r="A3"><v>1</v></c><c r="D3"><v>2</v></c></row></sheetData><mergeCells count="1"><mergeCell ref="A1:C1"/></mergeCells>';
+    const bytes = await build({ sheets: [xml] });
+    await exactCharge((max) => importDataset(bytes, { header: { row: 0, rows: 2 }, limits: { maxTotalTextLength: max } }), 3 * "Group / a".length);
+  });
+
+  it("multi-row titles: a 1 Mi title merged over 1,000 columns is refused while the titles are built (review probe)", { timeout: 60_000 }, async () => {
+    const n = 1000;
+    const big = "S".repeat(MI - 10);
+    const r2: string[] = [];
+    const r3: string[] = [];
+    for (let c = 0; c < n; c++) {
+      r2.push(`<c r="${colName(c)}2" t="inlineStr"><is><t>c${c}</t></is></c>`);
+      r3.push(`<c r="${colName(c)}3"><v>${c}</v></c>`);
+    }
+    const xml = `<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>${big}</t></is></c></row><row r="2">${r2.join("")}</row><row r="3">${r3.join("")}</row></sheetData><mergeCells count="1"><mergeCell ref="A1:${colName(n - 1)}1"/></mergeCells>`;
+    const bytes = await build({ sheets: [xml] });
+    const t0 = performance.now();
+    // 2.6.0 and the first cut of this budget: accepted, 1,048,572,890 key characters, 59 s, +1 GB.
+    const err = await rejection(importDataset(bytes, { header: { row: 0, rows: 2 } }));
+    expect(err).toMatchObject(limit);
+    // Refused at the 257th title: the value is at most one title past the budget.
+    expect((err as LimitError).details!["value"]).toBeLessThan(256 * MI + MI);
+    expect(performance.now() - t0).toBeLessThan(10_000);
+  });
+});
+
+describe("chargeCopies (the worker's walk)", () => {
+  it("charges each repeated value once per extra reference, across Set chunks", () => {
+    const shared = { richText: [{ text: "r".repeat(10) }] };
+    const root = Array.from({ length: 50 }, (_, i) => ({ type: "string", value: `v${i % 5}`, rich: shared, own: {} }));
+    const byChunk = (chunk: number): number => {
+      const b = new TextBudget(Number.MAX_SAFE_INTEGER);
+      chargeCopies(root, b, undefined, chunk);
+      return b.used;
+    };
+    // "string" 49 times more (6 each), v0..v4 45 times more (2 each); the shared object is walked once.
+    const expected = 49 * 6 + 45 * 2;
+    expect(byChunk(1 << 23)).toBe(expected);
+    expect(byChunk(7)).toBe(expected);
+    expect(byChunk(1)).toBe(expected);
+  });
+
+  it("walks more than 2^24 objects (V8's cap on one Set) without a RangeError", { timeout: 300_000 }, () => {
+    const n = (1 << 24) + 1000;
+    const root = new Array<object>(n);
+    for (let i = 0; i < n; i++) root[i] = {};
+    const b = new TextBudget(256 * MI);
+    expect(() => chargeCopies(root, b)).not.toThrow();
+    expect(b.used).toBe(0);
+  });
+
+  it("ChunkedSet holds more than one chunk", () => {
+    const set = new ChunkedSet<number>(3);
+    for (let i = 0; i < 10; i++) set.add(i);
+    expect(set.size).toBe(10);
+    for (let i = 0; i < 10; i++) expect(set.has(i)).toBe(true);
+    expect(set.has(10)).toBe(false);
   });
 });

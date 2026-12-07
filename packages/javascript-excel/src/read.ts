@@ -215,6 +215,7 @@ export interface ReadLimits {
    * it is used: a shared string taken by a cell after the first cell that took
    * it (rich text: its runs together), a hyperlink target taken by a link after
    * the first link through the same relationship, in `importDataset` each
+   * title joined from a header of several rows, each
    * deduplicated key built from a title (`Title_2`, `Title_3`, …, the title's
    * own first use is free) and, per data row after the first, the part of
    * each key past 256 characters, and in the worker client

@@ -675,7 +675,7 @@ export interface DatasetBudget {
   maxCells: number;
   /**
    * maxTotalTextLength (JSE-63). Row objects share the key strings, so keys do not multiply memory
-   * per row; what does: a deduplicated key (`Title_2`, `Title_3`, …) is a new string built from the
+   * per row; what does: a title joined from a multi-row header (multiRowTitles) and a deduplicated key (`Title_2`, `Title_3`, …) is a new string built from the
    * title, charged its full length before it is built (a title's own first use is free), and every
    * data row after the first does work on each key, charged only for the part of a key past
    * LONG_KEY (256) characters, so ordinary titles cost nothing per row.
@@ -742,7 +742,7 @@ export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDataset
   if (typeof join !== "string") throw new TypeError("join must be a string");
   const asCell = options.values === "cell";
 
-  const titleOf = headerRow === false ? undefined : headerRows === 1 ? (c: number) => cellText(s.rows[headerRow]?.[c]).trim() : multiRowTitles(s, headerRow, headerRows, join, rng.start.col);
+  const titleOf = headerRow === false ? undefined : headerRows === 1 ? (c: number) => cellText(s.rows[headerRow]?.[c]).trim() : multiRowTitles(s, headerRow, headerRows, join, rng.start.col, budget?.text);
   const columns: DetailedDataset["columns"] = [];
   const used = new Map<string, number>();
   const text = budget?.text;
@@ -807,7 +807,7 @@ export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDataset
  * stops at the table's first column and at a merged cell, whose extent the
  * merge already gives.
  */
-function multiRowTitles(s: Sheet<CellInput>, top: number, count: number, join: string, firstCol: number): (c: number) => string {
+function multiRowTitles(s: Sheet<CellInput>, top: number, count: number, join: string, firstCol: number, text?: TextBudget): (c: number) => string {
   const bottom = top + count - 1;
   const merges = new MergeIndex(
     (s.merges ?? []).map((m) => decodeRange(m)).filter((m) => m.start.row <= bottom && m.end.row >= top),
@@ -830,6 +830,7 @@ function multiRowTitles(s: Sheet<CellInput>, top: number, count: number, join: s
     }
     return row[c - firstCol]!;
   };
+  const budgetText = text;
   return (c) => {
     const parts: string[] = [];
     let last: unknown;
@@ -845,6 +846,15 @@ function multiRowTitles(s: Sheet<CellInput>, top: number, count: number, join: s
         if (subColumn) text = filledFromLeft(r, c);
       }
       if (text !== "") parts.push(text);
+    }
+    if (parts.length < 2) return parts[0] ?? "";
+    // maxTotalTextLength (JSE-63): a joined title is a new string, in every column it is built for
+    // (a group title merged over many columns is copied into each), so it is charged its full
+    // length before it is built; a title that is one cell's own text is that cell's string.
+    if (budgetText) {
+      let n = join.length * (parts.length - 1);
+      for (const p of parts) n += p.length;
+      budgetText.charge(n);
     }
     return parts.join(join);
   };
