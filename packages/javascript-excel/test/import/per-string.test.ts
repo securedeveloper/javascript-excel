@@ -131,6 +131,16 @@ describe("work once per distinct text (JSE-61)", () => {
     expect(b!.getUTCFullYear()).toBe(2024);
   });
 
+  it("a Date that also carries rich text is a date to a date column, as in 2.6.0", () => {
+    const v = Object.assign(new Date(Date.UTC(2024, 0, 1)), { richText: [{ text: "2023-05-05" }] });
+    const ds: DatasetLike = { columns: [{ key: "a", title: "a" }], data: [{ a: v }, { a: v }] };
+    for (const type of ["date", "datetime", "day", "string", "number", "mixed"] as const) {
+      expect(coerceColumns(ds, { a: type }, { dateZone: "utc" }), type).toStrictEqual(oracle.coerceColumns(ds, { a: type }, { dateZone: "utc" }));
+    }
+    expect(coerceColumns(ds, { a: "date" }).data[0]!.a).toBe(v);
+    expect(inferColumnTypes(ds)).toStrictEqual(oracle.inferColumnTypes(ds));
+  });
+
   it("whitespace-only rich text is text, plain whitespace is empty, as in 2.6.0", () => {
     const ds: DatasetLike = { columns: [{ key: "a", title: "a" }], data: [{ a: "  " }, { a: { richText: [{ text: "  " }] } }, { a: "  " }] };
     expect(inferColumnTypes(ds)).toEqual(oracle.inferColumnTypes(ds));
@@ -176,12 +186,21 @@ describe("abort checks in inference and conversion (JSE-61)", () => {
 
   it("importDataset passes its signal to both passes", async () => {
     const csv = `a,b\n${Array.from({ length: rows }, (_, i) => `${i},x`).join("\n")}`;
-    // Inference visits 2 * rows cells, then conversion; flip once in each.
-    for (const at of [rows, 2 * rows + rows / 2]) {
+    // Where inference ends and the import ends, counted: inference also visits distinct texts, so
+    // its count is measured on the same values, not assumed. Conversion is the last pass here.
+    resetCounters();
+    inferDetailed({ columns: ds.columns, data: Array.from({ length: rows }, (_, i) => ({ a: String(i), b: "x" })) }, { locale: {}, dateZone: "local", convertText: true });
+    const inference = __importCounters.cells;
+    resetCounters();
+    await importDataset(csv);
+    const total = __importCounters.cells;
+    expect(total - inference).toBeGreaterThan(4 * 4_096 + 5_000);
+    // Once in inference, once in conversion (more than 4,096 cells before its end).
+    for (const at of [inference - 5_000, inference + 5_000]) {
       resetCounters();
       const s = abortAtCell(at);
       await expect(importDataset(csv, { signal: s.signal })).rejects.toMatchObject({ name: "AbortError" });
-      expect(__importCounters.cells - s.flippedAt()!).toBeLessThanOrEqual(4_096);
+      expect(__importCounters.cells - s.flippedAt()).toBeLessThanOrEqual(4_096);
     }
   });
 
@@ -264,6 +283,14 @@ const LONG = [
   " ".repeat(17_000),
 ];
 
+/** Rich-text objects shared by many cells, as a shared string is: long and short, blank and not. */
+const SHARED_RICH = [
+  { richText: [{ text: " ".repeat(100) }, { text: "12" }] },
+  { richText: [{ text: LONG[0]! }] },
+  { richText: [{ text: "TRUE" }] },
+  { richText: [{ text: " ".repeat(17_000) }] },
+];
+
 function value(r: () => number, kind: number): unknown {
   const x = r();
   if (kind === 0) {
@@ -272,7 +299,10 @@ function value(r: () => number, kind: number): unknown {
   }
   if (x < 0.35) return TEXTS[Math.floor(r() * TEXTS.length)];
   if (x < 0.42) return LONG[Math.floor(r() * LONG.length)];
-  if (x < 0.5) return { richText: [{ text: TEXTS[Math.floor(r() * TEXTS.length)]! }, { text: r() < 0.5 ? "" : " " }] };
+  if (x < 0.46) return { richText: [{ text: TEXTS[Math.floor(r() * TEXTS.length)]! }, { text: r() < 0.5 ? "" : " " }] };
+  // Long rich text, its text equal to a long plain text of the pool (one cache entry for both).
+  if (x < 0.48) return { richText: [{ text: LONG[Math.floor(r() * LONG.length)]! }] };
+  if (x < 0.5) return SHARED_RICH[Math.floor(r() * SHARED_RICH.length)];
   if (x < 0.58) return Math.round(r() * 2000 - 1000) / 4;
   if (x < 0.63) return r() < 0.5;
   if (x < 0.7) return new Date(Date.UTC(1899 + Math.floor(r() * 200), Math.floor(r() * 12), 1 + Math.floor(r() * 28), r() < 0.5 ? 0 : 13));

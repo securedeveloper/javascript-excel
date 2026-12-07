@@ -127,16 +127,19 @@ export function applyMappingDetailed(
   options: { signal?: AbortSignalLike | undefined } = {},
 ): MappedDataset & { sources: Map<string, string> } {
   const { columns, plan, issues: fieldIssues, sources, byKey, fields } = mappingPlan(dataset.columns, mapping, schema);
-  const rowNumbers = dataset.data.map((_, i) => dataset.rowNumbers?.[i] ?? i + 2);
+  // The signal is consulted every 4,096 cells, and a long text is checked for blankness once, not in
+  // every row that holds it (JSE-61).
+  const pass = new Pass(options.signal);
+  const blank = new BlankTexts();
+  const rowNumbers = dataset.data.map((_, i) => {
+    pass.step();
+    return dataset.rowNumbers?.[i] ?? i + 2;
+  });
   const issues: ImportIssue[] = [];
   const report = onIssue ?? ((issue: ImportIssue): void => void issues.push(issue));
   for (const issue of fieldIssues) report(issue, -1);
   // Only mapped required fields are checked per row; an unmapped one already has MAPPING_MISSING.
   const required = fields.filter(([name, spec]) => spec.required && plan.some((p) => p.out === name && p.from !== null)).map(([name]) => name);
-  // The signal is consulted every 4,096 cells, and a long text is checked for blankness once, not in
-  // every row that holds it (JSE-61).
-  const pass = new Pass(options.signal);
-  const blank = new BlankTexts();
   const data = dataset.data.map((row, i) => {
     const out = Object.create(null) as Record<string, unknown>;
     for (const { out: k, from } of plan) {

@@ -84,6 +84,8 @@ export function throwIfAborted(signal: AbortSignalLike | undefined): void {
 /**
  * @internal One inference, conversion or mapping pass: its signal, consulted once per ABORT_EVERY + 1
  * (4,096) cells as the reader does (JSE-52), and the joined text of each rich-text object it met.
+ * The joined texts are kept for the whole pass, across all its columns: one string per distinct
+ * rich-text object the pass visits, dropped with the pass.
  */
 export class Pass {
   private n = 0;
@@ -385,7 +387,8 @@ function convert(v: unknown, col: InferredColumn, locale: ImportLocale, zone: "l
   // Error cells kept with errorCells: 'keep' pass through whatever the column's type.
   if (col.type !== "string" && typeof v === "object" && v !== null && !(v instanceof Date) && "error" in v) return { ok: true, value: v };
   const t = textOf(v);
-  if (t !== undefined && isTextType(col.type)) return convertText(t, col, locale, zone);
+  // A Date is a date to a date column even if it also carries text, as in 2.6.0.
+  if (t !== undefined && isTextType(col.type) && !(v instanceof Date && isDateType(col.type))) return convertText(t, col, locale, zone);
   switch (col.type) {
     case "string":
       if (v instanceof Date) return { ok: true, value: isoDate(v, zone) };
@@ -407,6 +410,10 @@ function convert(v: unknown, col: InferredColumn, locale: ImportLocale, zone: "l
     default:
       return { ok: true, value: v };
   }
+}
+
+function isDateType(type: ColumnType): boolean {
+  return type === "date" || type === "datetime" || type === "day";
 }
 
 /** The types text converts to; any other type keeps the value as it is. */
