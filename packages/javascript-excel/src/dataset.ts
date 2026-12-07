@@ -12,6 +12,7 @@ import { cellText } from "./cells";
 import { dateToSerial } from "./dates";
 import { LimitError, ValidationError } from "./errors";
 import { isoDate, parseIsoDate } from "./internal/iso-date";
+import { MergeIndex } from "./internal/merge-index";
 import { AUTO_WIDTH, textWidth } from "./internal/write/sheet-features";
 import type { Cell, CellInput, CellValue, ColumnProps, ColumnWidth, NumFmt, RichText, Sheet, Style } from "./model";
 import { validateSheetName } from "./sheet-names";
@@ -787,8 +788,12 @@ export function toDatasetDetailed(sheet: Sheet<Cell> | Sheet, options: ToDataset
  */
 function multiRowTitles(s: Sheet<CellInput>, top: number, count: number, join: string, firstCol: number): (c: number) => string {
   const bottom = top + count - 1;
-  const merges = (s.merges ?? []).map((m) => decodeRange(m)).filter((m) => m.start.row <= bottom && m.end.row >= top);
-  const mergeAt = (r: number, c: number) => merges.find((x) => r >= x.start.row && r <= x.end.row && c >= x.start.col && c <= x.end.col);
+  const merges = new MergeIndex(
+    (s.merges ?? []).map((m) => decodeRange(m)).filter((m) => m.start.row <= bottom && m.end.row >= top),
+    top,
+    bottom,
+  );
+  const mergeAt = (r: number, c: number) => merges.covering(r, c);
   const textAt = (r: number, c: number) => cellText(s.rows[r]?.[c]).trim();
   const filledFromLeft = (r: number, c: number): string => {
     for (let k = c - 1; k >= firstCol; k--) {
