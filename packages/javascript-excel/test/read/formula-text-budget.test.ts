@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { LimitError } from "../../src/errors";
 import { importDataset } from "../../src/import";
 import { shiftWork } from "../../src/internal/read/formula";
-import { DEFAULT_READ_LIMITS, inspect, read } from "../../src/read";
+import { inspect, read } from "../../src/read";
 import { build } from "./build";
 
 const MI = 1_048_576;
@@ -102,6 +102,16 @@ describe("maxTotalTextLength: shared formula text (JSE-91)", () => {
     expect(r.warnings.filter((w) => w.code === "SHARED_FORMULA_UNRESOLVED")).toHaveLength(3);
   });
 
+  it("a sharing cell written twice is charged for both, and one at the master's own position is charged too", async () => {
+    const sheet = `<sheetData>
+      <row r="1"><c r="A1"><f t="shared" ref="A1:A2" si="0">B1+C1</f><v>1</v></c><c r="A1"><f t="shared" si="0"/><v>1</v></c></row>
+      <row r="2"><c r="A2"><f t="shared" si="0"/><v>1</v></c><c r="A2"><f t="shared" si="0"/><v>1</v></c></row>
+    </sheetData>`;
+    const bytes = await build({ sheets: [sheet] });
+    expect(formulas(await read(bytes))).toEqual(["B1+C1", "B2+C2"]);
+    await exactCharge(bytes, 3 * 5);
+  });
+
   it("is one budget with the shared strings taken again", async () => {
     // Shared string 0 (10 characters) in B1…B4: 3 repeats = 30. Formula copies A2…A4: 3 x 5 = 15.
     const rows: string[] = [];
@@ -136,8 +146,8 @@ describe("maxTotalTextLength: the measured files are refused at the defaults (JS
     expect(err).toBeInstanceOf(LimitError);
     expect(err).toMatchObject(limit);
     const value = (err as LimitError).details!.value as number;
-    // At most one cell's text past the budget, and no copy is built after the refusal.
-    expect(value).toBeLessThanOrEqual(256 * MI + DEFAULT_READ_LIMITS.maxCellTextLength);
+    // At most one cell's text past the budget (a copy here has under 20,000 characters), and no copy is built after the refusal.
+    expect(value).toBeLessThanOrEqual(256 * MI + 20_000);
     expect(shiftWork.shiftedChars).toBeLessThanOrEqual(value);
     await expect(importDataset(bytes, { header: false })).resolves.toMatchObject({ data: { length: 40_001 } });
     await expect(inspect(bytes)).resolves.toBeDefined();
@@ -149,7 +159,7 @@ describe("maxTotalTextLength: the measured files are refused at the defaults (JS
     const bytes = await column(longFormula(8189, "$C$1"), 40_000);
     const err = await rejection(read(bytes));
     expect(err).toMatchObject(limit);
-    expect((err as LimitError).details!.value as number).toBeLessThanOrEqual(256 * MI + DEFAULT_READ_LIMITS.maxCellTextLength);
+    expect((err as LimitError).details!.value as number).toBeLessThanOrEqual(256 * MI + 8188);
     await expect(importDataset(bytes, { header: false })).resolves.toMatchObject({ data: { length: 40_001 } });
   });
 

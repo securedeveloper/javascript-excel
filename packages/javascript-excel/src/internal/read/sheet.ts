@@ -900,8 +900,8 @@ export class SheetParser implements XmlHandler {
       }
       if (masterText) return { text: master.formula };
       // JSE-91: the master's own text was free; each further cell that takes text from it is charged
-      // what it gets against maxTotalTextLength. Here the master's string itself: one string in the
-      // workbook, but one copy per cell in a worker message or a JSON export.
+      // what it gets against maxTotalTextLength. Here a sharing cell at the master's own position,
+      // which gets the master's string itself.
       if (!compiled) {
         this.ctx.totalText.charge(master.formula.length);
         return { text: master.formula };
@@ -914,8 +914,10 @@ export class SheetParser implements XmlHandler {
         this.unresolved(p, `: shifted, it would have ${text} characters, more than maxCellTextLength (${max})`);
         return undefined;
       }
-      // A shifted copy is a new string per cell (JSE-91): charged its own length, so the copies of one
-      // read stay within the budget plus this one cell's text.
+      // The cell's text (JSE-91): a new string per cell when a reference moved, the master's own
+      // string when it has no relative reference (one string in the workbook, but one copy per cell
+      // in a worker message or a JSON export). Charged its length either way, so the formula text
+      // of one read stays within the budget plus this one cell's text.
       this.ctx.totalText.charge(text.length);
       return { text };
     }
@@ -1043,7 +1045,7 @@ export class SheetParser implements XmlHandler {
   }
 
   /**
-   * inspect's own budget, the one documented exception to "the same error as
+   * inspect's own budget, a documented exception to "the same error as
    * read" (docs/api.md §5.2.1): live masters and reference records, with the
    * items the read built besides cells, may not pass maxItems.
    */
