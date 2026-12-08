@@ -65,6 +65,25 @@ describe("worker client: maxTotalTextLength (JSE-63)", () => {
     expect(posted.some((m) => "result" in m)).toBe(false);
   });
 
+  it("shared formula text is charged by the worker-side read, shifted or by reference, and no result is posted (JSE-91)", { timeout: 120_000 }, async () => {
+    // 2.7.0: 50,000 cells sharing one 8,000-character formula without relative references were one
+    // string in the worker and a 402 MB message; with relative references every cell had its own copy.
+    for (const term of ["$C$1", "C1"]) {
+      const f = `B1${`+${term}`.repeat(Math.floor(8187 / (term.length + 1)))}`;
+      const rows: string[] = [`<row r="1"><c r="A1"><f t="shared" ref="A1:A40001" si="0">${f}</f><v>1</v></c></row>`];
+      for (let r = 2; r <= 40_001; r++) rows.push(`<row r="${r}"><c r="A${r}"><f t="shared" si="0"/><v>1</v></c></row>`);
+      const bytes = await build({ sheets: [`<sheetData>${rows.join("")}</sheetData>`] });
+      const { client, posted } = pair();
+      const err = await rejection(client.read(bytes));
+      expect(err).toBeInstanceOf(LimitError);
+      expect(err).toMatchObject({ code: "LIMIT_EXCEEDED", details: { limit: "maxTotalTextLength", max: 256 * MI } });
+      expect(posted.some((m) => "result" in m)).toBe(false);
+      // With formulas off no formula text is built, and the same file is read.
+      const { client: second } = pair();
+      expect((await second.read(bytes, { formulas: false })).workbook.sheets[0]!.rows).toHaveLength(40_001);
+    }
+  });
+
   it("read: nothing is charged beyond the read, so the worker returns what the main thread returns", { timeout: 60_000 }, async () => {
     // 150 cells sharing 1 Mi: the read charges 149 Mi.
     const bytes = await sharedColumn(150, "S".repeat(MI));
