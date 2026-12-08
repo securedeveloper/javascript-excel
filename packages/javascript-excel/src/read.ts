@@ -221,9 +221,13 @@ export interface ReadLimits {
    * (`javascript-excel/worker`) the keys structured clone writes once per row
    * object of an `importDataset` result, (rows - 1) x their length past 256
    * characters, charged before posting against the same budget as the
-   * worker-side call. Inline strings and CSV fields are not charged; formula
-   * text, including a shared formula's per-cell copies, is not counted yet
-   * (use `formulas: false` for untrusted files).
+   * worker-side call. Shared formula text counts as well (since 2.7.1): the
+   * cell that defines a shared formula holds its text for free, and every other
+   * cell that shares it is charged the length of the formula text `read` gives
+   * it, a copy with shifted references or the same text again. Inline strings,
+   * CSV fields and formulas written out in their own cell are not charged, and
+   * nothing is charged for formula text that is not built (`formulas: false`,
+   * `importDataset`, `inspect`).
    * A thousand cells that share one 1 Mi string are a few kilobytes of file
    * but a gigabyte in a dataset, a JSON export or a worker message. Default
    * 268,435,456 (256 Mi, `DEFAULT_READ_LIMITS`); `Infinity` turns it off. On a

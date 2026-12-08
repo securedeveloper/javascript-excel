@@ -5,7 +5,8 @@
  * reference after the first (internal/read/sheet.ts), a title joined from a
  * multi-row header and a deduplicated dataset key, each a new string (dataset.ts),
  * a hyperlink target per link after the
- * first (sheet.ts), and in the worker client the row keys structured clone
+ * first (sheet.ts), the formula text of each cell that shares a formula beyond
+ * the cell that defines it (JSE-91, sheet.ts formula()), and in the worker client the row keys structured clone
  * writes per row object (worker.ts, chargeRowKeys below). Internal.
  */
 
@@ -24,7 +25,7 @@ export class TextBudget {
     if (this.used > this.max) {
       throw new LimitError(
         "LIMIT_EXCEEDED",
-        `The text taken more than once (shared strings used again, dataset keys, hyperlink targets used again, worker copies) passes maxTotalTextLength (${this.max}) characters.`,
+        `The text taken more than once (shared strings used again, shared formula text, dataset keys, hyperlink targets used again, worker copies) passes maxTotalTextLength (${this.max}) characters.`,
         { details: { limit: "maxTotalTextLength", value: this.used, max: this.max } },
       );
     }
@@ -51,7 +52,7 @@ const LONG_KEY = 256;
  * over the result). String values repeated by reference were charged when they were taken
  * (shared strings, hyperlink targets, built keys); a `read` result's cells carry only the model's
  * fixed short field names and a `parseCsv` result has arrays, so neither is charged here.
- * Formula text is not charged (JSE-91): a shared formula's text is copied once per cell.
+ * A shared formula's text, copied once per cell, was charged when each cell took it (JSE-91).
  */
 export function chargeRowKeys(result: { columns: ReadonlyArray<{ key: string }>; data: readonly unknown[] }, budget: TextBudget): void {
   if (budget.max === Number.POSITIVE_INFINITY || result.data.length < 2) return;

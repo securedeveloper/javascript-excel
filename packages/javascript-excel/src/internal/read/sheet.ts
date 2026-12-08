@@ -898,7 +898,14 @@ export class SheetParser implements XmlHandler {
         this.unresolved(p, "");
         return undefined;
       }
-      if (!compiled || masterText) return { text: master.formula };
+      if (masterText) return { text: master.formula };
+      // JSE-91: the master's own text was free; each further cell that takes text from it is charged
+      // what it gets against maxTotalTextLength. Here the master's string itself: one string in the
+      // workbook, but one copy per cell in a worker message or a JSON export.
+      if (!compiled) {
+        this.ctx.totalText.charge(master.formula.length);
+        return { text: master.formula };
+      }
       // Each shifted copy is cell text: one longer than maxCellTextLength is not built, and the
       // cell keeps its cached value, as for an over-long master (the read goes on, as in 2.3.0).
       const max = this.ctx.limits.maxCellTextLength;
@@ -907,6 +914,9 @@ export class SheetParser implements XmlHandler {
         this.unresolved(p, `: shifted, it would have ${text} characters, more than maxCellTextLength (${max})`);
         return undefined;
       }
+      // A shifted copy is a new string per cell (JSE-91): charged its own length, so the copies of one
+      // read stay within the budget plus this one cell's text.
+      this.ctx.totalText.charge(text.length);
       return { text };
     }
     if (p.fType === "dataTable") return undefined; // what-if data tables: the cached values are the content
