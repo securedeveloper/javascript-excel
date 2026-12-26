@@ -9,7 +9,7 @@
     "check": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "javascript-excel": "2.7.3"
+    "javascript-excel": "2.7.4"
   },
   "devDependencies": {
     "typescript": "7.0.2",
