@@ -1,13 +1,15 @@
 /**
  * Merged ranges indexed for "which merge covers this cell" in the render
- * model (JSE-96). The row range of each merge is split into aligned blocks
- * of 2^k rows (at most two per level), so a merge is stored a bounded number
- * of times whatever its height: a full-column merge is one entry. Each block
- * keeps disjoint column segments, each owned by the first merge (in input
- * order) covering it, found by binary search. A lookup visits one block per
- * level in use. Answers are the same as scanning the merges in order and
- * taking the first that contains the cell. Up to eight merges are simply
- * scanned.
+ * model (JSE-96). Rows are grouped in buckets of 64. A merge spanning at
+ * most 16 buckets is listed in each bucket it touches, as before. A taller
+ * merge is listed only in the buckets it covers in part (at most its first
+ * and last), and the run of buckets it covers fully is split into aligned
+ * blocks of 2^k buckets (at most two per level), so it is stored a bounded
+ * number of times whatever its height: a full-column merge is one entry.
+ * Each level keeps disjoint column segments per block, each owned by the
+ * first merge (in input order) covering it, in one flat array searched by
+ * binary search. Answers are the same as before: the first merge in input
+ * order that contains the cell. Up to eight merges are simply scanned.
  */
 
 /** A merge in rows r0..r1 and columns c0..c1: non-negative integers, as `decodeRange` gives. */
@@ -19,29 +21,38 @@ export interface MergeBox {
 }
 
 /**
- * @internal Work counters for tests: `placed` counts each merge stored in a
- * block and each column segment built; `visited` counts each block and each
- * binary-search step a lookup touches (and each merge for the rare lookup
- * that scans; see `at`).
+ * @internal Work counters for tests: `placed` counts each merge listed in a
+ * bucket or stored in a block and each column segment built; `visited`
+ * counts each bucket entry, level and binary-search step a lookup touches
+ * (and each merge for a lookup that scans; see `at`).
  */
 export const __mergeLookupCounters = { placed: 0, visited: 0 };
 
-/** Column segments, three numbers each: first column, last column, first merge covering them; ascending, disjoint. */
-type Block = number[];
-
+/** Rows per bucket. */
+const BUCKET = 64;
+/** A merge touching at most this many buckets is listed in each of them. */
+const LIST_SPAN = 16;
 /** Up to this many merges, a lookup scans them all. */
 const SCAN_MAX = 8;
 
+/** One level of blocks: segments of four numbers (block, first column, last column, owner), ascending by block then column. */
+interface Level {
+  k: number;
+  segs: Int32Array;
+}
+
 export class MergeLookup {
-  /** levels[k]: blocks of 2^k rows by block number (first row / 2^k); only levels in use exist. */
-  private readonly levels: Array<Map<number, Block> | undefined> = [];
-  /** Levels that hold at least one block, ascending. */
-  private readonly used: number[] = [];
+  private readonly merges: readonly MergeBox[];
+  /** Merges per bucket, ascending: those touching at most LIST_SPAN buckets, and the partly covered end buckets of taller ones. */
+  private readonly buckets = new Map<number, number[]>();
+  /** Block levels in use, ascending. */
+  private readonly levels: Level[] = [];
   /** First and last row any merge covers (none: Infinity, -1). */
   private readonly minRow: number = Number.POSITIVE_INFINITY;
   private readonly maxRow: number = -1;
 
-  constructor(private readonly merges: readonly MergeBox[]) {
+  constructor(merges: readonly MergeBox[]) {
+    this.merges = merges;
     // A few merges (the usual case) are scanned: cheaper than any index.
     if (merges.length <= SCAN_MAX) return;
     for (const m of merges) {
@@ -50,91 +61,152 @@ export class MergeLookup {
       if (m.r1 > this.maxRow) this.maxRow = m.r1;
     }
     let height = 0;
-    while (2 ** height <= this.maxRow) height++;
+    while (2 ** height <= Math.floor(this.maxRow / BUCKET)) height++;
 
-    const lists = this.levels as Array<Map<number, number[]> | undefined>;
+    const counters = __mergeLookupCounters;
+    // Per level: pairs of (block, merge index), in merge order.
+    const entries: number[][] = [];
     for (let i = 0; i < merges.length; i++) {
       const m = merges[i]!;
       if (m.r0 > m.r1 || m.c0 > m.c1) continue; // covers nothing
-      let lo = m.r0;
-      const hi = m.r1 + 1;
+      const b0 = Math.floor(m.r0 / BUCKET);
+      const b1 = Math.floor(m.r1 / BUCKET);
+      if (b1 - b0 < LIST_SPAN) {
+        for (let b = b0; b <= b1; b++) this.list(b, i);
+        continue;
+      }
+      // Partly covered end buckets are listed; the fully covered run between them goes to blocks.
+      let lo = b0;
+      let hi = b1 + 1;
+      if (m.r0 % BUCKET !== 0) this.list(lo++, i);
+      if ((m.r1 + 1) % BUCKET !== 0) this.list(--hi, i);
       while (lo < hi) {
         // The largest aligned block that starts at lo and fits in lo..hi-1.
         let k = lo === 0 ? height : Math.min(height, 31 - Math.clz32(lo & -lo));
         while (2 ** k > hi - lo) k--;
-        const level = lists[k] ?? (lists[k] = new Map());
-        const b = lo / 2 ** k;
-        const list = level.get(b);
-        if (list) list.push(i);
-        else level.set(b, [i]);
-        __mergeLookupCounters.placed++;
+        (entries[k] ??= []).push(lo / 2 ** k, i);
+        counters.placed++;
         lo += 2 ** k;
       }
     }
-    for (let k = 0; k < lists.length; k++) {
-      // The lists become the blocks in place.
-      const blocks = lists[k];
-      if (!blocks) continue;
-      for (const [b, list] of blocks) blocks.set(b, this.paint(list));
-      this.used.push(k);
+    for (let k = 0; k < entries.length; k++) {
+      const e = entries[k];
+      if (e) this.levels.push({ k, segs: this.paintLevel(e) });
     }
+  }
+
+  private list(b: number, i: number): void {
+    __mergeLookupCounters.placed++;
+    const l = this.buckets.get(b);
+    if (l) l.push(i);
+    else this.buckets.set(b, [i]);
   }
 
   /** The index of the first merge containing (r, c), or -1. */
   at(r: number, c: number): number {
-    // Cell coordinates are integers; anything else is answered by the plain scan, as before.
+    // Integer cell coordinates use the index; anything else takes the scan, which answers as before.
     if (this.merges.length <= SCAN_MAX || !Number.isInteger(r) || !Number.isInteger(c)) return this.scan(r, c);
     if (r < this.minRow || r > this.maxRow || c < 0) return -1;
-    const counters = __mergeLookupCounters;
+    const b = Math.floor(r / BUCKET);
     let best = -1;
-    for (const k of this.used) {
-      const block = this.levels[k]!.get(Math.floor(r / 2 ** k));
-      if (!block) continue;
-      counters.visited++;
-      // Last segment starting at or before c.
+    let visited = 0;
+    const list = this.buckets.get(b);
+    if (list) {
+      const ms = this.merges;
+      for (let j = 0; j < list.length; j++) {
+        const m = ms[list[j]!]!;
+        if (r >= m.r0 && r <= m.r1 && c >= m.c0 && c <= m.c1) {
+          best = list[j]!;
+          visited += j;
+          break;
+        }
+      }
+      visited += best < 0 ? list.length : 1;
+    }
+    const levels = this.levels;
+    for (let v = 0; v < levels.length; v++) {
+      const { k, segs } = levels[v]!;
+      visited++;
+      const id = Math.floor(b / 2 ** k);
+      // Last segment at or before (id, c).
       let lo = 0;
-      let hi = block.length / 3;
+      let hi = segs.length >> 2;
       while (lo < hi) {
-        counters.visited++;
+        visited++;
         const mid = (lo + hi) >> 1;
-        if (block[mid * 3]! <= c) lo = mid + 1;
+        const s = segs[mid * 4]!;
+        if (s < id || (s === id && segs[mid * 4 + 1]! <= c)) lo = mid + 1;
         else hi = mid;
       }
-      if (lo > 0 && block[lo * 3 - 2]! >= c) {
-        const o = block[lo * 3 - 1]!;
+      if (lo > 0 && segs[lo * 4 - 4] === id && segs[lo * 4 - 2]! >= c) {
+        const o = segs[lo * 4 - 1]!;
         if (best < 0 || o < best) best = o;
       }
     }
+    __mergeLookupCounters.visited += visited;
     return best;
   }
 
+  /**
+   * The first merge, in order, that a 64-row bucket list would have answered with: the
+   * bucket is `Math.floor(r / 64)` (which throws for a BigInt, as before), then containment.
+   */
   private scan(r: number, c: number): number {
+    if (Number.isInteger(r) && Number.isInteger(c)) {
+      // For integers the bucket test is implied by containment.
+      for (let i = 0; i < this.merges.length; i++) {
+        const m = this.merges[i]!;
+        if (r >= m.r0 && r <= m.r1 && c >= m.c0 && c <= m.c1) {
+          __mergeLookupCounters.visited += i + 1;
+          return i;
+        }
+      }
+      __mergeLookupCounters.visited += this.merges.length;
+      return -1;
+    }
+    const b = Math.floor(r / BUCKET);
     for (let i = 0; i < this.merges.length; i++) {
       __mergeLookupCounters.visited++;
       const m = this.merges[i]!;
-      if (r >= m.r0 && r <= m.r1 && c >= m.c0 && c <= m.c1) return i;
+      if (Math.floor(m.r0 / BUCKET) <= b && b <= Math.floor(m.r1 / BUCKET) && r >= m.r0 && r <= m.r1 && c >= m.c0 && c <= m.c1) return i;
     }
     return -1;
   }
 
-  /** Disjoint column segments of the merges in `list` (ascending indexes), each owned by the first merge covering it. */
-  private paint(list: number[]): Block {
+  /** The segments of one level from its (block, merge) pairs. */
+  private paintLevel(e: number[]): Int32Array {
     const ms = this.merges;
-    if (list.length === 1) {
-      const m = ms[list[0]!]!;
-      __mergeLookupCounters.placed++;
-      return [m.c0, m.c1, list[0]!];
+    const n = e.length >> 1;
+    const order = new Uint32Array(n);
+    for (let j = 0; j < n; j++) order[j] = j;
+    order.sort((x, y) => e[x * 2]! - e[y * 2]! || ms[e[x * 2 + 1]!]!.c0 - ms[e[y * 2 + 1]!]!.c0 || e[x * 2 + 1]! - e[y * 2 + 1]!);
+    const out: number[] = [];
+    for (let j = 0; j < n; ) {
+      const id = e[order[j]! * 2]!;
+      let end = j;
+      while (end < n && e[order[end]! * 2] === id) end++;
+      // Merges of this block, by first column.
+      let disjoint = true;
+      for (let q = j + 1; q < end && disjoint; q++) if (ms[e[order[q]! * 2 + 1]!]!.c0 <= ms[e[order[q - 1]! * 2 + 1]!]!.c1) disjoint = false;
+      if (disjoint) {
+        for (let q = j; q < end; q++) {
+          const i = e[order[q]! * 2 + 1]!;
+          out.push(id, ms[i]!.c0, ms[i]!.c1, i);
+        }
+        __mergeLookupCounters.placed += end - j;
+      } else {
+        const byStart: number[] = [];
+        for (let q = j; q < end; q++) byStart.push(e[order[q]! * 2 + 1]!);
+        this.sweep(id, byStart, out);
+      }
+      j = end;
     }
-    const byStart = list.slice().sort((a, b) => ms[a]!.c0 - ms[b]!.c0 || a - b);
-    let disjoint = true;
-    for (let j = 1; j < byStart.length && disjoint; j++) if (ms[byStart[j]!]!.c0 <= ms[byStart[j - 1]!]!.c1) disjoint = false;
-    if (disjoint) {
-      const block: Block = [];
-      for (const i of byStart) block.push(ms[i]!.c0, ms[i]!.c1, i);
-      __mergeLookupCounters.placed += byStart.length;
-      return block;
-    }
-    // Overlapping merges (not valid in a file, but readable): sweep the boundaries with a min-heap of merge indexes.
+    return Int32Array.from(out);
+  }
+
+  /** Overlapping merges (not valid in a file, but readable): the first merge per column run, by a sweep with a min-heap of merge indexes. */
+  private sweep(id: number, byStart: number[], out: number[]): void {
+    const ms = this.merges;
     const points = [...new Set(byStart.flatMap((i) => [ms[i]!.c0, ms[i]!.c1 + 1]))].sort((a, b) => a - b);
     const heap: number[] = [];
     const push = (v: number): void => {
@@ -163,7 +235,7 @@ export class MergeLookup {
         k = m;
       }
     };
-    const block: Block = [];
+    const first = out.length;
     let next = 0;
     for (let p = 0; p < points.length - 1; p++) {
       const start = points[p]!;
@@ -172,14 +244,13 @@ export class MergeLookup {
       while (heap.length && ms[heap[0]!]!.c1 < start) pop();
       if (heap.length === 0) continue;
       const o = heap[0]!;
-      const n = block.length;
-      if (n && block[n - 1] === o && block[n - 2] === start - 1) {
-        block[n - 2] = end;
+      const n = out.length;
+      if (n > first && out[n - 1] === o && out[n - 2] === start - 1) {
+        out[n - 2] = end;
       } else {
-        block.push(start, end, o);
+        out.push(id, start, end, o);
         __mergeLookupCounters.placed++;
       }
     }
-    return block;
   }
 }

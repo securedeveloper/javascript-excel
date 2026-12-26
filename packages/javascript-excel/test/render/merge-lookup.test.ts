@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { encodeCell, type CellInput, type Workbook } from "../../src/index";
-import { createRenderSheet, mergeAt, renderCell } from "../../src/render";
+import { createRenderSheet, mergeAt } from "../../src/render";
 import { __mergeLookupCounters, MergeLookup } from "../../src/internal/render/merge-lookup";
 
 const LAST_ROW = 1_048_575;
@@ -53,8 +53,38 @@ describe("merge lookup work (JSE-96)", () => {
     const s = createRenderSheet(sheetWith(merges), 0);
     expect(__mergeLookupCounters.placed).toBeLessThanOrEqual(20_000 * 4);
     reset();
-    for (let r = 0; r < 50; r++) for (let c = 0; c < 20; c++) renderCell(s, 4000 + r, c);
-    expect(__mergeLookupCounters.visited).toBeLessThanOrEqual(1000 * 30);
+    for (let r = 0; r < 50; r++) for (let c = 0; c < 20; c++) mergeAt(s, 4000 + r, c);
+    // A lookup scans at most one 64-row bucket: 32 rows of 5 merges.
+    expect(__mergeLookupCounters.visited).toBeLessThanOrEqual(1000 * 160);
+  });
+});
+
+describe("medium-height merges cost no more than 64-row buckets", () => {
+  // Unaligned merges 2..701 rows high, as a long report might hold.
+  const medium = (n: number) =>
+    Array.from({ length: n }, (_, i) => {
+      const r0 = 1 + ((517 * i) % 1_000_000);
+      return { r0, c0: i % 50, r1: r0 + 1 + (i % 700), c1: i % 50 };
+    });
+
+  it("places each merge once per bucket it touches, as before, and looks it up in one bucket", () => {
+    const ms = medium(30_000);
+    const buckets = ms.reduce((n, m) => n + Math.floor(m.r1 / 64) - Math.floor(m.r0 / 64) + 1, 0);
+    reset();
+    const look = new MergeLookup(ms);
+    expect(__mergeLookupCounters.placed).toBe(buckets);
+    reset();
+    let hits = 0;
+    for (let k = 0; k < 2000; k++) if (look.at((k * 7919) % 1_000_000, k % 60) >= 0) hits++;
+    expect(hits).toBeGreaterThan(0);
+    // Each lookup scans one bucket list (here at most a few hundred entries) and no blocks.
+    expect(__mergeLookupCounters.visited).toBeLessThanOrEqual(2000 * 400);
+  });
+
+  it("stores a tall unaligned merge in its two end buckets and at most two blocks per level", () => {
+    reset();
+    new MergeLookup(Array.from({ length: 1000 }, (_, i) => ({ r0: 2 * i + 1, c0: i, r1: LAST_ROW - 1 - 2 * i, c1: i })));
+    expect(__mergeLookupCounters.placed).toBeLessThanOrEqual(1000 * (2 + 2 * 14 + 2 * 14));
   });
 });
 
@@ -71,6 +101,38 @@ describe("MergeLookup answers as a scan of the merges in order", () => {
     for (const r of [...Array(40).keys(), 63, 64, 127, 128, 255, 256, 299, 300, 301, 302, 330, 331]) for (let c = 0; c < 45; c++) expect(look.at(r, c)).toBe(scan(ms, r, c));
     expect(look.at(LAST_ROW, 7)).toBe(3);
     expect(look.at(LAST_ROW + 1, 7)).toBe(-1);
+  });
+
+  it("throws for a BigInt row and answers other non-numbers as 2.7.3 did", () => {
+    for (const merges of [["A1:B2"], ["A1:B2", ...Array.from({ length: 10 }, (_, i) => ref(100 + i, 0, 100 + i, 3))]]) {
+      const s = createRenderSheet(sheetWith(merges), 0);
+      expect(() => mergeAt(s, 1n as unknown as number, 0)).toThrow(TypeError);
+      expect(mergeAt(s, "1" as unknown as number, "1" as unknown as number)?.anchor).toEqual({ row: 0, col: 0 });
+      expect(mergeAt(s, 0, 1n as unknown as number)?.anchor).toEqual({ row: 0, col: 0 });
+    }
+  });
+
+  it("matches the scan on random merges of every height", () => {
+    let seed = 96;
+    const rnd = (n: number): number => {
+      seed = (seed * 1103515245 + 12345) >>> 0;
+      return Math.floor(((seed >>> 8) / 2 ** 24) * n);
+    };
+    for (let t = 0; t < 60; t++) {
+      const ms = Array.from({ length: 9 + rnd(80) }, () => {
+        const r0 = [rnd(200), rnd(70000), 0, 1, 63, 64, 65][rnd(7)]!;
+        const h = [rnd(4), rnd(700), rnd(5000), LAST_ROW][rnd(4)]!;
+        const c0 = rnd(12);
+        return m(r0, c0, Math.min(LAST_ROW, r0 + h), c0 + rnd(4));
+      });
+      const look = new MergeLookup(ms);
+      for (let q = 0; q < 400; q++) {
+        const pick = ms[rnd(ms.length)]!;
+        const r = [pick.r0 - 1, pick.r0, pick.r1, pick.r1 + 1, rnd(80000)][rnd(5)]!;
+        const c = [pick.c0 - 1, pick.c0, pick.c1, pick.c1 + 1, rnd(20)][rnd(5)]!;
+        expect(look.at(r, c)).toBe(scan(ms, r, c));
+      }
+    }
   });
 
   it("handles edges, empty input and odd arguments like the scan", () => {
