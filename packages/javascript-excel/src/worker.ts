@@ -31,6 +31,7 @@ import type { ReadOptions, ReadResult } from "./read";
 import { importDatasetImpl, type ImportDatasetOptions, type ImportDatasetResult } from "./internal/import/pipeline";
 import { DEFAULT_LIMITS } from "./internal/read/limits";
 import { readImpl } from "./internal/read/reader";
+import { nextRequestId } from "./internal/request-ids";
 import { chargeRowKeys, TextBudget } from "./internal/text-budget";
 import type { AbortSignalLike } from "./signal";
 import type { ExcelWarning } from "./warnings";
@@ -249,9 +250,12 @@ interface SignalWithEvents extends AbortSignalLike {
   removeEventListener?(type: "abort", listener: () => void): void;
 }
 
-/** Wraps a worker that runs `exposeWorker()`. */
+/**
+ * Wraps a worker that runs `exposeWorker()`. Several clients may share one worker: request ids come
+ * from one counter per realm (JSE-95), so a client only ever matches its own replies and cancels only
+ * its own requests.
+ */
 export function createWorkerClient(worker: WorkerLike): WorkerClient {
-  let nextId = 1;
   const pending = new Map<number, Pending>();
 
   worker.addEventListener("message", (event) => {
@@ -293,7 +297,7 @@ export function createWorkerClient(worker: WorkerLike): WorkerClient {
       if (typeof v === "function") return Promise.reject(new TypeError(`options.${k} is a function, which cannot be sent to a worker`));
     }
     if (signal?.aborted) return Promise.reject(signal.reason ?? abortError("The operation was aborted."));
-    const id = nextId++;
+    const id = nextRequestId();
     return new Promise((resolve, reject) => {
       const onAbort = (): void => {
         if (!pending.has(id)) return;
