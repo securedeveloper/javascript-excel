@@ -59,6 +59,12 @@ const SNIFF_CHARS = 65_536;
 const LF = 10;
 const CR = 13;
 
+/**
+ * @internal Work counter for tests (JSE-81): `maxBuilt` is the most characters built for one quoted
+ * field since it was last reset. Not exported by any entry point; never read by the library itself.
+ */
+export const __csvCounters = { maxBuilt: 0 };
+
 type Newline = "\r\n" | "\n" | "\r";
 
 /** The resumable state of one parse. */
@@ -80,6 +86,17 @@ export class CsvParser {
   private line = 1;
   private expectedFields = -1;
   private readonly cap: WarningCap;
+  /**
+   * A field longer than this many characters is refused by maxFieldBytes or maxCellTextLength (a
+   * character is at least one UTF-8 byte), so a quoted field is not built past it (JSE-81).
+   */
+  private readonly fieldCap: number;
+  /** True once the quoted field being read is certain to be refused: its text is counted, not built. */
+  private counting = false;
+  /** Characters, UTF-8 bytes and the last code unit of the field so far, while counting. */
+  private countedChars = 0;
+  private countedBytes = 0;
+  private countedLast = 0;
 
   constructor(text: string, cfg: ParseConfig) {
     validateConfig(cfg);
@@ -87,6 +104,7 @@ export class CsvParser {
     this.text = text;
     this.pos = this.bom ? 1 : 0;
     this.cfg = cfg;
+    this.fieldCap = Math.min(cfg.maxFieldBytes, cfg.maxCellTextLength);
     this.cap = new WarningCap(cfg.maxWarnings);
     this.warnings = this.cap.warnings;
     this.delimiter =
@@ -231,34 +249,35 @@ export class CsvParser {
     const { text, delimCode, quoteCode } = this;
     const len = text.length;
     const startLine = this.line;
+    this.counting = false;
     let i = this.pos + 1; // after the opening quote
     let out = "";
     let chunk = i;
     for (;;) {
       if (i >= len) {
-        out += text.slice(chunk, i);
+        out = this.addPiece(out, chunk, i);
         this.pos = i;
         this.warn(
           "CSV_UNTERMINATED_QUOTE",
           `Quoted field at row ${row + 1}, line ${startLine} is not closed; it runs to the end of the input.`,
           cellRef(row, col),
         );
-        return out;
+        return this.endQuoted(out, row, col);
       }
       const c = text.charCodeAt(i);
       if (c === quoteCode) {
         if (text.charCodeAt(i + 1) === quoteCode) {
-          out += text.slice(chunk, i + 1); // keep one quote
+          out = this.addPiece(out, chunk, i + 1); // keep one quote
           i += 2;
           chunk = i;
           continue;
         }
-        out += text.slice(chunk, i);
+        out = this.addPiece(out, chunk, i);
         i++; // closing quote
         const next = i < len ? text.charCodeAt(i) : -1;
         if (next === -1 || next === delimCode || next === LF || next === CR) {
           this.pos = i;
-          return out;
+          return this.endQuoted(out, row, col);
         }
         // Text after the closing quote: keep it, like Python's csv module.
         this.warn(
@@ -266,8 +285,9 @@ export class CsvParser {
           `Text after the closing quote at row ${row + 1}, line ${this.line}; kept as part of the field.`,
           cellRef(row, col),
         );
-        this.pos = i;
-        return out + this.plainFieldNoWarn();
+        const end = this.plainEnd(i);
+        this.pos = end;
+        return this.endQuoted(this.addPiece(out, i, end), row, col);
       }
       if (c === LF) this.line++;
       else if (c === CR && text.charCodeAt(i + 1) !== LF) this.line++;
@@ -275,36 +295,72 @@ export class CsvParser {
     }
   }
 
-  private plainFieldNoWarn(): string {
+  /**
+   * Appends `text[start, end)` to the quoted field `out`. Once the field would pass `fieldCap`
+   * characters its refusal is certain, so from then on its characters and UTF-8 bytes are counted
+   * instead (JSE-81): the checks then run on the counts and give the same error as on the text.
+   */
+  private addPiece(out: string, start: number, end: number): string {
+    if (!this.counting) {
+      if (out.length + (end - start) <= this.fieldCap) return out + this.text.slice(start, end);
+      this.counting = true;
+      this.countedChars = out.length;
+      this.countedBytes = utf8Length(out);
+      this.countedLast = out.length > 0 ? out.charCodeAt(out.length - 1) : 0;
+    }
+    if (end > start) {
+      const { text } = this;
+      // A high surrogate ending the field so far and a low one starting the piece are one pair:
+      // 4 bytes, not 3 + 3.
+      if ((this.countedLast & 0xfc00) === 0xd800 && (text.charCodeAt(start) & 0xfc00) === 0xdc00) this.countedBytes -= 2;
+      this.countedChars += end - start;
+      this.countedBytes += utf8Length(text, start, end);
+      this.countedLast = text.charCodeAt(end - 1);
+    }
+    return out;
+  }
+
+  /** The end of a quoted field: its text, or, when it was counted, its refusal. */
+  private endQuoted(out: string, row: number, col: number): string {
+    if (out.length > __csvCounters.maxBuilt) __csvCounters.maxBuilt = out.length;
+    if (!this.counting) return out;
+    this.counting = false;
+    this.checkCounts(this.countedChars, this.countedBytes, row, col);
+    // Unreachable: a counted field is longer than fieldCap, so one of the checks refused it.
+    throw new Error(`Internal error: field at row ${row + 1} was counted but not refused.`);
+  }
+
+  /** Where the text after a closing quote ends: the next delimiter, newline or the end. */
+  private plainEnd(start: number): number {
     const { text, delimCode } = this;
     const len = text.length;
-    const start = this.pos;
     let i = start;
     for (; i < len; i++) {
       const c = text.charCodeAt(i);
       if (c === delimCode || c === LF || c === CR) break;
     }
-    this.pos = i;
-    return text.slice(start, i);
+    return i;
   }
 
   private checkSize(value: string, row: number, col: number): void {
+    // A UTF-16 code unit is at most 3 UTF-8 bytes, so shorter fields need no count.
+    this.checkCounts(value.length, value.length * 3 > this.cfg.maxFieldBytes ? utf8Length(value) : 0, row, col);
+  }
+
+  /** The two field limits on a field of `chars` code units and `bytes` UTF-8 bytes. */
+  private checkCounts(chars: number, bytes: number, row: number, col: number): void {
     const max = this.cfg.maxFieldBytes;
-    if (value.length * 3 > max) {
-      // A UTF-16 code unit is at most 3 UTF-8 bytes, so shorter fields need no count.
-      const bytes = utf8Length(value);
-      if (bytes > max) {
-        throw new LimitError("LIMIT_EXCEEDED", `Field at row ${row + 1} is ${bytes} bytes; maxFieldBytes is ${max}.`, {
-          details: { limit: "maxFieldBytes", value: bytes, max, ref: cellRef(row, col) },
-        });
-      }
+    if (bytes > max) {
+      throw new LimitError("LIMIT_EXCEEDED", `Field at row ${row + 1} is ${bytes} bytes; maxFieldBytes is ${max}.`, {
+        details: { limit: "maxFieldBytes", value: bytes, max, ref: cellRef(row, col) },
+      });
     }
     // Checked after maxFieldBytes, so with both defaults (1 MiB, 1 Mi) a long field is still
     // reported as maxFieldBytes, as before 2.3: it has at least as many bytes as characters.
     const maxText = this.cfg.maxCellTextLength;
-    if (value.length > maxText) {
-      throw new LimitError("LIMIT_EXCEEDED", `Field at row ${row + 1} is ${value.length} characters; maxCellTextLength is ${maxText}.`, {
-        details: { limit: "maxCellTextLength", value: value.length, max: maxText, ref: cellRef(row, col) },
+    if (chars > maxText) {
+      throw new LimitError("LIMIT_EXCEEDED", `Field at row ${row + 1} is ${chars} characters; maxCellTextLength is ${maxText}.`, {
+        details: { limit: "maxCellTextLength", value: chars, max: maxText, ref: cellRef(row, col) },
       });
     }
   }
@@ -329,14 +385,17 @@ export class CsvParser {
   }
 }
 
-/** UTF-8 length of a string without encoding it. */
-export function utf8Length(s: string): number {
+/**
+ * UTF-8 length of `s.slice(start, end)` without encoding it. A lone surrogate counts 3 bytes, as
+ * TextEncoder writes it (U+FFFD).
+ */
+export function utf8Length(s: string, start: number = 0, end: number = s.length): number {
   let n = 0;
-  for (let i = 0; i < s.length; i++) {
+  for (let i = start; i < end; i++) {
     const c = s.charCodeAt(i);
     if (c < 0x80) n += 1;
     else if (c < 0x800) n += 2;
-    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < end && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
       n += 4;
       i++;
     } else n += 3;
