@@ -3,7 +3,8 @@
  * (docs/api.md §5.8). Geometry, merges, concrete styles, border edges,
  * display text, formula text, hyperlinks, keyboard movement and copy, all
  * computed from a read workbook. Framework-free, no DOM. Per-cell work is
- * lazy: creating a RenderSheet costs O(rows + columns + merges).
+ * lazy: creating a RenderSheet costs O(rows + columns + merges × log merges),
+ * whatever the merges' size.
  *
  * @module javascript-excel/render
  */
@@ -14,6 +15,7 @@ import { decodeCell, decodeRange, MAX_COLS, MAX_ROWS } from "./address";
 import { cellText } from "./cells";
 import { resolveColor } from "./colors";
 import { dateToSerial } from "./dates";
+import { MergeLookup } from "./internal/render/merge-lookup";
 import type { BorderSide, BorderStyle, Cell, CellInput, CellType, CellValue, Color, Font, PatternType, Sheet, Style, Workbook } from "./model";
 
 // ---------------------------------------------------------------------------
@@ -164,7 +166,7 @@ interface State {
   defaultRowPx: number;
   colLefts: Float64Array;
   merges: Merge[];
-  buckets: Map<number, number[]>;
+  mergeLookup: MergeLookup;
   format: RenderFormatter | undefined;
   locale: string;
   schemes: Set<string>;
@@ -175,7 +177,6 @@ interface State {
 }
 
 const states = new WeakMap<RenderSheet, State>();
-const BUCKET = 64;
 const CELL_CACHE = 20_000;
 const key = (r: number, c: number): number => r * MAX_COLS + c;
 
@@ -254,15 +255,6 @@ export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, 
     colLefts[c + 1] = colLefts[c]! + w;
   }
 
-  const buckets = new Map<number, number[]>();
-  merges.forEach((m, i) => {
-    for (let b = Math.floor(m.r0 / BUCKET); b <= Math.floor(m.r1 / BUCKET); b++) {
-      const list = buckets.get(b);
-      if (list) list.push(i);
-      else buckets.set(b, [i]);
-    }
-  });
-
   const handle: RenderSheet = Object.freeze({ sheet, name: sh.name });
   const st: State = {
     wb: workbook,
@@ -275,7 +267,7 @@ export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, 
     defaultRowPx,
     colLefts,
     merges,
-    buckets,
+    mergeLookup: new MergeLookup(merges),
     format: options.format,
     locale: options.locale ?? "en-US",
     schemes: new Set((options.hyperlinkSchemes ?? ["http", "https", "mailto"]).map((x) => x.toLowerCase())),
@@ -418,14 +410,10 @@ export function colAt(s: RenderSheet, x: number): number {
 // ---------------------------------------------------------------------------
 // Merges
 
+/** The first merge (in the sheet's order) containing (r, c). */
 function mergeIndex(st: State, r: number, c: number): Merge | undefined {
-  const list = st.buckets.get(Math.floor(r / BUCKET));
-  if (!list) return undefined;
-  for (const i of list) {
-    const m = st.merges[i]!;
-    if (r >= m.r0 && r <= m.r1 && c >= m.c0 && c <= m.c1) return m;
-  }
-  return undefined;
+  const i = st.mergeLookup.at(r, c);
+  return i < 0 ? undefined : st.merges[i];
 }
 
 export function mergeAt(s: RenderSheet, row: number, col: number): { anchor: CellRef; range: RangeRef } | null {

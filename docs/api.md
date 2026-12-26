@@ -1692,6 +1692,7 @@ export function rangeStats(s: RenderSheet, range: RangeRef, limit?: number): { c
 | 1,000,000 | 3.6 | 0.77 | 0.22 / 0.04 | 0.05 / 0.54 | 14.3 | 15.1 |
 
 - **Memory.** The handle costs O(rows + columns): about 8 bytes per row and per column for the offset tables. Per-cell results live in a cache capped at 20,000 cells, and styles are cached per distinct style object.
+- **Merges.** The merges are indexed once, in O(merges × log merges) time and O(merges) memory whatever their height: a full-column merge is stored once (before 2.7.4, each merge was stored once per 64 rows it covered, so 4,000 full-column merges in a 25 KB file took about 1.8 s and 700 MB of heap on Node 26, Apple M2; now about 10 ms and under 1 MB retained). `mergeAt`, and every call that looks up merges per cell, costs O(log merges). Many merges still cost time in proportion to their number, bounded by `maxItems` on read (one item per merge): 16,384 full-column merges build in about 20 ms.
 - **Measurement notes.** The first-draw figure at 100,000 cells includes JIT warm-up, since that size runs first. Ctrl+Down scans linearly: about 14 ms across 100,000 rows.
 
 
