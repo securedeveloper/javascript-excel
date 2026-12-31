@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { needsPreserve, num, xmlAttr, xmlText, xstring, xstringAttr } from "../../src/internal/xml";
+import { findInvalidXmlChar, needsPreserve, num, replaceInvalidXmlChars, xmlAttr, xmlText, xstring, xstringAttr } from "../../src/internal/xml";
 
 /** Reference ST_Xstring decoder (ECMA-376 Part 1, §22.9.2.19), as Excel applies it on read. */
 const decodeXstring = (s: string): string => s.replace(/_x([0-9A-Fa-f]{4})_/g, (_, h: string) => String.fromCharCode(parseInt(h, 16)));
@@ -39,6 +39,45 @@ describe("plain XML text", () => {
   it("escapes markup and drops characters XML 1.0 cannot carry", () => {
     expect(xmlText("a<b>&c\u0001d")).toBe("a&lt;b&gt;&amp;cd");
     expect(xmlAttr('x"y\tz\u0000')).toBe("x&quot;y&#9;z");
+  });
+});
+
+describe("findInvalidXmlChar and replaceInvalidXmlChars (JSE-100)", () => {
+  it("name the first character xmlAttr would drop, as U+hhhh", () => {
+    const cases: Array<[string, string | null]> = [
+      ["ok", null],
+      ["", null],
+      ["a\tb\nc\rd\u007F\u0085\u009F\uFFFD😀", null],
+      ["a\u0001b\u0002", "U+0001"],
+      ["\u0000", "U+0000"],
+      ["x\u001F", "U+001F"],
+      ["x\uFFFE", "U+FFFE"],
+      ["x\uFFFF", "U+FFFF"],
+      ["x\uD800y", "U+D800"],
+      ["x\uDC00", "U+DC00"],
+      ["\uDC00\uD800", "U+DC00"],
+    ];
+    for (const [s, expected] of cases) {
+      expect(findInvalidXmlChar(s)).toBe(expected);
+      // null exactly when plain XML text keeps every character
+      expect(xmlText(s) === s).toBe(expected === null);
+    }
+  });
+
+  it("gives the same answer when called twice, or many times, on the same text", () => {
+    // A shared regular expression with the g flag would resume from lastIndex and miss the character.
+    for (let i = 0; i < 1000; i++) {
+      expect(findInvalidXmlChar("A\u0001")).toBe("U+0001");
+      expect(findInvalidXmlChar("A\u0001")).toBe("U+0001");
+      expect(findInvalidXmlChar("A")).toBeNull();
+    }
+  });
+
+  it("replaces exactly the characters xmlAttr drops", () => {
+    const s = "a\u0001b\uFFFEc\uD800d\uDC00\uD800e😀\t\u007F";
+    expect(replaceInvalidXmlChars(s, "_")).toBe("a_b_c_d__e😀\t\u007F");
+    expect(replaceInvalidXmlChars(s, "")).toBe(xmlText(s));
+    expect(replaceInvalidXmlChars(s, "_")).toBe("a_b_c_d__e😀\t\u007F");
   });
 });
 

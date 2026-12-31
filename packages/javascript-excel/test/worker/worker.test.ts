@@ -183,6 +183,20 @@ describe("worker client over a MessageChannel", () => {
     expect(err3).toBeInstanceOf(TypeError);
   });
 
+  it("write: a sheet or custom property name XML cannot store is refused as on the main thread (JSE-100)", async () => {
+    const { client } = pair();
+    for (const name of ["A\u0001", "A\uD800", "\uDC00", "A\uFFFF"]) {
+      const wbx: Workbook = { sheets: [{ name: "S", rows: [[1]] }, { name, rows: [[2]] }] };
+      const main = await toUint8Array(wbx).catch((e: unknown) => e);
+      const err = await client.write(wbx).catch((e: unknown) => e);
+      expect(isExcelError(err)).toBe(true);
+      expect(err).toMatchObject({ name: "ValidationError", code: "INVALID_SHEET_NAME", details: { sheet: name, index: 1, problem: "forbidden-char" } });
+      expect((err as Error).message).toBe((main as Error).message);
+    }
+    const err = await client.write({ sheets: [{ name: "S", rows: [] }], properties: { custom: [{ name: "k\uD800", value: 1 }] } }).catch((e: unknown) => e);
+    expect(err).toMatchObject({ name: "ValidationError", code: "INVALID_PROPERTY", details: { index: 0 } });
+  });
+
   it("functions in options are rejected before anything is sent", async () => {
     const { client, sent } = pair();
     await expect(client.toCsv([["x"]], { dates: (d) => d.toISOString() })).rejects.toThrow(/cannot be sent to a worker/);
