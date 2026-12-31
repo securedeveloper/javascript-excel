@@ -5,7 +5,7 @@
  * held as one string.
  */
 
-import { decodeRange, encodeCol, MAX_COLS, MAX_ROWS } from "../../address";
+import { decodeRange, encodeCell, encodeCol, MAX_COLS, MAX_ROWS, type RangeAddress } from "../../address";
 import { dateToSerial } from "../../dates";
 import { ValidationError, type ExcelErrorCode } from "../../errors";
 import type { Cell, CellInput, CellType, CellValue, ErrorCode, RichText, Sheet, Style } from "../../model";
@@ -294,12 +294,20 @@ function cellXml(
   if (formula !== undefined) {
     let f: string;
     if (cell.arrayRef !== undefined) {
+      let range: RangeAddress;
       try {
-        decodeRange(cell.arrayRef);
+        range = decodeRange(cell.arrayRef);
       } catch {
         throw cellError("INVALID_REF", `arrayRef ${JSON.stringify(cell.arrayRef)} is not an A1 range`, sheet, ref);
       }
-      f = `<f t="array" ref="${cell.arrayRef}">${xstring(formula)}</f>`;
+      // Written in normal form (upper case, no `$`, top-left first), and it must start at this cell:
+      // a range anchored elsewhere loses the cell in other applications. A two-part input stays two-part.
+      const start = encodeCell(range.start);
+      if (start !== ref) {
+        throw cellError("INVALID_REF", `arrayRef ${JSON.stringify(cell.arrayRef)} must start at its own cell; its top-left cell is ${start}`, sheet, ref);
+      }
+      const arrayRef = cell.arrayRef.includes(":") ? `${start}:${encodeCell(range.end)}` : start;
+      f = `<f t="array" ref="${arrayRef}">${xstring(formula)}</f>`;
     } else f = `<f>${xstring(formula)}</f>`;
     if (vtype === "empty") {
       ctx.formulaWithoutValue = true;

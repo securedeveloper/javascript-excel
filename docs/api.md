@@ -257,7 +257,7 @@ export interface Cell {
   value?: CellValue | null;
   /** Formula text without the leading '='. A leading '=' is accepted on write and stripped. */
   formula?: string;
-  /** Array formula (CSE) range, e.g. 'D1:D3'; set on the anchor cell only. */
+  /** Array formula (CSE) range, e.g. 'D1:D3'; set on the anchor cell only. The range starts at this cell; written in normal form. */
   arrayRef?: string;
   /**
    * Reader: always set; describes `value` (for formulas, the cached value).
@@ -317,6 +317,7 @@ Elapsed-time formats (`[h]:mm:ss`) are durations, not dates. The reader returns 
 - When any formula cell has no cached value and `calc.fullCalcOnLoad` is `'auto'` (the default), the writer sets `calcPr/@fullCalcOnLoad="1"`.
 - Functions added after Excel 2007 must carry the `_xlfn.` prefix in the file (for example `_xlfn.XLOOKUP`), or Excel shows `#NAME?`. In 2.0 the writer stores text verbatim and the reader returns it verbatim, prefix included (§12 Q11). A later 2.x minor adds opt-in auto-prefixing for post-2007 functions, plus a reader option that strips the prefixes for display.
 - **Shared formulas** (`<f t="shared">`): the reader expands them into per-cell formula text by shifting relative A1 references (§12 Q6). A master formula longer than 8,192 characters (Excel's own formula limit) is not expanded: in `read` the cells that share it keep their cached values with `SHARED_FORMULA_UNRESOLVED` (since 2.4). A shifted copy longer than `maxCellTextLength` is not built either: that cell keeps its cached value with the same warning, and the read goes on (§5.2). **Array formulas** come back as `formula` plus `arrayRef` on the anchor cell; the other cells of the range carry only cached values. Dynamic-array metadata (`metadata.xml`) is not modelled.
+- **Array formulas on write** (`arrayRef`): one A1 cell or two joined by `:`, in either case, with or without `$`, corners in any order. The range's top-left cell must be the formula's own cell, as Excel writes it; otherwise the writer throws `INVALID_REF` with `details: { sheet, ref }` (`ref` is the cell), and LibreOffice would drop such a cell. The range is written in normal form: upper case, no `$`, top-left corner first (`$b$2:a1` on `A1` is written as `A1:B2`). A one-part input stays one part and a two-part input stays two parts (`A1:A1` is written as `A1:A1`). The other cells of the range are written as given in the model. Up to 2.7.4 the writer wrote the text as given.
 - Maximum formula length is 8,192 characters (Excel limit). The writer does not enforce it.
 
 ### 3.5 Style
