@@ -3,8 +3,9 @@
  *
  * Values: numbers as `String(n)`, booleans as TRUE/FALSE, dates as ISO 8601,
  * errors as their code, rich text as plain text, empty cells as empty fields.
- * The formula-injection guard prefixes `'` to string fields starting with
- * = + - @ TAB or CR; numbers, booleans and dates are never prefixed.
+ * The formula-injection guard prefixes `'` to string fields (error text
+ * included) starting with = + - @ TAB or CR; numbers, booleans and dates are
+ * never prefixed.
  */
 
 import { isoDate } from "../iso-date";
@@ -125,7 +126,7 @@ function valueText(v: CellValue, r: number, c: number, cfg: WriteConfig): string
   }
   if (v instanceof Date || Object.prototype.toString.call(v) === "[object Date]") return dateText(v as Date, r, c, cfg);
   if (typeof v === "object" && v !== null) {
-    if ("error" in v && typeof v.error === "string") return v.error;
+    if ("error" in v && typeof v.error === "string") return guard(v.error, cfg);
     if ("richText" in v && Array.isArray(v.richText)) return guard(v.richText.map((run) => run.text).join(""), cfg);
   }
   throw new ValidationError("INVALID_CELL", `Cell ${cellRef(r, c)} holds an unsupported value.`, { details: { ref: cellRef(r, c) } });
