@@ -16,6 +16,7 @@ import { cellText } from "./cells";
 import { resolveColor } from "./colors";
 import { dateToSerial } from "./dates";
 import { MergeLookup } from "./internal/render/merge-lookup";
+import { __viewWork } from "./internal/render/view-work";
 import type { BorderSide, BorderStyle, Cell, CellInput, CellType, CellValue, Color, Font, PatternType, Sheet, Style, Workbook } from "./model";
 
 // ---------------------------------------------------------------------------
@@ -162,9 +163,17 @@ interface State {
   usedRows: number;
   usedCols: number;
   rowTops: Float64Array;
+  /** Default row height in pt, clamped; a file row height that isn't finite falls back to it. */
+  defaultRowPt: number;
   /** Default row height in px at zoom 100 %, the floor for auto-fitted rows. */
   defaultRowPx: number;
   colLefts: Float64Array;
+  /** Pixels of the default font's widest digit, for the file's column widths. */
+  mdw: number;
+  /** The default column width in characters, clamped; a file column width that isn't finite falls back to it. */
+  defaultColChars: number;
+  /** The default column width in px. */
+  defaultColPx: number;
   merges: Merge[];
   mergeLookup: MergeLookup;
   format: RenderFormatter | undefined;
@@ -174,6 +183,28 @@ interface State {
   styles: WeakMap<object, RenderStyle>;
   plain: RenderStyle;
   cells: Map<number, RenderCell | null>;
+  // View overrides (§5.8.1), each created on first use and dropped when empty. Row entries are indexed by
+  // file row, so they travel with the row under a row order.
+  /** Column width overrides in px; NaN: none. */
+  colW: Float64Array | null;
+  colWn: number;
+  /** Column hidden overrides: 0 none, 1 hidden, 2 shown. */
+  colHid: Int8Array | null;
+  colHidn: number;
+  /** Row height overrides in px by file row; NaN: none. */
+  rowH: Float64Array | null;
+  rowHn: number;
+  /** Row hidden overrides by file row: 0 none, 1 hidden, 2 shown. */
+  rowHid: Int8Array | null;
+  rowHidn: number;
+  /** Auto-fitted heights (`setRowHeights`) in px by file row; NaN: none. Not an override. */
+  fit: Float64Array | null;
+  /** Row order: the file row at view row orderStart + i, and the reverse; null when the file's order applies. */
+  order: Int32Array | null;
+  inv: Int32Array | null;
+  orderStart: number;
+  /** The last view row showing a row of the used range, under the row order. */
+  lastUsedView: number;
 }
 
 const states = new WeakMap<RenderSheet, State>();
@@ -299,24 +330,10 @@ export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, 
   const defaultRowPt = dr === undefined ? 15 : typeof dr === "number" && dr > 0 && dr <= 409 ? dr : clampDefaultRowHeightPt(dr);
   const defaultRowPx = (defaultRowPt * 96) / 72;
   const rowTops = new Float64Array(rows + 1);
-  for (let r = 0; r < rows; r++) {
-    const p = sh.rowProps?.[r];
-    const h = p?.hidden ? 0 : p?.height !== undefined ? ((typeof p.height === "number" && p.height >= 0 && p.height <= 409 ? p.height : clampRowHeightPt(p.height, defaultRowPt)) * 96) / 72 : defaultRowPx;
-    rowTops[r + 1] = rowTops[r]! + Math.max(0, h);
-  }
   const dc = sh.defaultColWidth;
   const defaultColChars = dc === undefined ? 8.43 : typeof dc === "number" && dc > 0 && dc <= 255 ? dc : clampDefaultColWidthChars(dc);
   const defaultColPx = charsToPx(defaultColChars, mdw);
   const colLefts = new Float64Array(cols + 1);
-  for (let c = 0; c < cols; c++) {
-    const p = sh.colProps?.[c];
-    let w = defaultColPx;
-    if (p?.hidden) w = 0;
-    else if (typeof p?.width === "number") w = charsToPx(p.width >= 0 && p.width <= 255 ? p.width : clampColWidthChars(p.width, defaultColChars), mdw);
-    else if (p?.width && typeof p.width === "object")
-      w = "wpx" in p.width ? clampColWidthPx(p.width.wpx, defaultColPx, mdw) : charsToPx(clampColWidthChars(p.width.wch, defaultColChars), mdw);
-    colLefts[c + 1] = colLefts[c]! + w;
-  }
 
   const handle: RenderSheet = Object.freeze({ sheet, name: sh.name });
   const st: State = {
@@ -327,8 +344,12 @@ export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, 
     usedRows,
     usedCols,
     rowTops,
+    defaultRowPt,
     defaultRowPx,
     colLefts,
+    mdw,
+    defaultColChars,
+    defaultColPx,
     merges,
     mergeLookup: new MergeLookup(merges),
     format: options.format,
@@ -338,7 +359,22 @@ export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, 
     styles: new WeakMap(),
     plain: undefined as unknown as RenderStyle,
     cells: new Map(),
+    colW: null,
+    colWn: 0,
+    colHid: null,
+    colHidn: 0,
+    rowH: null,
+    rowHn: 0,
+    rowHid: null,
+    rowHidn: 0,
+    fit: null,
+    order: null,
+    inv: null,
+    orderStart: 0,
+    lastUsedView: 0,
   };
+  for (let r = 0; r < rows; r++) rowTops[r + 1] = rowTops[r]! + fileRowPx(st, r);
+  for (let c = 0; c < cols; c++) colLefts[c + 1] = colLefts[c]! + colPx(st, c);
   st.plain = buildStyle(st, undefined);
   states.set(handle, st);
   return handle;
@@ -379,6 +415,83 @@ export function sheetSettings(s: RenderSheet): SheetSettings {
 
 const clampTo = (i: number, n: number): number => Math.max(0, Math.min(n, Math.trunc(i)));
 
+/** Excel's largest row height, 409 pt, in CSS px. */
+const MAX_ROW_PX = (409 * 96) / 72;
+/** Excel's widest column, 255 characters, in CSS px at the default digit width. */
+const MAX_COL_PX = 1790;
+
+/** The file row shown at view row `r` (an index inside the extent). */
+const fileRowOf = (st: State, r: number): number => {
+  const o = st.order;
+  if (o === null) return r;
+  const f = o[r - st.orderStart]; // undefined outside the range
+  return f === undefined ? r : f;
+};
+
+/** A file row's height in px: 0 when hidden (override, else the file), else the height override, the file's height, the auto-fitted height or the default. */
+function fileRowPx(st: State, f: number): number {
+  const p = st.sh.rowProps?.[f];
+  const hid = st.rowHid === null ? 0 : st.rowHid[f]!;
+  if (hid === 1 || (hid !== 2 && p?.hidden)) return 0;
+  if (st.rowH !== null) {
+    const o = st.rowH[f]!;
+    if (o === o) return o;
+  }
+  if (p?.height !== undefined) {
+    const h = p.height;
+    return Math.max(0, ((typeof h === "number" && h >= 0 && h <= 409 ? h : clampRowHeightPt(h, st.defaultRowPt)) * 96) / 72);
+  }
+  if (st.fit !== null) {
+    const a = st.fit[f]!;
+    if (a === a) return a;
+  }
+  return Math.max(0, st.defaultRowPx);
+}
+
+/** A column's width in px: 0 when hidden (override, else the file), else the width override or the file's width. */
+function colPx(st: State, c: number): number {
+  const p = st.sh.colProps?.[c];
+  const hid = st.colHid === null ? 0 : st.colHid[c]!;
+  if (hid === 1 || (hid !== 2 && p?.hidden)) return 0;
+  if (st.colW !== null) {
+    const o = st.colW[c]!;
+    if (o === o) return o;
+  }
+  const width = p?.width;
+  if (typeof width === "number") return charsToPx(width >= 0 && width <= 255 ? width : clampColWidthChars(width, st.defaultColChars), st.mdw);
+  if (width && typeof width === "object")
+    return "wpx" in width ? clampColWidthPx(width.wpx, st.defaultColPx, st.mdw) : charsToPx(clampColWidthChars(width.wch, st.defaultColChars), st.mdw);
+  return st.defaultColPx;
+}
+
+/**
+ * Rewrites the prefix sums from index `first`, stopping once past `last` where the old and new offsets agree
+ * (every later size is unchanged). Returns true when an index became hidden or visible, which changes border
+ * edges and so the cell cache.
+ */
+function rebuild(offsets: Float64Array, n: number, first: number, last: number, size: (i: number) => number, rows: boolean): boolean {
+  let toggled = false;
+  let oldTop = offsets[first]!;
+  for (let i = first; i < n; i++) {
+    if (i > last && offsets[i] === oldTop) break;
+    const oldNext = offsets[i + 1]!;
+    const next = offsets[i]! + size(i);
+    if ((oldNext - oldTop === 0) !== (next - offsets[i]! === 0)) toggled = true;
+    offsets[i + 1] = next;
+    oldTop = oldNext;
+    if (rows) __viewWork.rowsRebuilt++;
+    else __viewWork.colsRebuilt++;
+  }
+  return toggled;
+}
+
+function rebuildRows(st: State, first: number, last: number): void {
+  if (rebuild(st.rowTops, st.rows, first, last, (r) => fileRowPx(st, fileRowOf(st, r)), true)) st.cells.clear();
+}
+function rebuildCols(st: State, first: number, last: number): void {
+  if (rebuild(st.colLefts, st.cols, first, last, (c) => colPx(st, c), false)) st.cells.clear();
+}
+
 export function rowTop(s: RenderSheet, row: number): number {
   const st = state(s);
   return st.rowTops[clampTo(row, st.rows)]!;
@@ -400,46 +513,42 @@ export function colWidth(s: RenderSheet, col: number): number {
 export function isRowHidden(s: RenderSheet, row: number): boolean {
   return rowHeight(s, row) === 0;
 }
-/** Excel's largest row height, 409 pt, in CSS px. */
-const MAX_ROW_PX = (409 * 96) / 72;
 
-/** True when the row's height comes from the file (`rowProps[row].height`); only other rows may be auto-fitted (§5.8.1). */
+/** True when the row's height comes from the file (`rowProps[row].height`); only other rows may be auto-fitted (§5.8.1). A height override doesn't count. */
 export function hasStoredRowHeight(s: RenderSheet, row: number): boolean {
-  return state(s).sh.rowProps?.[row]?.height !== undefined;
+  const st = state(s);
+  const r = Number.isInteger(row) && row >= 0 && row < st.rows ? fileRowOf(st, row) : row;
+  return st.sh.rowProps?.[r]?.height !== undefined;
 }
 
 /**
  * Sets measured heights, in CSS px at zoom 100 %, for rows without a stored height: the viewer's
- * auto-fit (§5.8.1). Rows with a stored height, hidden rows and rows outside the extent are ignored.
- * Heights are clamped to [default row height, 409 pt], so auto-fit only grows rows. The offset table
- * is rebuilt from the first changed row onwards. Returns true when anything changed.
+ * auto-fit (§5.8.1). Rows with a stored height or a height override, hidden rows and rows outside the
+ * extent are ignored. Heights are clamped to [default row height, 409 pt], so auto-fit only grows rows.
+ * The offset table is rebuilt from the first changed row onwards. Returns true when anything changed.
  * (An array, not an Iterable, so the declaration works with ES5 lib typings; see Consumer TS.)
  */
 export function setRowHeights(s: RenderSheet, heights: ReadonlyArray<readonly [row: number, px: number]>): boolean {
   const st = state(s);
-  const tops = st.rowTops;
-  const updates = new Map<number, number>();
   let first = Number.POSITIVE_INFINITY;
+  let last = -1;
   for (const [row, px] of heights) {
     if (!(Number.isInteger(row) && row >= 0 && row < st.rows) || !Number.isFinite(px)) continue;
-    const props = st.sh.rowProps?.[row];
-    if (props?.hidden || props?.height !== undefined) continue;
-    const current = tops[row + 1]! - tops[row]!;
+    const f = fileRowOf(st, row);
+    if (st.sh.rowProps?.[f]?.height !== undefined) continue;
+    if (st.rowH !== null && st.rowH[f] === st.rowH[f]) continue;
+    const current = fileRowPx(st, f);
     if (current === 0) continue;
     const next = Math.min(MAX_ROW_PX, Math.max(st.defaultRowPx, px));
     if (next !== current) {
-      updates.set(row, next);
+      if (st.fit === null) st.fit = new Float64Array(st.rows).fill(Number.NaN);
+      st.fit[f] = next;
       if (row < first) first = row;
+      if (row > last) last = row;
     }
   }
-  if (updates.size === 0) return false;
-  // Rebuild the prefix sums from the first changed row, reading each old height before it is overwritten.
-  let oldTop = tops[first]!;
-  for (let r = first; r < st.rows; r++) {
-    const oldNext = tops[r + 1]!;
-    tops[r + 1] = tops[r]! + (updates.get(r) ?? oldNext - oldTop);
-    oldTop = oldNext;
-  }
+  if (last < 0) return false;
+  rebuildRows(st, first, last);
   return true;
 }
 
@@ -471,12 +580,347 @@ export function colAt(s: RenderSheet, x: number): number {
 }
 
 // ---------------------------------------------------------------------------
+// View overrides (§5.8.1): what the viewer changes without touching the workbook.
+
+const isIndex = (i: unknown, n: number): i is number => Number.isInteger(i) && (i as number) >= 0 && (i as number) < n;
+const nanArray = (n: number): Float64Array => new Float64Array(n).fill(Number.NaN);
+
+/**
+ * Width overrides in CSS px at zoom 100 %. `null` restores the file's width. Clamped to 0..1,790 px
+ * (Excel's 255 characters). A hidden column stays hidden until `setHiddenCols` shows it. Entries with an
+ * index outside the extent or a size that isn't a finite number are ignored; a later entry for the same
+ * column wins. Returns true when anything changed.
+ */
+export function setColWidths(s: RenderSheet, widths: ReadonlyArray<readonly [col: number, px: number | null]>): boolean {
+  const st = state(s);
+  let first = Number.POSITIVE_INFINITY;
+  let last = -1;
+  for (const [col, px] of widths) {
+    if (!isIndex(col, st.cols)) continue;
+    let next: number;
+    if (px === null) next = Number.NaN;
+    else if (typeof px === "number" && Number.isFinite(px)) next = Math.min(MAX_COL_PX, Math.max(0, px));
+    else continue;
+    const old = st.colW === null ? Number.NaN : st.colW[col]!;
+    if (Object.is(old, next)) continue;
+    if (st.colW === null) st.colW = nanArray(st.cols);
+    st.colW[col] = next;
+    st.colWn += (next === next ? 1 : 0) - (old === old ? 1 : 0);
+    if (col < first) first = col;
+    if (col > last) last = col;
+  }
+  if (last < 0) return false;
+  if (st.colWn === 0) st.colW = null;
+  rebuildCols(st, first, last);
+  return true;
+}
+
+/**
+ * Height overrides in CSS px at zoom 100 %, replacing a stored or auto-fitted height. `null` restores.
+ * Clamped to 0..545 px (409 pt). `setRowHeights` (auto-fit) skips rows that have an override. A hidden
+ * row stays hidden until `setHiddenRows` shows it. Rows are view rows; the override travels with the
+ * file row under a row order. Returns true when anything changed.
+ */
+export function setRowHeightOverrides(s: RenderSheet, heights: ReadonlyArray<readonly [row: number, px: number | null]>): boolean {
+  const st = state(s);
+  let first = Number.POSITIVE_INFINITY;
+  let last = -1;
+  for (const [row, px] of heights) {
+    if (!isIndex(row, st.rows)) continue;
+    let next: number;
+    if (px === null) next = Number.NaN;
+    else if (typeof px === "number" && Number.isFinite(px)) next = Math.min(MAX_ROW_PX, Math.max(0, px));
+    else continue;
+    const f = fileRowOf(st, row);
+    const old = st.rowH === null ? Number.NaN : st.rowH[f]!;
+    if (Object.is(old, next)) continue;
+    if (st.rowH === null) st.rowH = nanArray(st.rows);
+    st.rowH[f] = next;
+    st.rowHn += (next === next ? 1 : 0) - (old === old ? 1 : 0);
+    if (row < first) first = row;
+    if (row > last) last = row;
+  }
+  if (last < 0) return false;
+  if (st.rowHn === 0) st.rowH = null;
+  rebuildRows(st, first, last);
+  return true;
+}
+
+function setHidden(
+  st: State,
+  list: ReadonlyArray<readonly [index: number, hidden: boolean | null]>,
+  rows: boolean,
+): boolean {
+  const n = rows ? st.rows : st.cols;
+  let first = Number.POSITIVE_INFINITY;
+  let last = -1;
+  for (const [index, hidden] of list) {
+    if (!isIndex(index, n)) continue;
+    const next = hidden === true ? 1 : hidden === false ? 2 : hidden === null ? 0 : -1;
+    if (next < 0) continue;
+    const i = rows ? fileRowOf(st, index) : index;
+    const arr = rows ? st.rowHid : st.colHid;
+    const old = arr === null ? 0 : arr[i]!;
+    if (old === next) continue;
+    const target = arr ?? new Int8Array(n);
+    if (rows) st.rowHid = target;
+    else st.colHid = target;
+    target[i] = next;
+    const delta = (next !== 0 ? 1 : 0) - (old !== 0 ? 1 : 0);
+    if (rows) st.rowHidn += delta;
+    else st.colHidn += delta;
+    if (index < first) first = index;
+    if (index > last) last = index;
+  }
+  if (last < 0) return false;
+  if (rows) {
+    if (st.rowHidn === 0) st.rowHid = null;
+    rebuildRows(st, first, last);
+  } else {
+    if (st.colHidn === 0) st.colHid = null;
+    rebuildCols(st, first, last);
+  }
+  return true;
+}
+
+/** `true` hides, `false` shows (also a row the file hides), `null` restores the file's flag. Rows are view rows. Returns true when anything changed. */
+export function setHiddenRows(s: RenderSheet, rows: ReadonlyArray<readonly [row: number, hidden: boolean | null]>): boolean {
+  return setHidden(state(s), rows, true);
+}
+/** `true` hides, `false` shows (also a column the file hides), `null` restores the file's flag. Returns true when anything changed. */
+export function setHiddenCols(s: RenderSheet, cols: ReadonlyArray<readonly [col: number, hidden: boolean | null]>): boolean {
+  return setHidden(state(s), cols, false);
+}
+
+/**
+ * Orders the rows of one range: view rows `start … start + rows.length - 1` show the file rows listed,
+ * a permutation of those same rows. `null` (or an empty list) restores the file's order; a second call
+ * replaces the first. Once an order is set, every row-indexed function takes and returns view rows; a
+ * row's height, hidden flag, cells, single-row merges and hyperlinks travel with it. Throws `RangeError`
+ * and changes nothing when the range leaves the extent, the list isn't a permutation of the range, or a
+ * merge spanning more than one row has a row in the range. Returns true when anything changed.
+ */
+export function setRowOrder(s: RenderSheet, order: { start: number; rows: ArrayLike<number> } | null): boolean {
+  const st = state(s);
+  let next: Int32Array | null = null;
+  let inv: Int32Array | null = null;
+  let start = 0;
+  if (order !== null) {
+    start = order.start;
+    const len = order.rows?.length;
+    if (!Number.isInteger(start) || start < 0 || !Number.isInteger(len) || start + len > st.rows) {
+      throw new RangeError(`A row order must lie inside the sheet's ${st.rows} rows.`);
+    }
+    if (len > 0) {
+      const end = start + len - 1;
+      for (const m of st.merges) {
+        __viewWork.mergeChecks++;
+        if (m.r1 > m.r0 && m.r0 <= end && m.r1 >= start) {
+          throw new RangeError("Rows that contain a merge spanning more than one row can't be ordered.");
+        }
+      }
+      next = new Int32Array(len);
+      inv = new Int32Array(len).fill(-1);
+      let identity = true;
+      for (let i = 0; i < len; i++) {
+        __viewWork.orderRows++;
+        const f = order.rows[i];
+        if (!Number.isInteger(f) || f! < start || f! > end || inv[f! - start] !== -1) {
+          throw new RangeError("A row order must list each row of its range exactly once.");
+        }
+        next[i] = f!;
+        inv[f! - start] = i;
+        if (f !== start + i) identity = false;
+      }
+      if (identity) {
+        next = null;
+        inv = null;
+      }
+    }
+  }
+  const old = st.order;
+  if (next === null && old === null) return false;
+  if (next !== null && old !== null && start === st.orderStart && next.length === old.length && next.every((x, i) => x === old[i])) return false;
+  const oldStart = st.orderStart;
+  const oldEnd = old === null ? -1 : oldStart + old.length - 1;
+  st.order = next;
+  st.inv = inv;
+  st.orderStart = next === null ? 0 : start;
+  if (next !== null) {
+    // The last view row showing a row of the used range: the bounding box of the used range, reordered.
+    const used = st.usedRows - 1;
+    let lastInRange = -1;
+    for (let i = next.length - 1; i >= 0; i--) {
+      if (next[i]! <= used) {
+        lastInRange = start + i;
+        break;
+      }
+    }
+    st.lastUsedView = used >= start && used < start + next.length ? lastInRange : Math.max(used, lastInRange);
+  }
+  st.cells.clear();
+  const newEnd = next === null ? -1 : start + next.length - 1;
+  const first = Math.min(old === null ? Number.POSITIVE_INFINITY : oldStart, next === null ? Number.POSITIVE_INFINITY : start);
+  rebuildRows(st, first, Math.max(oldEnd, newEnd));
+  return true;
+}
+
+/** The file row shown at a view row. Identity without a row order and outside its range. */
+export function fileRow(s: RenderSheet, viewRow: number): number {
+  const st = state(s);
+  return isIndex(viewRow, st.rows) ? fileRowOf(st, viewRow) : viewRow;
+}
+/** The view row that shows a file row. Identity without a row order and outside its range. */
+export function viewRow(s: RenderSheet, fileRow: number): number {
+  const st = state(s);
+  if (st.inv === null || !Number.isInteger(fileRow)) return fileRow;
+  const i = fileRow - st.orderStart;
+  return i >= 0 && i < st.inv.length ? st.orderStart + st.inv[i]! : fileRow;
+}
+
+/** True when any width, height, hidden flag or row order is overridden. Auto-fitted heights don't count. */
+export function hasViewOverrides(s: RenderSheet): boolean {
+  const st = state(s);
+  return st.colW !== null || st.colHid !== null || st.rowH !== null || st.rowHid !== null || st.order !== null;
+}
+/** Removes every override and the row order, restoring the file's view (auto-fitted heights stay). Returns true when anything changed. */
+export function clearViewOverrides(s: RenderSheet): boolean {
+  if (!hasViewOverrides(s)) return false;
+  const st = state(s);
+  const rowsChanged = st.rowH !== null || st.rowHid !== null || st.order !== null;
+  const colsChanged = st.colW !== null || st.colHid !== null;
+  st.colW = null;
+  st.colWn = 0;
+  st.colHid = null;
+  st.colHidn = 0;
+  st.rowH = null;
+  st.rowHn = 0;
+  st.rowHid = null;
+  st.rowHidn = 0;
+  st.order = null;
+  st.inv = null;
+  st.orderStart = 0;
+  st.cells.clear();
+  if (rowsChanged) rebuildRows(st, 0, st.rows - 1);
+  if (colsChanged) rebuildCols(st, 0, st.cols - 1);
+  return true;
+}
+
+/** Sort ranks in Excel's ascending order; empty cells go last in both directions. */
+const RANK_NUMBER = 0;
+const RANK_TEXT = 1;
+const RANK_BOOLEAN = 2;
+const RANK_ERROR = 3;
+const RANK_EMPTY = 4;
+
+function abortReason(signal: AbortSignal): unknown {
+  if (signal.reason !== undefined) return signal.reason;
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
+/**
+ * The file rows `first … last` in sorted order by the cached values of the key columns, in Excel's order:
+ * numbers (dates as their serials), then text compared by the handle's `locale` ignoring case, then
+ * `false` before `true`, then errors (all equal). Empty cells (no cached value) go last in both
+ * directions. Stable: equal rows keep their file order. Reads the file's rows whatever row order is set,
+ * and never evaluates a formula. For `setRowOrder({ start: first, rows })`. Checks `signal` every 4,096
+ * comparisons and throws its reason. Throws `RangeError` when the range isn't inside the extent; key
+ * columns outside the extent are ignored.
+ */
+export function sortedRows(
+  s: RenderSheet,
+  range: { first: number; last: number },
+  by: ReadonlyArray<{ col: number; descending?: boolean | undefined }>,
+  options?: { signal?: AbortSignal | undefined },
+): Uint32Array {
+  const st = state(s);
+  const { first, last } = range;
+  if (!isIndex(first, st.rows) || !isIndex(last, st.rows) || first > last) {
+    throw new RangeError(`A sort range must satisfy 0 <= first <= last < ${st.rows}.`);
+  }
+  const signal = options?.signal;
+  if (signal?.aborted) throw abortReason(signal);
+  const n = last - first + 1;
+  const collator = new Intl.Collator(st.locale, { sensitivity: "accent" });
+  const keys: Array<{ rank: Uint8Array; num: Float64Array; text: Array<string | undefined>; sign: number }> = [];
+  for (const k of by) {
+    if (!isIndex(k?.col, st.cols)) continue;
+    const rank = new Uint8Array(n);
+    const num = new Float64Array(n);
+    const text: Array<string | undefined> = [];
+    for (let i = 0; i < n; i++) {
+      if ((i & 4095) === 4095 && signal?.aborted) throw abortReason(signal);
+      const v = asCell(st.sh.rows[first + i]?.[k.col])?.value;
+      let r = RANK_EMPTY;
+      if (v === null || v === undefined) r = RANK_EMPTY;
+      else if (typeof v === "number") {
+        r = Number.isNaN(v) ? RANK_ERROR : RANK_NUMBER;
+        num[i] = v;
+      } else if (typeof v === "string") {
+        r = RANK_TEXT;
+        text[i] = v;
+      } else if (typeof v === "boolean") {
+        r = RANK_BOOLEAN;
+        num[i] = v ? 1 : 0;
+      } else if (v instanceof Date) {
+        try {
+          num[i] = dateToSerial(v, { date1904: st.wb.date1904 });
+          r = Number.isFinite(num[i]) ? RANK_NUMBER : RANK_ERROR;
+        } catch {
+          r = RANK_ERROR;
+        }
+      } else if ("richText" in v) {
+        r = RANK_TEXT;
+        text[i] = v.richText.map((x) => x.text).join("");
+      } else r = RANK_ERROR;
+      rank[i] = r;
+    }
+    keys.push({ rank, num, text, sign: k.descending === true ? -1 : 1 });
+  }
+  const idx: number[] = new Array<number>(n);
+  for (let i = 0; i < n; i++) idx[i] = i;
+  let count = 0;
+  idx.sort((a, b) => {
+    __viewWork.comparisons++;
+    if ((++count & 4095) === 0 && signal?.aborted) throw abortReason(signal);
+    for (const k of keys) {
+      const ra = k.rank[a]!;
+      const rb = k.rank[b]!;
+      if (ra === RANK_EMPTY || rb === RANK_EMPTY) {
+        if (ra !== rb) return ra === RANK_EMPTY ? 1 : -1;
+        continue;
+      }
+      let d = ra - rb;
+      if (d === 0) {
+        if (ra === RANK_NUMBER || ra === RANK_BOOLEAN) d = k.num[a]! < k.num[b]! ? -1 : k.num[a]! > k.num[b]! ? 1 : 0;
+        else if (ra === RANK_TEXT) d = collator.compare(k.text[a]!, k.text[b]!);
+      }
+      if (d !== 0) return d * k.sign;
+    }
+    return a - b;
+  });
+  const out = new Uint32Array(n);
+  for (let i = 0; i < n; i++) out[i] = first + idx[i]!;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Merges
 
-/** The first merge (in the sheet's order) containing (r, c). */
+/** The first merge (in the sheet's order) containing (r, c), in view rows. */
 function mergeIndex(st: State, r: number, c: number): Merge | undefined {
-  const i = st.mergeLookup.at(r, c);
-  return i < 0 ? undefined : st.merges[i];
+  if (st.order === null) {
+    const i = st.mergeLookup.at(r, c);
+    return i < 0 ? undefined : st.merges[i];
+  }
+  // Inside an ordered range only single-row merges exist (setRowOrder refuses others): they move with their row.
+  const f = fileRowOf(st, r);
+  const i = st.mergeLookup.at(f, c);
+  if (i < 0) return undefined;
+  const m = st.merges[i]!;
+  return f === r ? m : { r0: r, c0: m.c0, r1: r, c1: m.c1 };
 }
 
 export function mergeAt(s: RenderSheet, row: number, col: number): { anchor: CellRef; range: RangeRef } | null {
@@ -565,7 +1009,7 @@ function styleOf(st: State, style: Style | undefined): RenderStyle {
 /** The model style that applies at (r, c): the merge anchor's for covered cells, else the cell's, the row's or the column's. */
 function modelStyle(st: State, r: number, c: number): Style | undefined {
   const m = mergeIndex(st, r, c);
-  const [rr, cc] = m ? [m.r0, m.c0] : [r, c];
+  const [rr, cc] = m ? [fileRowOf(st, m.r0), m.c0] : [fileRowOf(st, r), c];
   return asCell(st.sh.rows[rr]?.[cc])?.style ?? st.sh.rowProps?.[rr]?.style ?? st.sh.colProps?.[cc]?.style;
 }
 
@@ -678,9 +1122,10 @@ function hyperlink(st: State, h: Cell["hyperlink"]): RenderHyperlink | undefined
 function computeCell(st: State, r: number, c: number): RenderCell | null {
   const m = mergeIndex(st, r, c);
   if (m && (m.r0 !== r || m.c0 !== c)) return null;
-  const raw = st.sh.rows[r]?.[c];
+  const f = fileRowOf(st, r);
+  const raw = st.sh.rows[f]?.[c];
   const cell = asCell(raw);
-  const ownStyle = cell?.style ?? st.sh.rowProps?.[r]?.style ?? st.sh.colProps?.[c]?.style;
+  const ownStyle = cell?.style ?? st.sh.rowProps?.[f]?.style ?? st.sh.colProps?.[c]?.style;
   const style = styleOf(st, ownStyle);
   const edges = edgesAt(st, r, c, style);
   const hasEdges = edges.top !== undefined || edges.left !== undefined || edges.right !== undefined || edges.bottom !== undefined;
@@ -719,7 +1164,8 @@ function computeCell(st: State, r: number, c: number): RenderCell | null {
 export function renderCell(s: RenderSheet, row: number, col: number): RenderCell | null {
   const st = state(s);
   if (!(row >= 0 && row < st.rows && col >= 0 && col < st.cols)) return null;
-  const k = key(row, col);
+  // Keyed by file row; the cache is cleared whenever the row order or a row's visibility changes.
+  const k = key(fileRowOf(st, row), col);
   if (st.cells.has(k)) return st.cells.get(k)!;
   const out = computeCell(st, row, col);
   // Clearing beats evicting one entry at a time: deleting a Map's oldest keys makes later lookups skip their tombstones.
@@ -742,7 +1188,7 @@ function anchorOf(st: State, r: number, c: number): CellRef {
 
 function isEmpty(st: State, r: number, c: number): boolean {
   const m = mergeIndex(st, r, c);
-  const cell = asCell(m ? st.sh.rows[m.r0]?.[m.c0] : st.sh.rows[r]?.[c]);
+  const cell = asCell(m ? st.sh.rows[fileRowOf(st, m.r0)]?.[m.c0] : st.sh.rows[fileRowOf(st, r)]?.[c]);
   return !cell || ((cell.value === null || cell.value === undefined) && cell.formula === undefined);
 }
 
@@ -797,10 +1243,10 @@ export function edge(s: RenderSheet, from: CellRef, dir: Dir): CellRef {
   return anchorOf(st, next.row, next.col);
 }
 
-/** Ctrl+End: the last row and column of the used range. */
+/** Ctrl+End: the last row and column of the used range; under a row order, the last view row showing a row of it. */
 export function lastUsedCell(s: RenderSheet): CellRef {
   const st = state(s);
-  return { row: Math.max(0, st.usedRows - 1), col: Math.max(0, st.usedCols - 1) };
+  return { row: Math.max(0, st.order === null ? st.usedRows - 1 : st.lastUsedView), col: Math.max(0, st.usedCols - 1) };
 }
 
 // ---------------------------------------------------------------------------
@@ -891,7 +1337,7 @@ export function rangeStats(s: RenderSheet, range: RangeRef, limit = 1_000_000): 
   let scanned = 0;
   let truncated = false;
   outer: for (let r = start.row; r <= end.row; r++) {
-    const row = st.sh.rows[r];
+    const row = st.sh.rows[fileRowOf(st, r)];
     for (let c = start.col; c <= end.col; c++) {
       if (++scanned > limit) {
         truncated = true;

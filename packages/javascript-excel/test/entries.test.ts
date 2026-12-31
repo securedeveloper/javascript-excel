@@ -28,8 +28,10 @@ describe("entries", () => {
 
   it("/render exports the documented API", () => {
     expect(Object.keys(render).sort()).toEqual([
-      "colAt", "colLeft", "colWidth", "createRenderSheet", "edge", "hasStoredRowHeight", "isColHidden", "isRowHidden", "lastUsedCell", "mergeAt",
-      "rangeAsHtml", "rangeAsTsv", "rangeStats", "renderCell", "rowAt", "rowHeight", "rowTop", "setRowHeights", "sheetExtent", "sheetSettings", "step",
+      "clearViewOverrides", "colAt", "colLeft", "colWidth", "createRenderSheet", "edge", "fileRow", "hasStoredRowHeight", "hasViewOverrides",
+      "isColHidden", "isRowHidden", "lastUsedCell", "mergeAt", "rangeAsHtml", "rangeAsTsv", "rangeStats", "renderCell", "rowAt", "rowHeight", "rowTop",
+      "setColWidths", "setHiddenCols", "setHiddenRows", "setRowHeightOverrides", "setRowHeights", "setRowOrder", "sheetExtent", "sheetSettings",
+      "sortedRows", "step", "viewRow",
     ]);
   });
 
