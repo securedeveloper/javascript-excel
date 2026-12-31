@@ -135,7 +135,7 @@ describe("render: sizes outside Excel's limits are clamped (JSE-97)", () => {
 
   // margin: missing gives the default (50 rows, 10 columns); not a finite number of 0 or more gives 0;
   // a fraction is truncated.
-  const marginCases: Array<[unknown, number]> = [[NaN, 0], [Infinity, 0], [-Infinity, 0], [-1, 0], [1.5, 1], ["2", 0], [null, -1], [undefined, -1], [0, 0], [3, 3], [1e308, 1e308]];
+  const marginCases: Array<[unknown, number]> = [[NaN, 0], [Infinity, 1e308], [-Infinity, 0], [-1, 0], [1.5, 1], ["2", 0], [null, -1], [undefined, -1], [0, 0], [3, 3], [1e308, 1e308]];
   it.each(marginCases)("margin %s on each side", (m, extra) => {
     const s = rs(base, { margin: { rows: m, cols: m } });
     const { rows, cols } = sheetExtent(s);
@@ -176,7 +176,7 @@ describe("render: sizes outside Excel's limits are clamped (JSE-97)", () => {
     const margins: unknown[] = [0, 1, 2, 1.5, NaN, Infinity, -1, "2", null];
     const usedFreeze = (n: unknown, max: number) => (typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.min(max, Math.trunc(n)) : 0);
     const usedMargin = (m: unknown, fallback: number) =>
-      m === undefined || m === null ? fallback : typeof m === "number" && Number.isFinite(m) && m >= 0 ? Math.trunc(m) : 0;
+      m === undefined || m === null ? fallback : typeof m === "number" && m >= 0 ? Math.trunc(m) : 0; // Infinity reaches the end of the sheet
     for (let i = 0; i < 2000; i++) {
       const mdw = pick(mdws);
       const max = colWidth(rs({ rows: [[1]], colProps: [{ width: 255 }] }, { maxDigitWidth: mdw }), 0);

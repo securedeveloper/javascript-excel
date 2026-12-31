@@ -234,10 +234,10 @@ function clampMaxDigitWidth(px: unknown): number {
   return Math.min(1000, Math.max(1, px));
 }
 
-/** A `margin` side: `fallback` when missing, 0 when not a finite number of 0 or more, else truncated to an integer. */
-function clampMargin(n: unknown, fallback: number): number {
+/** A `margin` side: `fallback` when missing; 0 when not a number of 0 or more (`NaN`, negative); else truncated and at most `max`. */
+function clampMargin(n: unknown, fallback: number, max: number): number {
   if (n === undefined || n === null) return fallback;
-  return typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0;
+  return typeof n === "number" && n >= 0 ? Math.min(max, Math.trunc(n)) : 0;
 }
 
 /** A frozen row or column count from the sheet view: 0 when not a finite number of 0 or more, else truncated and at most `max`. */
@@ -292,8 +292,8 @@ export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, 
   const freezeCols = fc === undefined ? 0 : Number.isInteger(fc) && fc >= 0 && fc <= MAX_COLS ? fc : clampFreeze(fc, MAX_COLS);
   const mr = options.margin?.rows;
   const mc = options.margin?.cols;
-  const rows = Math.min(MAX_ROWS, Math.max(usedRows, freezeRows) + (mr === undefined ? 50 : clampMargin(mr, 50)));
-  const cols = Math.min(MAX_COLS, Math.max(usedCols, freezeCols) + (mc === undefined ? 10 : clampMargin(mc, 10)));
+  const rows = Math.min(MAX_ROWS, Math.max(usedRows, freezeRows) + (mr === undefined ? 50 : clampMargin(mr, 50, MAX_ROWS)));
+  const cols = Math.min(MAX_COLS, Math.max(usedCols, freezeCols) + (mc === undefined ? 10 : clampMargin(mc, 10, MAX_COLS)));
 
   const dr = sh.defaultRowHeight;
   const defaultRowPt = dr === undefined ? 15 : typeof dr === "number" && dr > 0 && dr <= 409 ? dr : clampDefaultRowHeightPt(dr);

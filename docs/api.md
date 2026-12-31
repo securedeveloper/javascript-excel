@@ -1568,7 +1568,7 @@ export interface RangeRef { start: CellRef; end: CellRef }       // inclusive, s
   - Default column width: not finite, or 0 or less, gives 8.43 characters; above 255 gives 255.
   - A size that is not a number (for example `height: "20"`, `height: null` or `{ wpx: "100" }` in a workbook built in code) counts as not finite and gives the default.
   - A positive default row height below what a pixel can hold (such as 1e-300 pt) is kept as given, so rows that use it have no visible height.
-  - Options: a `maxDigitWidth` that is not a finite number above 0 gives 7; a finite one is kept within [1, 1000] px. A `margin` side that is missing gives the default; one that is not a finite number of 0 or more gives 0; a fraction is truncated to an integer. The extent is always a whole number of rows and columns.
+  - Options: a `maxDigitWidth` that is not a finite number above 0 gives 7; a finite one is kept within [1, 1000] px. A `margin` side that is missing gives the default; one that is `NaN` or negative gives 0; a fraction is truncated to an integer; a margin beyond the sheet, `Infinity` included, reaches the sheet's last row or column. The extent is always a whole number of rows and columns.
   - Frozen panes (`sheet.view.freeze`), where they extend the extent and in `sheetSettings`: a row or column count that is not a finite number of 0 or more gives 0; a fraction is truncated; a count beyond the sheet is capped at 1,048,576 rows or 16,384 columns.
   - Sizes and options inside these limits are unchanged.
 - **Hidden rows and columns.** Hidden, or width/height 0, means size 0. `rowAt`/`colAt` never return a hidden index.
