@@ -92,6 +92,58 @@ describe("formula-injection guard (on by default)", () => {
   });
 });
 
+describe("formula-injection guard on error values (JSE-102)", () => {
+  const triggers = ["=HYPERLINK(\"http://x\",\"y\")", "+1", "-1", "@SUM(A1)", "\t=1", "\r=1"];
+  // ErrorCode is a closed union in the types; plain JavaScript callers can pass any text.
+  const cell = (v: object): CellInput => v as unknown as CellInput;
+  const shapes: [string, (text: string) => CellInput][] = [
+    ["bare { error }", (text) => cell({ error: text })],
+    ["Cell value", (text) => cell({ value: { error: text } })],
+    ["Cell with type 'error'", (text) => cell({ type: "error", value: { error: text } })],
+    ["formula cached value", (text) => cell({ formula: "1/0", value: { error: text } })],
+    ["{ error } with richText also set", (text) => cell({ error: text, richText: [{ text: "x" }] })],
+  ];
+  const cases = shapes.flatMap(([shape, make]) => triggers.map((text) => [shape, text, make(text)] as const));
+
+  it.each(cases)("%s %j with the guard on gets the same field as the string", (_shape, text, input) => {
+    expect(toCsv([[input]])).toBe(toCsv([[text]]));
+    expect(toCsv([[input]], { formulas: "value" })).toBe(toCsv([[text]]));
+    expect(toCsv([[input]]).startsWith("'") || toCsv([[input]]).startsWith(`"'`)).toBe(true);
+  });
+  it.each(cases)("%s %j with the guard off is written as given", (_shape, text, input) => {
+    expect(toCsv([[input]], { escapeFormulas: false })).toBe(toCsv([[text]], { escapeFormulas: false }));
+    expect(toCsv([[input]], { escapeFormulas: false }).replace(/^"|"\r\n$|\r\n$/g, "").replaceAll('""', '"')).toBe(text);
+  });
+  it("exact output, including quoting after the prefix", () => {
+    expect(toCsv([[cell({ error: "=HYPERLINK(\"http://x\",\"y\")" }), cell({ error: "-1" }), cell({ value: { error: "@a,b" } })]])).toBe(
+      `"'=HYPERLINK(""http://x"",""y"")",'-1,"'@a,b"\r\n`,
+    );
+    expect(toCsv([[cell({ error: "\r=1" })]])).toBe(`"'\r=1"\r\n`);
+    expect(toCsv([[cell({ error: "=1" })]], { quote: "all", delimiter: ";" })).toBe(`"'=1"\r\n`);
+  });
+  it("the error text wins over richText when both are set, and is guarded", () => {
+    expect(toCsv([[cell({ error: "=1", richText: [{ text: "plain" }] })]])).toBe("'=1\r\n");
+  });
+
+  const readerCodes = [
+    "#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA", "#SPILL!", "#CALC!", "#FIELD!",
+    "#BLOCKED!", "#CONNECT!", "#UNKNOWN!", "#BUSY!", "#PYTHON!", "#EXTERNAL!",
+  ];
+  it.each([...readerCodes, "#FOO!", "plain text", ""])("error code %j is written unchanged, guard on and off", (code) => {
+    const expected = `${code}\r\n`;
+    for (const v of [{ error: code }, { value: { error: code } }, { formula: "1/0", value: { error: code } }]) {
+      expect(toCsv([[cell(v)]])).toBe(expected);
+      expect(toCsv([[cell(v)]], { escapeFormulas: false })).toBe(expected);
+    }
+  });
+  it("a non-string error still throws INVALID_CELL", () => {
+    for (const v of [{ error: 5 }, { value: { error: 5 } }]) {
+      expect(() => toCsv([[cell(v)]])).toThrow(expect.objectContaining({ code: "INVALID_CELL", details: { ref: "A1" } }));
+      expect(() => toCsv([[cell(v)]], { escapeFormulas: false })).toThrow(expect.objectContaining({ code: "INVALID_CELL" }));
+    }
+  });
+});
+
 describe("sheets and row arrays", () => {
   it("a Sheet is written from A1 to its last used cell, as a rectangle", () => {
     const sheet: Sheet = {
