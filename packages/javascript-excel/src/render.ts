@@ -240,6 +240,11 @@ function clampMargin(n: unknown, fallback: number): number {
   return typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0;
 }
 
+/** A frozen row or column count from the sheet view: 0 when not a finite number of 0 or more, else truncated and at most `max`. */
+function clampFreeze(n: unknown, max: number): number {
+  return typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.min(max, Math.trunc(n)) : 0;
+}
+
 /** A column width in px (`wpx`): `defaultPx` when not finite, else within [0, the px width of 255 characters]. */
 function clampColWidthPx(px: unknown, defaultPx: number, mdw: number): number {
   if (typeof px !== "number" || !Number.isFinite(px)) return defaultPx;
@@ -279,8 +284,8 @@ export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, 
     }
   }
   const freeze = sh.view?.freeze;
-  const rows = Math.min(MAX_ROWS, Math.max(usedRows, freeze?.rows ?? 0) + clampMargin(options.margin?.rows, 50));
-  const cols = Math.min(MAX_COLS, Math.max(usedCols, freeze?.cols ?? 0) + clampMargin(options.margin?.cols, 10));
+  const rows = Math.min(MAX_ROWS, Math.max(usedRows, clampFreeze(freeze?.rows, MAX_ROWS)) + clampMargin(options.margin?.rows, 50));
+  const cols = Math.min(MAX_COLS, Math.max(usedCols, clampFreeze(freeze?.cols, MAX_COLS)) + clampMargin(options.margin?.cols, 10));
 
   const defaultRowPt = clampDefaultRowHeightPt(sh.defaultRowHeight);
   const defaultRowPx = (defaultRowPt * 96) / 72;
@@ -351,7 +356,7 @@ export function sheetSettings(s: RenderSheet): SheetSettings {
     selection = null;
   }
   return {
-    freeze: { rows: v?.freeze?.rows ?? 0, cols: v?.freeze?.cols ?? 0 },
+    freeze: { rows: clampFreeze(v?.freeze?.rows, MAX_ROWS), cols: clampFreeze(v?.freeze?.cols, MAX_COLS) },
     rightToLeft: v?.rightToLeft === true,
     showGridLines: v?.showGridLines !== false,
     showHeaders: v?.showRowColHeaders !== false,
