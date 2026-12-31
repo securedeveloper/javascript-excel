@@ -250,6 +250,11 @@ export interface InternalReadOptions {
    */
   sharedFormulaText?: "shifted" | "master";
   /**
+   * false: the criteria of a sheet's autofilter are not read (JSE-99), so
+   * nothing is counted for them. For importDataset, which does not use them.
+   */
+  autoFilterCriteria?: boolean;
+  /**
    * inspect (JSE-71): the read runs as always, with every check, but keeps no
    * cells and no shared strings; what inspect reports is collected here.
    */
@@ -409,6 +414,7 @@ export async function readImpl(input: BinaryInput, options?: ReadOptions, intern
       date1904: wbp.date1904,
       maxRows: o.maxRows ?? MAX_ROWS,
       keepCells: !inspect,
+      autoFilterCriteria: internal?.autoFilterCriteria !== false,
     }, rel?.target ?? workbookPart);
     parser.sharedStrings = sst;
     parser.sharedStringsSeen = sstSeen;

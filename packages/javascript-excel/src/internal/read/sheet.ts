@@ -7,6 +7,7 @@
 
 import type { Cell, CellValue, ColumnProps, Hyperlink, PrintSetup, RichText, RowProps, Sheet, SheetView } from "../../model";
 import { LimitError } from "../../errors";
+import { AutoFilterReader } from "./autofilter";
 import type { ReadContext } from "./context";
 import { canShift, colLetters, colNumber, compileFormula, formulaShape, MAX_SHARED_FORMULA_LENGTH, partsOf, shiftCompiled, shiftedLength, type CompiledFormula } from "./formula";
 import { isDateFormat } from "../../numfmt";
@@ -97,6 +98,12 @@ export interface SheetOptions {
    * kept; a hyperlink is kept only when it could pass maxColumns. Default true.
    */
   keepCells?: boolean;
+  /**
+   * Read the criteria of the worksheet's own autofilter into
+   * `sheet.autoFilterState` (JSE-99); without keepCells they are checked and
+   * counted, not kept. false (importDataset): not read. Default true.
+   */
+  autoFilterCriteria?: boolean;
 }
 
 interface PendingCell {
@@ -236,6 +243,9 @@ export class SheetParser implements XmlHandler {
   private print: PrintSetup | undefined;
   private fitToPage = false;
   private fitTo: { width?: number; height?: number } | undefined;
+  /** The worksheet's own `<autoFilter>` while it is open, and its index in `path`. */
+  private filter: AutoFilterReader | undefined;
+  private filterAt = 0;
 
   private path: string[] = [];
   private curRow = -1;
@@ -298,6 +308,8 @@ export class SheetParser implements XmlHandler {
     }
     const parent = this.path.at(-1);
     if (!empty) this.path.push(name);
+    // Elements inside the autofilter are also handled as before (the switch below).
+    if (this.filter) this.filter.open(name, a, empty, this.path.length - (empty ? 0 : 1) - this.filterAt - 1, this.path[this.filterAt + 1] ?? name);
     switch (name) {
       case "c":
         if (parent === "row") this.openCell(a, empty);
@@ -372,7 +384,12 @@ export class SheetParser implements XmlHandler {
       case "autoFilter":
         if (parent === "worksheet") {
           const ref = a.get("ref");
-          if (ref) this.sheet.autoFilter = cleanRange(ref);
+          if (ref) {
+            this.sheet.autoFilter = cleanRange(ref);
+            // The criteria belong to the element whose range is kept: a later one replaces them.
+            delete this.sheet.autoFilterState;
+            if (!empty) this.openFilter(this.sheet.autoFilter);
+          }
         }
         return;
       case "printOptions":
@@ -413,6 +430,10 @@ export class SheetParser implements XmlHandler {
       return;
     }
     this.path.pop();
+    if (this.filter) {
+      if (this.path.length === this.filterAt) this.closeFilter();
+      else this.filter.close(name, this.path.length - this.filterAt - 1);
+    }
     switch (name) {
       case "v":
         this.endText();
@@ -486,6 +507,28 @@ export class SheetParser implements XmlHandler {
     this.textLength = target === "hf" ? undefined : new XstringLength(target === "f" || t === "str" || t === "inlineStr");
     // Header and footer text is kept as written; it is bounded by the same limit (JSE-58 review).
     this.hfBudget = target === "hf" ? new TextBudget(this.ctx.limits.maxCellTextLength, "Header or footer text") : undefined;
+  }
+
+  // -------------------------------------------------------------- autofilter
+
+  /** Starts reading the criteria of the worksheet's `<autoFilter>` (already in `path`) over `ref`. */
+  private openFilter(ref: string): void {
+    if (this.opts.autoFilterCriteria === false) return;
+    const ends = ref.split(":");
+    if (ends.length > 2) return;
+    const p = parseRef(ends[0]!);
+    const q = ends.length === 2 ? parseRef(ends[1]!) : p;
+    // A range the criteria cannot be placed in (not A1, or past the sheet's last row or column): none are read.
+    if (!p || !q || Math.max(p[0], q[0]) >= MAX_ROWS || Math.max(p[1], q[1]) >= MAX_COLS) return;
+    const range = { r0: Math.min(p[0], q[0]), c0: Math.min(p[1], q[1]), r1: Math.max(p[0], q[0]), c1: Math.max(p[1], q[1]) };
+    this.filter = new AutoFilterReader(this.ctx, range, parseRef, this.keep);
+    this.filterAt = this.path.length - 1;
+  }
+
+  private closeFilter(): void {
+    const state = this.filter!.result();
+    this.filter = undefined;
+    if (state) this.sheet.autoFilterState = state;
   }
 
   // ------------------------------------------------------------------- rows

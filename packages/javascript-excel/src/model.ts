@@ -80,6 +80,11 @@ export interface Sheet<C = CellInput> {
   merges?: string[] | undefined;
   /** Autofilter range, e.g. `'A1:F1'`. */
   autoFilter?: string | undefined;
+  /**
+   * Reader output only: the criteria stored with `autoFilter`. Absent when no
+   * column is filtered and no sort is stored. Ignored on write.
+   */
+  autoFilterState?: AutoFilterState | undefined;
   view?: SheetView | undefined;
   print?: PrintSetup | undefined;
   /** Default `'visible'`. */
@@ -94,6 +99,44 @@ export interface Sheet<C = CellInput> {
   /** Reader output only: the used range computed from the cells read, e.g. `'A1:F120'`. */
   dimension?: string | undefined;
 }
+
+/** The criteria stored with a sheet's autofilter (reader output only). */
+export interface AutoFilterState {
+  /** One entry per filtered column, ascending by `col`. */
+  columns: AutoFilterColumn[];
+  /** The stored sort, in order of priority. */
+  sort?: Array<{ col: number; descending: boolean }> | undefined;
+}
+
+/**
+ * One filtered column of an autofilter. `kind: "other"`: the column is
+ * filtered, but its criteria are not modelled (colour and icon filters, and
+ * anything outside the forms below).
+ */
+export type AutoFilterColumn = {
+  /** Sheet column, 0 = A. */
+  col: number;
+} & (
+  | {
+      kind: "values";
+      /** The values checked in the filter list, as stored. */
+      values: string[];
+      /** Whether "(Blanks)" is checked. */
+      blanks: boolean;
+      /** Checked date groups: a whole year, a month or a day. */
+      dates?: Array<{ year: number; month?: number; day?: number }> | undefined;
+    }
+  | {
+      kind: "custom";
+      /** Both conditions must hold (true) or either (false). */
+      and: boolean;
+      /** One or two conditions. */
+      conditions: Array<{ operator: "equal" | "notEqual" | "greaterThan" | "greaterThanOrEqual" | "lessThan" | "lessThanOrEqual"; value: string }>;
+    }
+  | { kind: "top10"; top: boolean; percent: boolean; value: number }
+  | { kind: "dynamic"; type: string }
+  | { kind: "other" }
+);
 
 /** Row properties. */
 export interface RowProps {
