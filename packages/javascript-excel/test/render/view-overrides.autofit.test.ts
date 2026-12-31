@@ -8,6 +8,7 @@ import { __viewWork } from "../../src/internal/render/view-work";
 import {
   clearViewOverrides,
   createRenderSheet,
+  hasViewOverrides,
   rowAt,
   rowHeight,
   rowTop,
@@ -124,17 +125,50 @@ describe("JSE-98 the first override after auto-fit", () => {
     for (const k of Object.keys(__viewWork) as Array<keyof typeof __viewWork>) __viewWork[k] = 0;
   });
 
-  it("rebuilds every row offset from the exact heights once, then only from the first changed row", () => {
+  it("rebuilds the row offsets from the exact heights once, from the first auto-fitted row, then only from the first changed row", () => {
     const sheet: SheetIn = { name: "S", rows: [[1], [2], [3], [4]], rowProps: [undefined, { height: 13.2 }, { height: 13.2 }] };
     const s = plain(sheet);
     setRowHeights(s, [[0, 23.3]]);
     expect(rowTop(s, 3)).toBe(58.499999999999986); // 2.7.4's arithmetic
     setRowHeightOverrides(s, [[3, 30]]);
-    expect(__viewWork.rowsRebuilt).toBe(4); // the whole extent, once
+    expect(__viewWork.rowsRebuilt).toBe(4); // from row 0, the first auto-fitted row, once
     expect(rowTop(s, 3)).toBe(0 + 23.3 + (13.2 * 96) / 72 + (13.2 * 96) / 72); // exact prefix sum
     __viewWork.rowsRebuilt = 0;
     setRowHeightOverrides(s, [[3, 31]]);
     expect(__viewWork.rowsRebuilt).toBe(1);
+  });
+
+  it("the one-time rebuild starts at the first auto-fitted row, or earlier when the override changes an earlier row", () => {
+    const sheet: SheetIn = { name: "S", rows: Array.from({ length: 10 }, (_, i) => [i]), rowProps: [] };
+    for (let r = 0; r < 10; r++) sheet.rowProps![r] = r === 6 ? undefined : { height: 13.2 };
+    const s = plain(sheet);
+    setRowHeights(s, [[6, 23.3]]);
+    setColWidths(s, [[0, 10]]);
+    expect(__viewWork.rowsRebuilt).toBe(4); // rows 6 to 9
+    const t = plain(sheet);
+    setRowHeights(t, [[6, 23.3]]);
+    __viewWork.rowsRebuilt = 0;
+    setRowHeightOverrides(t, [[2, 30]]);
+    expect(__viewWork.rowsRebuilt).toBe(8); // rows 2 to 9
+    let want = 0;
+    for (let r = 0; r < 10; r++) want += r === 2 ? 30 : r === 6 ? 23.3 : (13.2 * 96) / 72;
+    expect(rowTop(t, 10)).toBe(want);
+  });
+
+  it("once an override has been set, offsets stay exact sums, also after the overrides are removed", () => {
+    for (const remove of ["clear", "null"] as const) {
+      const s = plain({ name: "S", rows: [[1], [2], [3], [4]], rowProps: [undefined, { height: 13.2 }, { height: 13.2 }, { height: 13.2 }] });
+      setRowHeights(s, [[0, 23.3]]);
+      expect(rowTop(s, 3)).toBe(58.499999999999986); // 2.7.4's arithmetic
+      setColWidths(s, [[0, 100]]);
+      expect(rowTop(s, 3)).toBe(58.5);
+      if (remove === "clear") clearViewOverrides(s);
+      else setColWidths(s, [[0, null]]);
+      expect(hasViewOverrides(s)).toBe(false);
+      setRowHeights(s, [[0, 31.7]]);
+      // 2.7.4 gives 49.29999999999999, 66.89999999999998 and 84.49999999999997 for the same two auto-fit calls.
+      expect([1, 2, 3, 4].map((r) => rowTop(s, r))).toEqual([31.7, 49.3, 66.9, 84.5]);
+    }
   });
 
   it("a column override after auto-fit makes the row offsets exact too", () => {

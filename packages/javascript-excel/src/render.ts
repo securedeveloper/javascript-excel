@@ -498,17 +498,25 @@ function rebuildCols(st: State, first: number, last: number): void {
   if (rebuild(st.colLefts, st.cols, first, last, (c) => colPx(st, c), false)) st.cells.clear();
 }
 /**
- * After an override changed rows `first … last`: rebuilds the row offsets from there, or every row offset
- * from the exact heights when auto-fit has changed them incrementally (see `rowsExact`).
+ * After an override changed rows `first … last`: rebuilds the row offsets from there, or, when auto-fit has
+ * changed them incrementally (see `rowsExact`), from the exact heights onwards from the first changed or
+ * first auto-fitted row.
  */
 function rowsChanged(st: State, first: number, last: number): void {
   if (st.rowsExact) rebuildRows(st, first, last);
-  else exactRows(st);
+  else exactRows(st, first);
 }
-/** Makes every row offset the exact prefix sum of the row heights (once, after 2.7-style auto-fit). */
-function exactRows(st: State): void {
+/**
+ * Makes every row offset the exact prefix sum of the row heights (once, after 2.7-style auto-fit). The
+ * incremental rebuild in `setRowHeightsPlain` only writes offsets after its first updated row, and every
+ * updated row is kept in `fit` (never removed), so the offsets up to the lowest row in `fit` were last
+ * written by createRenderSheet or by an exact rebuild: they are exact, and the rebuild starts there.
+ */
+function exactRows(st: State, from = Number.POSITIVE_INFINITY): void {
   if (st.rowsExact) return;
-  rebuildRows(st, 0, st.rows - 1);
+  let first = from;
+  for (const r of st.fit.keys()) if (r < first) first = r;
+  if (first < st.rows) rebuildRows(st, first, st.rows - 1);
   st.rowsExact = true;
 }
 const hasOverrides = (st: State): boolean => st.colW !== null || st.colHid !== null || st.rowH !== null || st.rowHid !== null || st.order !== null;
