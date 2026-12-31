@@ -255,7 +255,9 @@ function clampColWidthPx(px: unknown, defaultPx: number, mdw: number): number {
 export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, options: RenderOptions = {}): RenderSheet {
   const sh = workbook.sheets[sheet];
   if (!sh) throw new RangeError(`Sheet index ${sheet} does not exist.`);
-  const mdw = clampMaxDigitWidth(options.maxDigitWidth);
+  // In-range values are used directly; only others go through the clamp functions.
+  const mdwIn = options.maxDigitWidth;
+  const mdw = mdwIn === undefined ? 7 : clampMaxDigitWidth(mdwIn);
   // Used range: the reader's dimension, else the cells; merges and frozen panes extend it.
   let usedRows = 0;
   let usedCols = 0;
@@ -284,25 +286,33 @@ export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, 
     }
   }
   const freeze = sh.view?.freeze;
-  const rows = Math.min(MAX_ROWS, Math.max(usedRows, clampFreeze(freeze?.rows, MAX_ROWS)) + clampMargin(options.margin?.rows, 50));
-  const cols = Math.min(MAX_COLS, Math.max(usedCols, clampFreeze(freeze?.cols, MAX_COLS)) + clampMargin(options.margin?.cols, 10));
+  const fr = freeze?.rows;
+  const fc = freeze?.cols;
+  const freezeRows = fr === undefined ? 0 : Number.isInteger(fr) && fr >= 0 && fr <= MAX_ROWS ? fr : clampFreeze(fr, MAX_ROWS);
+  const freezeCols = fc === undefined ? 0 : Number.isInteger(fc) && fc >= 0 && fc <= MAX_COLS ? fc : clampFreeze(fc, MAX_COLS);
+  const mr = options.margin?.rows;
+  const mc = options.margin?.cols;
+  const rows = Math.min(MAX_ROWS, Math.max(usedRows, freezeRows) + (mr === undefined ? 50 : clampMargin(mr, 50)));
+  const cols = Math.min(MAX_COLS, Math.max(usedCols, freezeCols) + (mc === undefined ? 10 : clampMargin(mc, 10)));
 
-  const defaultRowPt = clampDefaultRowHeightPt(sh.defaultRowHeight);
+  const dr = sh.defaultRowHeight;
+  const defaultRowPt = dr === undefined ? 15 : typeof dr === "number" && dr > 0 && dr <= 409 ? dr : clampDefaultRowHeightPt(dr);
   const defaultRowPx = (defaultRowPt * 96) / 72;
   const rowTops = new Float64Array(rows + 1);
   for (let r = 0; r < rows; r++) {
     const p = sh.rowProps?.[r];
-    const h = p?.hidden ? 0 : p?.height !== undefined ? (clampRowHeightPt(p.height, defaultRowPt) * 96) / 72 : defaultRowPx;
+    const h = p?.hidden ? 0 : p?.height !== undefined ? ((typeof p.height === "number" && p.height >= 0 && p.height <= 409 ? p.height : clampRowHeightPt(p.height, defaultRowPt)) * 96) / 72 : defaultRowPx;
     rowTops[r + 1] = rowTops[r]! + Math.max(0, h);
   }
-  const defaultColChars = clampDefaultColWidthChars(sh.defaultColWidth);
+  const dc = sh.defaultColWidth;
+  const defaultColChars = dc === undefined ? 8.43 : typeof dc === "number" && dc > 0 && dc <= 255 ? dc : clampDefaultColWidthChars(dc);
   const defaultColPx = charsToPx(defaultColChars, mdw);
   const colLefts = new Float64Array(cols + 1);
   for (let c = 0; c < cols; c++) {
     const p = sh.colProps?.[c];
     let w = defaultColPx;
     if (p?.hidden) w = 0;
-    else if (typeof p?.width === "number") w = charsToPx(clampColWidthChars(p.width, defaultColChars), mdw);
+    else if (typeof p?.width === "number") w = charsToPx(p.width >= 0 && p.width <= 255 ? p.width : clampColWidthChars(p.width, defaultColChars), mdw);
     else if (p?.width && typeof p.width === "object")
       w = "wpx" in p.width ? clampColWidthPx(p.width.wpx, defaultColPx, mdw) : charsToPx(clampColWidthChars(p.width.wch, defaultColChars), mdw);
     colLefts[c + 1] = colLefts[c]! + w;
