@@ -1561,6 +1561,12 @@ export interface RangeRef { start: CellRef; end: CellRef }       // inclusive, s
 - **Extent.** The used range is the sheet's `dimension` (or the cells, merges, row and column properties present), plus the margin. Indices outside the extent are clamped.
 - **Row heights.** A row's height in points becomes CSS pixels as `pt × 96 / 72`. Missing heights use `sheet.defaultRowHeight`, else 15 pt.
 - **Column widths.** A width in characters becomes pixels with the file-width formula and `maxDigitWidth` (§3.3). Missing widths use `sheet.defaultColWidth`, else 8.43 characters (64 px at the default 7).
+- **Limits** (since 2.8.0). Sizes are clamped to Excel's limits (§11.1), so every offset and size is a finite number of pixels. The workbook model itself is not changed: `read()` still returns the file's numbers.
+  - Row height: not finite gives the default row height; below 0 gives 0; above 409 pt gives 409 pt (545.33 px).
+  - Default row height: not finite, or 0 or less, gives 15 pt; above 409 pt gives 409 pt.
+  - Column width in characters (a number or `{ wch }`): not finite gives the default column width; below 0 gives 0; above 255 gives 255 (1,790 px at the default `maxDigitWidth` of 7). `{ wpx }` is clamped the same way, in pixels, to the pixel width of 255 characters.
+  - Default column width: not finite, or 0 or less, gives 8.43 characters; above 255 gives 255.
+  - Sizes inside these limits are unchanged.
 - **Hidden rows and columns.** Hidden, or width/height 0, means size 0. `rowAt`/`colAt` never return a hidden index.
 - **Cost.** Offsets are prefix sums, built once in O(rows + columns) (`Float64Array`). `rowTop`/`colLeft` are O(1), and `rowAt`/`colAt` are O(log n).
 - **Auto-fit** (react-xlsx-viewer decision Q11). Excel fits rows without a stored height to their content (wrapped, rotated or larger text) when it opens a file. The render model can't measure text, so the viewer measures and calls `setRowHeights` with CSS px at zoom 100 %.
