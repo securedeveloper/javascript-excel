@@ -3,6 +3,11 @@
  * exactly as an unchanged createRenderSheet does on a copy of the workbook with the same sizes, hidden
  * flags and row order written into the model itself. Seeded; VIEW_FUZZ_SEQUENCES sets the count
  * (default 300) and VIEW_FUZZ_SEED the first seed.
+ *
+ * Offsets are compared exactly whenever an override is set. While none is, auto-fit keeps 2.7.4's
+ * incremental arithmetic on purpose (pinned bit for bit in view-overrides.autofit.test.ts), which can
+ * differ from a from-scratch prefix sum in the last bits: there offsets may differ by at most 1e-9 px,
+ * and hit testing is sampled away from row boundaries.
  */
 import { describe, expect, it } from "vitest";
 import { decodeRange, encodeRange, type Cell, type CellInput, type ColumnProps, type RowProps, type Style, type Workbook } from "../../src/index";
@@ -22,6 +27,7 @@ import {
   rangeStats,
   renderCell,
   rowAt,
+  rowHeight,
   rowTop,
   setColWidths,
   setHiddenCols,
@@ -236,12 +242,20 @@ function compare(s: RenderSheet, ref: RenderSheet, m: Model, rnd: Rand, where: s
   };
   const ext = sheetExtent(s);
   if (json(ext) !== json(sheetExtent(ref))) fail("extent", ext, sheetExtent(ref));
-  for (let r = 0; r <= ext.rows; r++) if (rowTop(s, r) !== rowTop(ref, r)) fail(`rowTop ${r}`, rowTop(s, r), rowTop(ref, r));
+  let exact = true;
+  for (let r = 0; r <= ext.rows; r++) {
+    if (rowTop(s, r) === rowTop(ref, r)) continue;
+    exact = false;
+    if (hasViewOverrides(s) || !(Math.abs(rowTop(s, r) - rowTop(ref, r)) <= 1e-9)) fail(`rowTop ${r}`, rowTop(s, r), rowTop(ref, r));
+  }
   for (let c = 0; c <= ext.cols; c++) if (colLeft(s, c) !== colLeft(ref, c)) fail(`colLeft ${c}`, colLeft(s, c), colLeft(ref, c));
   const totalH = rowTop(s, ext.rows);
   const totalW = colLeft(s, ext.cols);
-  const ys = [-5, 0, totalH, totalH + 5];
-  for (let r = 0; r < ext.rows; r++) ys.push(rowTop(s, r), rowTop(s, r) - 0.5);
+  const ys = [-5, 0, totalH + 5];
+  if (exact) {
+    ys.push(totalH);
+    for (let r = 0; r < ext.rows; r++) ys.push(rowTop(s, r), rowTop(s, r) - 0.5);
+  } else for (let r = 0; r < ext.rows; r++) if (rowHeight(s, r) > 0.01) ys.push(rowTop(s, r) + rowHeight(s, r) / 2);
   for (let i = 0; i < 20; i++) ys.push(rnd.next() * (totalH + 10) - 5);
   for (const y of ys) if (rowAt(s, y) !== rowAt(ref, y)) fail(`rowAt ${y}`, rowAt(s, y), rowAt(ref, y));
   const xs = [-5, 0, totalW, totalW + 5];
@@ -355,17 +369,23 @@ function runSequence(seed: number): number {
       const list: Array<[number, number]> = [];
       for (let i = rnd.int(1, 4); i > 0; i--) list.push([rowIndex(), rnd.int(0, 700)]);
       where += ` setRowHeights ${json(list)}`;
+      // Each entry is compared with the row's height before the call, as 2.7.4 does; without overrides that
+      // height is read back from the offsets (2.7.4's arithmetic), else it is the exact one.
+      const plain = !hasViewOverrides(s);
+      const before = Array.from({ length: R }, (_, r) => rowHeight(s, r));
       setRowHeights(s, list);
+      const updates = new Map<number, number>();
       for (const [r, px] of list) {
         if (!valid(r, R)) continue;
         const f = mFile(m, r);
         if (sh.rowProps?.[f]?.height !== undefined || m.rowH.has(f)) continue;
         if (m.rowHid.get(f) ?? sh.rowProps?.[f]?.hidden) continue;
-        const current = m.fit.get(f) ?? defaultPx;
+        const current = plain ? before[r]! : (m.fit.get(f) ?? defaultPx);
         if (current === 0) continue;
         const next = Math.min(MAX_ROW_PX, Math.max(defaultPx, px));
-        if (next !== current) m.fit.set(f, next);
+        if (next !== current) updates.set(f, next);
       }
+      for (const [f, px] of updates) m.fit.set(f, px);
     } else if (op === 7 || op === 8) {
       if (rnd.chance(0.15)) {
         where += " setRowOrder null";

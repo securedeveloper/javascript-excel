@@ -197,8 +197,13 @@ interface State {
   /** Row hidden overrides by file row: 0 none, 1 hidden, 2 shown. */
   rowHid: Int8Array | null;
   rowHidn: number;
-  /** Auto-fitted heights (`setRowHeights`) in px by file row; NaN: none. Not an override. */
-  fit: Float64Array | null;
+  /** Auto-fitted heights (`setRowHeights`) in px by file row, sparse. Not an override. */
+  fit: Map<number, number>;
+  /**
+   * False once `setRowHeights` has changed the offsets incrementally (2.7's arithmetic, kept while no
+   * override exists): the first override then rebuilds every row offset from the exact heights.
+   */
+  rowsExact: boolean;
   /** Row order: the file row at view row orderStart + i, and the reverse; null when the file's order applies. */
   order: Int32Array | null;
   inv: Int32Array | null;
@@ -367,7 +372,8 @@ export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, 
     rowHn: 0,
     rowHid: null,
     rowHidn: 0,
-    fit: null,
+    fit: new Map(),
+    rowsExact: true,
     order: null,
     inv: null,
     orderStart: 0,
@@ -441,9 +447,9 @@ function fileRowPx(st: State, f: number): number {
     const h = p.height;
     return Math.max(0, ((typeof h === "number" && h >= 0 && h <= 409 ? h : clampRowHeightPt(h, st.defaultRowPt)) * 96) / 72);
   }
-  if (st.fit !== null) {
-    const a = st.fit[f]!;
-    if (a === a) return a;
+  if (st.fit.size !== 0) {
+    const a = st.fit.get(f);
+    if (a !== undefined) return a;
   }
   return Math.max(0, st.defaultRowPx);
 }
@@ -491,6 +497,21 @@ function rebuildRows(st: State, first: number, last: number): void {
 function rebuildCols(st: State, first: number, last: number): void {
   if (rebuild(st.colLefts, st.cols, first, last, (c) => colPx(st, c), false)) st.cells.clear();
 }
+/**
+ * After an override changed rows `first … last`: rebuilds the row offsets from there, or every row offset
+ * from the exact heights when auto-fit has changed them incrementally (see `rowsExact`).
+ */
+function rowsChanged(st: State, first: number, last: number): void {
+  if (st.rowsExact) rebuildRows(st, first, last);
+  else exactRows(st);
+}
+/** Makes every row offset the exact prefix sum of the row heights (once, after 2.7-style auto-fit). */
+function exactRows(st: State): void {
+  if (st.rowsExact) return;
+  rebuildRows(st, 0, st.rows - 1);
+  st.rowsExact = true;
+}
+const hasOverrides = (st: State): boolean => st.colW !== null || st.colHid !== null || st.rowH !== null || st.rowHid !== null || st.order !== null;
 
 export function rowTop(s: RenderSheet, row: number): number {
   const st = state(s);
@@ -530,6 +551,9 @@ export function hasStoredRowHeight(s: RenderSheet, row: number): boolean {
  */
 export function setRowHeights(s: RenderSheet, heights: ReadonlyArray<readonly [row: number, px: number]>): boolean {
   const st = state(s);
+  if (!hasOverrides(st)) return setRowHeightsPlain(st, heights);
+  // With overrides: heights compared with each row's height before the call, as below; offsets rebuilt exactly.
+  const updates = new Map<number, number>();
   let first = Number.POSITIVE_INFINITY;
   let last = -1;
   for (const [row, px] of heights) {
@@ -541,14 +565,44 @@ export function setRowHeights(s: RenderSheet, heights: ReadonlyArray<readonly [r
     if (current === 0) continue;
     const next = Math.min(MAX_ROW_PX, Math.max(st.defaultRowPx, px));
     if (next !== current) {
-      if (st.fit === null) st.fit = new Float64Array(st.rows).fill(Number.NaN);
-      st.fit[f] = next;
+      updates.set(f, next);
       if (row < first) first = row;
       if (row > last) last = row;
     }
   }
-  if (last < 0) return false;
+  if (updates.size === 0) return false;
+  for (const [f, px] of updates) st.fit.set(f, px);
   rebuildRows(st, first, last);
+  return true;
+}
+
+/** `setRowHeights` without any override: 2.7's algorithm, unchanged, plus a record of the fitted heights. */
+function setRowHeightsPlain(st: State, heights: ReadonlyArray<readonly [row: number, px: number]>): boolean {
+  const tops = st.rowTops;
+  const updates = new Map<number, number>();
+  let first = Number.POSITIVE_INFINITY;
+  for (const [row, px] of heights) {
+    if (!(Number.isInteger(row) && row >= 0 && row < st.rows) || !Number.isFinite(px)) continue;
+    const props = st.sh.rowProps?.[row];
+    if (props?.hidden || props?.height !== undefined) continue;
+    const current = tops[row + 1]! - tops[row]!;
+    if (current === 0) continue;
+    const next = Math.min(MAX_ROW_PX, Math.max(st.defaultRowPx, px));
+    if (next !== current) {
+      updates.set(row, next);
+      if (row < first) first = row;
+    }
+  }
+  if (updates.size === 0) return false;
+  // Rebuild the prefix sums from the first changed row, reading each old height before it is overwritten.
+  let oldTop = tops[first]!;
+  for (let r = first; r < st.rows; r++) {
+    const oldNext = tops[r + 1]!;
+    tops[r + 1] = tops[r]! + (updates.get(r) ?? oldNext - oldTop);
+    oldTop = oldNext;
+  }
+  for (const [row, px] of updates) st.fit.set(row, px);
+  st.rowsExact = false;
   return true;
 }
 
@@ -611,6 +665,7 @@ export function setColWidths(s: RenderSheet, widths: ReadonlyArray<readonly [col
   }
   if (last < 0) return false;
   if (st.colWn === 0) st.colW = null;
+  exactRows(st);
   rebuildCols(st, first, last);
   return true;
 }
@@ -642,7 +697,7 @@ export function setRowHeightOverrides(s: RenderSheet, heights: ReadonlyArray<rea
   }
   if (last < 0) return false;
   if (st.rowHn === 0) st.rowH = null;
-  rebuildRows(st, first, last);
+  rowsChanged(st, first, last);
   return true;
 }
 
@@ -675,9 +730,10 @@ function setHidden(
   if (last < 0) return false;
   if (rows) {
     if (st.rowHidn === 0) st.rowHid = null;
-    rebuildRows(st, first, last);
+    rowsChanged(st, first, last);
   } else {
     if (st.colHidn === 0) st.colHid = null;
+    exactRows(st);
     rebuildCols(st, first, last);
   }
   return true;
@@ -761,7 +817,7 @@ export function setRowOrder(s: RenderSheet, order: { start: number; rows: ArrayL
   st.cells.clear();
   const newEnd = next === null ? -1 : start + next.length - 1;
   const first = Math.min(old === null ? Number.POSITIVE_INFINITY : oldStart, next === null ? Number.POSITIVE_INFINITY : start);
-  rebuildRows(st, first, Math.max(oldEnd, newEnd));
+  rowsChanged(st, first, Math.max(oldEnd, newEnd));
   return true;
 }
 
@@ -780,15 +836,15 @@ export function viewRow(s: RenderSheet, fileRow: number): number {
 
 /** True when any width, height, hidden flag or row order is overridden. Auto-fitted heights don't count. */
 export function hasViewOverrides(s: RenderSheet): boolean {
-  const st = state(s);
-  return st.colW !== null || st.colHid !== null || st.rowH !== null || st.rowHid !== null || st.order !== null;
+  return hasOverrides(state(s));
 }
 /** Removes every override and the row order, restoring the file's view (auto-fitted heights stay). Returns true when anything changed. */
 export function clearViewOverrides(s: RenderSheet): boolean {
   if (!hasViewOverrides(s)) return false;
   const st = state(s);
-  const rowsChanged = st.rowH !== null || st.rowHid !== null || st.order !== null;
-  const colsChanged = st.colW !== null || st.colHid !== null;
+  // The first index any override touches: a row override at file row f shows at view row f or inside the ordered range.
+  const firstRow = Math.min(st.order === null ? Number.POSITIVE_INFINITY : st.orderStart, firstSet(st.rowH), firstSet(st.rowHid));
+  const firstCol = Math.min(firstSet(st.colW), firstSet(st.colHid));
   st.colW = null;
   st.colWn = 0;
   st.colHid = null;
@@ -801,9 +857,20 @@ export function clearViewOverrides(s: RenderSheet): boolean {
   st.inv = null;
   st.orderStart = 0;
   st.cells.clear();
-  if (rowsChanged) rebuildRows(st, 0, st.rows - 1);
-  if (colsChanged) rebuildCols(st, 0, st.cols - 1);
+  if (firstRow < st.rows) rebuildRows(st, firstRow, st.rows - 1);
+  if (firstCol < st.cols) rebuildCols(st, firstCol, st.cols - 1);
   return true;
+}
+
+/** The first index with an entry (a size: not NaN; a flag: not 0); Infinity for none. */
+function firstSet(a: Float64Array | Int8Array | null): number {
+  if (a === null) return Number.POSITIVE_INFINITY;
+  const flags = a instanceof Int8Array;
+  for (let i = 0; i < a.length; i++) {
+    const v = a[i]!;
+    if (flags ? v !== 0 : v === v) return i;
+  }
+  return Number.POSITIVE_INFINITY;
 }
 
 /** Sort ranks in Excel's ascending order; empty cells go last in both directions. */
