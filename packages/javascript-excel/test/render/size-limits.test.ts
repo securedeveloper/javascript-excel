@@ -15,6 +15,8 @@ const EPS = 1e-6;
 /** Every number the geometry reports for the sheet, checked against the limits. */
 function checkGeometry(s: RenderSheet, maxColPx: number): void {
   const { rows, cols } = sheetExtent(s);
+  expect(Number.isInteger(rows) && rows > 0).toBe(true);
+  expect(Number.isInteger(cols) && cols > 0).toBe(true);
   for (let r = 0; r <= rows; r++) {
     const top = rowTop(s, r);
     expect(Number.isFinite(top)).toBe(true);
@@ -118,6 +120,30 @@ describe("render: sizes outside Excel's limits are clamped (JSE-97)", () => {
     expect(colWidth(s, 0)).toBe(0);
   });
 
+  // maxDigitWidth: not a finite number above 0 gives 7; a finite one is kept within [1, 1000] px.
+  const base = { rows: [[1, 2], [3, 4]], colProps: [{ width: 20 }, { width: 1e6 }] };
+  const mdwCases: Array<[unknown, number]> = [[0, 7], [-7, 7], [NaN, 7], [Infinity, 7], [-Infinity, 7], ["7", 7], [null, 7], [1e308, 1000], [1e-320, 1], [7.5, 7.5]];
+  it.each(mdwCases)("maxDigitWidth %s is used as %s", (mdw, used) => {
+    const s = rs(base, { maxDigitWidth: mdw });
+    const ref = rs(base, { maxDigitWidth: used });
+    checkGeometry(s, colWidth(ref, 1));
+    const { cols } = sheetExtent(s);
+    for (let c = 0; c <= cols; c++) expect(colLeft(s, c)).toBe(colLeft(ref, c));
+  });
+
+  // margin: missing gives the default (50 rows, 10 columns); not a finite number of 0 or more gives 0;
+  // a fraction is truncated.
+  const marginCases: Array<[unknown, number]> = [[NaN, 0], [Infinity, 0], [-Infinity, 0], [-1, 0], [1.5, 1], ["2", 0], [null, -1], [undefined, -1], [0, 0], [3, 3], [1e308, 1e308]];
+  it.each(marginCases)("margin %s on each side", (m, extra) => {
+    const s = rs(base, { margin: { rows: m, cols: m } });
+    const { rows, cols } = sheetExtent(s);
+    if (extra === 1e308) expect([rowTop(s, rows), colLeft(s, cols)].every(Number.isFinite)).toBe(true);
+    else checkGeometry(s, MAX_COL_PX);
+    if (extra === -1) expect([rows, cols]).toEqual([2 + 50, 2 + 10]);
+    else if (extra === 1e308) expect([rows, cols]).toEqual([1_048_576, 16_384]);
+    else expect([rows, cols]).toEqual([2 + extra, 2 + extra]);
+  });
+
   it("2,000 seeded sheets: every reported number is finite and inside the limits", () => {
     let seed = 97;
     const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
@@ -126,7 +152,10 @@ describe("render: sizes outside Excel's limits are clamped (JSE-97)", () => {
     const rowPt = () => pick([rnd() * 409, 409, 409.0001, 408.99, 410, 0.01, ...special]);
     const colChars = () => pick([rnd() * 255, 255, 255.0001, 254.99, 256, 0.01, 8.43, ...special]);
     const colPx = (max: number) => pick([rnd() * max, max, max + 0.5, max - 1, 1, ...special]);
-    const mdws = [7, 6, 8, 11];
+    const mdws: unknown[] = [7, 6, 7.5, 8, 11, 0, -7, NaN, Infinity, -Infinity, 1e308, "7", null, undefined];
+    const margins: unknown[] = [0, 1, 2, 1.5, NaN, Infinity, -1, "2", null];
+    const usedMargin = (m: unknown, fallback: number) =>
+      m === undefined || m === null ? fallback : typeof m === "number" && Number.isFinite(m) && m >= 0 ? Math.trunc(m) : 0;
     for (let i = 0; i < 2000; i++) {
       const mdw = pick(mdws);
       const max = colWidth(rs({ rows: [[1]], colProps: [{ width: 255 }] }, { maxDigitWidth: mdw }), 0);
@@ -144,13 +173,17 @@ describe("render: sizes outside Excel's limits are clamped (JSE-97)", () => {
       };
       if (rnd() < 0.5) sheet.defaultRowHeight = rowPt();
       if (rnd() < 0.5) sheet.defaultColWidth = colChars();
-      const s = rs(sheet, { maxDigitWidth: mdw, margin: { rows: 2, cols: 2 } });
+      const margin = { rows: pick(margins), cols: pick(margins) };
+      const s = rs(sheet, { maxDigitWidth: mdw, margin });
       checkGeometry(s, max);
       // Rows and columns without a size of their own use a default that is never 0 (a positive default far
       // below a pixel, such as 1e-300 pt, is kept as given and may vanish in the offset sums).
       const { rows, cols } = sheetExtent(s);
-      if (!(sheet.defaultRowHeight! > 0 && sheet.defaultRowHeight! < 1e-6)) expect(rowHeight(s, rows - 1)).toBeGreaterThan(0);
-      expect(colWidth(s, cols - 1)).toBeGreaterThan(0);
+      expect(rows).toBe(nRows + usedMargin(margin.rows, 50));
+      expect(cols).toBe(nCols + usedMargin(margin.cols, 10));
+      const tinyDefault = sheet.defaultRowHeight! > 0 && sheet.defaultRowHeight! < 1e-6;
+      if (rows > nRows && !tinyDefault) expect(rowHeight(s, rows - 1)).toBeGreaterThan(0);
+      if (cols > nCols) expect(colWidth(s, cols - 1)).toBeGreaterThan(0);
     }
   });
 });

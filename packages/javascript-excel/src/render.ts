@@ -228,6 +228,18 @@ function clampColWidthChars(chars: unknown, defaultChars: number): number {
   return Math.min(255, Math.max(0, chars));
 }
 
+/** The `maxDigitWidth` option in px: 7 when not a finite number above 0, else within [1, 1000]. */
+function clampMaxDigitWidth(px: unknown): number {
+  if (typeof px !== "number" || !Number.isFinite(px) || px <= 0) return 7;
+  return Math.min(1000, Math.max(1, px));
+}
+
+/** A `margin` side: `fallback` when missing, 0 when not a finite number of 0 or more, else truncated to an integer. */
+function clampMargin(n: unknown, fallback: number): number {
+  if (n === undefined || n === null) return fallback;
+  return typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0;
+}
+
 /** A column width in px (`wpx`): `defaultPx` when not finite, else within [0, the px width of 255 characters]. */
 function clampColWidthPx(px: unknown, defaultPx: number, mdw: number): number {
   if (typeof px !== "number" || !Number.isFinite(px)) return defaultPx;
@@ -238,7 +250,7 @@ function clampColWidthPx(px: unknown, defaultPx: number, mdw: number): number {
 export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, options: RenderOptions = {}): RenderSheet {
   const sh = workbook.sheets[sheet];
   if (!sh) throw new RangeError(`Sheet index ${sheet} does not exist.`);
-  const mdw = options.maxDigitWidth ?? 7;
+  const mdw = clampMaxDigitWidth(options.maxDigitWidth);
   // Used range: the reader's dimension, else the cells; merges and frozen panes extend it.
   let usedRows = 0;
   let usedCols = 0;
@@ -267,8 +279,8 @@ export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, 
     }
   }
   const freeze = sh.view?.freeze;
-  const rows = Math.min(MAX_ROWS, Math.max(usedRows, freeze?.rows ?? 0) + Math.max(0, options.margin?.rows ?? 50));
-  const cols = Math.min(MAX_COLS, Math.max(usedCols, freeze?.cols ?? 0) + Math.max(0, options.margin?.cols ?? 10));
+  const rows = Math.min(MAX_ROWS, Math.max(usedRows, freeze?.rows ?? 0) + clampMargin(options.margin?.rows, 50));
+  const cols = Math.min(MAX_COLS, Math.max(usedCols, freeze?.cols ?? 0) + clampMargin(options.margin?.cols, 10));
 
   const defaultRowPt = clampDefaultRowHeightPt(sh.defaultRowHeight);
   const defaultRowPx = (defaultRowPt * 96) / 72;
