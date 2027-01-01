@@ -490,14 +490,24 @@ describe("JSE-98 file sizes outside Excel's limits", () => {
   });
 
   it("an override set after auto-fit rebuilds rows with the clamped file heights", () => {
+    // Row 0 has no stored height and is auto-fitted, so the one-time exact rebuild starts there and
+    // recomputes every out-of-range row after it.
+    const fitFirst = (dr: number | undefined, dc: number | undefined): SheetIn => {
+      const base = sheet(dr, dc);
+      return { ...base, rows: [["fit"], ...base.rows], rowProps: [{}, ...(base.rowProps ?? [])] };
+    };
+    const heights = (s: RenderSheet): number[] => Array.from({ length: sheetExtent(s).rows }, (_, r) => rowHeight(s, r));
     for (const [dr, dc, mdw] of cases) {
-      const fresh = rs(sheet(dr, dc), { maxDigitWidth: mdw });
-      setRowHeights(fresh, [[6, 40]]);
-      const s = rs(sheet(dr, dc), { maxDigitWidth: mdw });
-      setRowHeights(s, [[6, 40]]);
-      setColWidths(s, [[0, 10]]);
+      const fresh = rs(fitFirst(dr, dc), { maxDigitWidth: mdw });
+      const s = rs(fitFirst(dr, dc), { maxDigitWidth: mdw });
+      expect(setRowHeights(fresh, [[0, 40]])).toBe(setRowHeights(s, [[0, 40]]));
+      expect(setColWidths(s, [[0, 10]])).toBe(true);
       expect(finite(tops(s))).toBe(true);
-      expect(tops(s)).toEqual(tops(fresh));
+      const got = heights(s);
+      const want = heights(fresh);
+      expect(got.length).toBe(want.length);
+      for (let r = 0; r < want.length; r++) expect(got[r]).toBeCloseTo(want[r]!, 9);
+      expect(rowHeight(s, 2)).toBeCloseTo(MAX_ROW_PX, 9);
       clearViewOverrides(s);
       expect(lefts(s)).toEqual(lefts(fresh));
     }
