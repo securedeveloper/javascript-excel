@@ -204,7 +204,7 @@ export interface Cell {
   value?: CellValue | null | undefined;
   /** Formula text without the leading `=`. A leading `=` is accepted on write and stripped. */
   formula?: string | undefined;
-  /** Array formula (CSE) range, e.g. `'D1:D3'`; set on the anchor cell only. */
+  /** Array formula (CSE) range, e.g. `'D1:D3'`; set on the anchor cell only. The range starts at this cell; written in normal form. */
   arrayRef?: string | undefined;
   /**
    * Reader: always set; describes `value` (for formulas, the cached value).
