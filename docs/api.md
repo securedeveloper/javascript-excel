@@ -1561,6 +1561,16 @@ export interface RangeRef { start: CellRef; end: CellRef }       // inclusive, s
 - **Extent.** The used range is the sheet's `dimension` (or the cells, merges, row and column properties present), plus the margin. Indices outside the extent are clamped.
 - **Row heights.** A row's height in points becomes CSS pixels as `pt × 96 / 72`. Missing heights use `sheet.defaultRowHeight`, else 15 pt.
 - **Column widths.** A width in characters becomes pixels with the file-width formula and `maxDigitWidth` (§3.3). Missing widths use `sheet.defaultColWidth`, else 8.43 characters (64 px at the default 7).
+- **Limits** (since 2.8.0). Sizes are clamped to Excel's limits (§11.1), so every offset and size is a finite number of pixels. The workbook model itself is not changed: `read()` still returns the file's numbers.
+  - Row height: not finite gives the default row height; below 0 gives 0; above 409 pt gives 409 pt (545.33 px).
+  - Default row height: not finite, or 0 or less, gives 15 pt; above 409 pt gives 409 pt.
+  - Column width in characters (a number or `{ wch }`): not finite gives the default column width; below 0 gives 0; above 255 gives 255 (1,790 px at the default `maxDigitWidth` of 7). `{ wpx }` is clamped the same way, in pixels, to the pixel width of 255 characters.
+  - Default column width: not finite, or 0 or less, gives 8.43 characters; above 255 gives 255.
+  - A size that is not a number (for example `height: "20"`, `height: null` or `{ wpx: "100" }` in a workbook built in code) counts as not finite and gives the default.
+  - A positive default row height below what a pixel can hold (such as 1e-300 pt) is kept as given, so rows that use it have no visible height.
+  - Options: a `maxDigitWidth` that is not a finite number above 0 gives 7; a finite one is kept within [1, 1000] px. A `margin` side that is missing gives the default; one that is `NaN` or negative gives 0; a fraction is truncated to an integer; a margin beyond the sheet, `Infinity` included, reaches the sheet's last row or column. The extent is always a whole number of rows and columns.
+  - Frozen panes (`sheet.view.freeze`), where they extend the extent and in `sheetSettings`: a row or column count that is not a finite number of 0 or more gives 0; a fraction is truncated; a count beyond the sheet is capped at 1,048,576 rows or 16,384 columns.
+  - Sizes and options inside these limits are unchanged.
 - **Hidden rows and columns.** Hidden, or width/height 0, means size 0. `rowAt`/`colAt` never return a hidden index.
 - **Cost.** Offsets are prefix sums, built once in O(rows + columns) (`Float64Array`). `rowTop`/`colLeft` are O(1), and `rowAt`/`colAt` are O(log n).
 - **Auto-fit** (react-xlsx-viewer decision Q11). Excel fits rows without a stored height to their content (wrapped, rotated or larger text) when it opens a file. The render model can't measure text, so the viewer measures and calls `setRowHeights` with CSS px at zoom 100 %.

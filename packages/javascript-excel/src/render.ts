@@ -201,11 +201,63 @@ function charsToPx(chars: number, mdw: number): number {
   return Math.trunc(((256 * fileWidth + Math.trunc(128 / mdw)) / 256) * mdw);
 }
 
+// Sizes are clamped to Excel's limits (409 pt rows, 255-character columns) so that the geometry is always
+// finite. In-range sizes pass through unchanged; the model itself keeps what the file says.
+
+/** A sheet's default row height in points: 15 when not finite or 0 or less, at most 409. */
+function clampDefaultRowHeightPt(pt: unknown): number {
+  if (typeof pt !== "number" || !Number.isFinite(pt) || pt <= 0) return 15;
+  return Math.min(409, pt);
+}
+
+/** A row height in points: `defaultPt` when not finite, else within [0, 409]. */
+function clampRowHeightPt(pt: unknown, defaultPt: number): number {
+  if (typeof pt !== "number" || !Number.isFinite(pt)) return defaultPt;
+  return Math.min(409, Math.max(0, pt));
+}
+
+/** A sheet's default column width in characters: 8.43 when not finite or 0 or less, at most 255. */
+function clampDefaultColWidthChars(chars: unknown): number {
+  if (typeof chars !== "number" || !Number.isFinite(chars) || chars <= 0) return 8.43;
+  return Math.min(255, chars);
+}
+
+/** A column width in characters (a number or `wch`): `defaultChars` when not finite, else within [0, 255]. */
+function clampColWidthChars(chars: unknown, defaultChars: number): number {
+  if (typeof chars !== "number" || !Number.isFinite(chars)) return defaultChars;
+  return Math.min(255, Math.max(0, chars));
+}
+
+/** The `maxDigitWidth` option in px: 7 when not a finite number above 0, else within [1, 1000]. */
+function clampMaxDigitWidth(px: unknown): number {
+  if (typeof px !== "number" || !Number.isFinite(px) || px <= 0) return 7;
+  return Math.min(1000, Math.max(1, px));
+}
+
+/** A `margin` side: `fallback` when missing; 0 when not a number of 0 or more (`NaN`, negative); else truncated and at most `max`. */
+function clampMargin(n: unknown, fallback: number, max: number): number {
+  if (n === undefined || n === null) return fallback;
+  return typeof n === "number" && n >= 0 ? Math.min(max, Math.trunc(n)) : 0;
+}
+
+/** A frozen row or column count from the sheet view: 0 when not a finite number of 0 or more, else truncated and at most `max`. */
+function clampFreeze(n: unknown, max: number): number {
+  return typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.min(max, Math.trunc(n)) : 0;
+}
+
+/** A column width in px (`wpx`): `defaultPx` when not finite, else within [0, the px width of 255 characters]. */
+function clampColWidthPx(px: unknown, defaultPx: number, mdw: number): number {
+  if (typeof px !== "number" || !Number.isFinite(px)) return defaultPx;
+  return Math.min(charsToPx(255, mdw), Math.max(0, px));
+}
+
 /** Creates the render model of one sheet. Reader output (`Workbook<Cell>`) and built workbooks with bare values both work. */
 export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, options: RenderOptions = {}): RenderSheet {
   const sh = workbook.sheets[sheet];
   if (!sh) throw new RangeError(`Sheet index ${sheet} does not exist.`);
-  const mdw = options.maxDigitWidth ?? 7;
+  // In-range values are used directly; only others go through the clamp functions.
+  const mdwIn = options.maxDigitWidth;
+  const mdw = mdwIn === undefined ? 7 : clampMaxDigitWidth(mdwIn);
   // Used range: the reader's dimension, else the cells; merges and frozen panes extend it.
   let usedRows = 0;
   let usedCols = 0;
@@ -234,24 +286,35 @@ export function createRenderSheet(workbook: Workbook<CellInput>, sheet: number, 
     }
   }
   const freeze = sh.view?.freeze;
-  const rows = Math.min(MAX_ROWS, Math.max(usedRows, freeze?.rows ?? 0) + Math.max(0, options.margin?.rows ?? 50));
-  const cols = Math.min(MAX_COLS, Math.max(usedCols, freeze?.cols ?? 0) + Math.max(0, options.margin?.cols ?? 10));
+  const fr = freeze?.rows;
+  const fc = freeze?.cols;
+  const freezeRows = fr === undefined ? 0 : Number.isInteger(fr) && fr >= 0 && fr <= MAX_ROWS ? fr : clampFreeze(fr, MAX_ROWS);
+  const freezeCols = fc === undefined ? 0 : Number.isInteger(fc) && fc >= 0 && fc <= MAX_COLS ? fc : clampFreeze(fc, MAX_COLS);
+  const mr = options.margin?.rows;
+  const mc = options.margin?.cols;
+  const rows = Math.min(MAX_ROWS, Math.max(usedRows, freezeRows) + (mr === undefined ? 50 : clampMargin(mr, 50, MAX_ROWS)));
+  const cols = Math.min(MAX_COLS, Math.max(usedCols, freezeCols) + (mc === undefined ? 10 : clampMargin(mc, 10, MAX_COLS)));
 
-  const defaultRowPx = ((sh.defaultRowHeight ?? 15) * 96) / 72;
+  const dr = sh.defaultRowHeight;
+  const defaultRowPt = dr === undefined ? 15 : typeof dr === "number" && dr > 0 && dr <= 409 ? dr : clampDefaultRowHeightPt(dr);
+  const defaultRowPx = (defaultRowPt * 96) / 72;
   const rowTops = new Float64Array(rows + 1);
   for (let r = 0; r < rows; r++) {
     const p = sh.rowProps?.[r];
-    const h = p?.hidden ? 0 : p?.height !== undefined ? (p.height * 96) / 72 : defaultRowPx;
+    const h = p?.hidden ? 0 : p?.height !== undefined ? ((typeof p.height === "number" && p.height >= 0 && p.height <= 409 ? p.height : clampRowHeightPt(p.height, defaultRowPt)) * 96) / 72 : defaultRowPx;
     rowTops[r + 1] = rowTops[r]! + Math.max(0, h);
   }
-  const defaultColPx = charsToPx(sh.defaultColWidth ?? 8.43, mdw);
+  const dc = sh.defaultColWidth;
+  const defaultColChars = dc === undefined ? 8.43 : typeof dc === "number" && dc > 0 && dc <= 255 ? dc : clampDefaultColWidthChars(dc);
+  const defaultColPx = charsToPx(defaultColChars, mdw);
   const colLefts = new Float64Array(cols + 1);
   for (let c = 0; c < cols; c++) {
     const p = sh.colProps?.[c];
     let w = defaultColPx;
     if (p?.hidden) w = 0;
-    else if (typeof p?.width === "number") w = charsToPx(p.width, mdw);
-    else if (p?.width && typeof p.width === "object") w = "wpx" in p.width ? Math.max(0, p.width.wpx) : charsToPx(p.width.wch, mdw);
+    else if (typeof p?.width === "number") w = charsToPx(p.width >= 0 && p.width <= 255 ? p.width : clampColWidthChars(p.width, defaultColChars), mdw);
+    else if (p?.width && typeof p.width === "object")
+      w = "wpx" in p.width ? clampColWidthPx(p.width.wpx, defaultColPx, mdw) : charsToPx(clampColWidthChars(p.width.wch, defaultColChars), mdw);
     colLefts[c + 1] = colLefts[c]! + w;
   }
 
@@ -303,7 +366,7 @@ export function sheetSettings(s: RenderSheet): SheetSettings {
     selection = null;
   }
   return {
-    freeze: { rows: v?.freeze?.rows ?? 0, cols: v?.freeze?.cols ?? 0 },
+    freeze: { rows: clampFreeze(v?.freeze?.rows, MAX_ROWS), cols: clampFreeze(v?.freeze?.cols, MAX_COLS) },
     rightToLeft: v?.rightToLeft === true,
     showGridLines: v?.showGridLines !== false,
     showHeaders: v?.showRowColHeaders !== false,
