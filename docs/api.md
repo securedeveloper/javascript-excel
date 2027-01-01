@@ -140,6 +140,8 @@ export interface DocProperties {
   manager?: string;
   application?: string;                // write default 'javascript-excel'
   // docProps/custom.xml. An array (not an object keyed by name) so file-supplied names are never object keys.
+  // On write, each name is 1 to 255 characters, unique ignoring case, and holds no character XML 1.0 cannot
+  // store (U+0000 to U+001F other than TAB, LF and CR; U+FFFE; U+FFFF; a lone surrogate): INVALID_PROPERTY.
   custom?: Array<{ name: string; value: string | number | boolean | Date }>;
 }
 
@@ -229,6 +231,7 @@ export type ColumnWidth = number | { wch: number } | { wpx: number } | 'auto';
 
 - is 1 to 31 characters long. Excel counts code points: it accepts 30 x's and 😀, which is 31 code points and 32 UTF-16 units *(confirmed in Excel for Mac, 2026-11-17; conformance.md, 17-workbook)*. `validateSheetName`, the writer and `sanitizeSheetName` count code points too (from 2.0.0-beta.1; before, they counted UTF-16 units and rejected such names);
 - contains none of `\ / ? * [ ] :`;
+- contains no character XML 1.0 cannot store: U+0000 to U+001F other than TAB, LF and CR, U+FFFE, U+FFFF, or a surrogate that is not part of a pair (since 2.8.0; `problem: 'forbidden-char'`, and the message names the character as `U+hhhh`). The file has no escape for them in a sheet name: before 2.8.0 the writer dropped them, so `'A\u0001'` was written as `A`, next to a sheet `A` as a second `A`, `'\u0001'` as an empty name, and a print area or autofilter of such a sheet pointed at a name the file did not have. TAB, LF, CR, U+007F to U+009F and characters outside the Basic Multilingual Plane (as surrogate pairs) are accepted and written unchanged;
 - does not start or end with an apostrophe `'`;
 - is not `History`, which Excel reserves: renaming a tab to it gives "History is a reserve word" *(confirmed in Excel for Mac, 2026-11-17; conformance.md, 17-workbook)*. The check ignores case (`history`, `HISTORY`); only `History` itself was tried in Excel.
 
@@ -726,9 +729,9 @@ export function serialToDate(serial: number, opts?: { date1904?: boolean; dateZo
 ### 4.6 Names
 
 ```ts
-/** Replaces forbidden characters with '_', trims apostrophes, truncates to 31 code points (never splitting a surrogate pair), falls back to 'Sheet' (also for 'History'). */
+/** Replaces forbidden characters, and characters XML cannot store (C0 controls other than TAB, LF and CR, U+FFFE, U+FFFF, lone surrogates; since 2.8.0), with '_', trims apostrophes, truncates to 31 code points (never splitting a surrogate pair), falls back to 'Sheet' (also for 'History'). */
 export function sanitizeSheetName(name: string): string;
-/** Returns null when valid, or the reason. */
+/** Returns null when valid, or the reason. 'forbidden-char' covers \ / ? * [ ] : and, since 2.8.0, characters XML cannot store (§3.3). */
 export function validateSheetName(name: string): null | 'empty' | 'too-long' | 'forbidden-char' | 'apostrophe' | 'reserved';
 ```
 
@@ -1783,7 +1786,7 @@ Aborts are not `ExcelError`s: they reject with `signal.reason`, as `fetch` does.
 | `OVERLAPPING_MERGE` | Validation | Two merges overlap |
 | `INVALID_COLUMN` | Validation | `fromDataset`: no usable accessor, or a forbidden path segment |
 | `TOO_MANY_STYLES` | Validation | More than 64,000 distinct cell formats, Excel's limit. A file with exactly 64,000 opens without repair *(confirmed in Excel for Mac, 2026-11-17)* |
-| `INVALID_PROPERTY` | Validation | A document property is invalid: not a string, an invalid `Date`, a duplicate or empty custom property name, a non-finite number |
+| `INVALID_PROPERTY` | Validation | A document property is invalid: not a string, an invalid `Date`, a duplicate or empty custom property name, a custom property name with a character XML cannot store (since 2.8.0, `details: { index }`), a non-finite number |
 | `ZIP64_REQUIRED` | Validation | §6 |
 | `UNSUPPORTED_FORMAT` | Format | `.xls`/encrypted (CFB), `.xlsb`, `.ods`, and Strict OOXML if not mapped (§5.2); `details.format` says which |
 | `NOT_XLSX` | Format | A zip without a workbook part |

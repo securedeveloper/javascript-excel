@@ -78,6 +78,19 @@ describe("fromTable: structure", () => {
     }
     expect(isExcelError(env) && env.code).toBe("ENVIRONMENT_UNSUPPORTED");
   });
+
+  it("refuses a sheet name with a character XML cannot store; TAB and U+0085 stay valid (JSE-100)", () => {
+    for (const name of ["A\u0001", "\uD800", "A\uFFFE"]) {
+      let err: unknown;
+      try {
+        read("<table><tr><td>a</td></tr></table>", { name });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toMatchObject({ name: "ValidationError", code: "INVALID_SHEET_NAME", details: { sheet: name, problem: "forbidden-char" } });
+    }
+    for (const name of ["A\tB", "A\u0085", "😀"]) expect(read("<table><tr><td>a</td></tr></table>", { name }).name).toBe(name);
+  });
 });
 
 describe("fromTable: text and values", () => {

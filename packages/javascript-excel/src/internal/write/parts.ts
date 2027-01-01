@@ -6,7 +6,7 @@
 import { ValidationError } from "../../errors";
 import type { DefinedName, DocProperties } from "../../model";
 import type { BuiltinName } from "./sheet-features";
-import { num, XML_DECL, xmlAttr, xmlText, xstring } from "../xml";
+import { findInvalidXmlChar, num, XML_DECL, xmlAttr, xmlText, xstring } from "../xml";
 
 const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -104,6 +104,11 @@ export function customXml(custom: NonNullable<DocProperties["custom"]>): string 
   custom.forEach((p, i) => {
     if (typeof p?.name !== "string" || p.name.length === 0 || p.name.length > 255) {
       throw propertyError("Custom property names must be 1 to 255 characters.", { index: i });
+    }
+    // Written through xmlAttr, which drops such characters: the name in the file would differ (JSE-100).
+    const xmlChar = findInvalidXmlChar(p.name);
+    if (xmlChar !== null) {
+      throw propertyError(`Custom property names must not contain a character that cannot be stored in the file (${xmlChar}).`, { index: i });
     }
     const key = p.name.toLowerCase();
     if (seen.has(key)) throw propertyError(`Duplicate custom property ${p.name}.`, { property: p.name });

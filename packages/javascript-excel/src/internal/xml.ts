@@ -9,14 +9,19 @@
  *   (ECMA-376 Part 1, §22.9.2.19).
  * - `xmlText` / `xmlAttr` for ordinary XML (document properties, sheet names):
  *   only the markup characters are escaped, and characters XML 1.0 cannot
- *   carry are dropped, because those parts have no escape convention.
+ *   carry are dropped, because those parts have no escape convention. Names
+ *   written this way (sheet names, custom property names) are refused before
+ *   writing when they hold such a character (`findInvalidXmlChar`), so a name
+ *   never changes on its way into the file.
  */
 
 // XML 1.0 Char: #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]
 // Matches one character that is not allowed, including a lone surrogate.
 const INVALID_XML_CHAR =
   /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
-const NEEDS_XSTRING = /[\u0000-\u0008\u000B-\u001F\uD800-\uDFFF\uFFFE\uFFFF]|_x[0-9A-Fa-f]{4}_/;
+// The same set without the g flag, for a search: a global expression keeps lastIndex between calls.
+const FIRST_INVALID_XML_CHAR = new RegExp(INVALID_XML_CHAR.source);
+const NEEDS_XSTRING =/[\u0000-\u0008\u000B-\u001F\uD800-\uDFFF\uFFFE\uFFFF]|_x[0-9A-Fa-f]{4}_/;
 const MARKUP_TEXT = /[&<>]/g;
 const MARKUP_ATTR = /[&<>"\t\n\r]/g;
 
@@ -62,6 +67,20 @@ export function xmlText(s: string): string {
 /** Plain XML attribute value. Characters XML 1.0 cannot carry are dropped. */
 export function xmlAttr(s: string): string {
   return s.replace(INVALID_XML_CHAR, "").replace(MARKUP_ATTR, entity);
+}
+
+/**
+ * The first character in `s` that XML 1.0 cannot carry (and `xmlText` / `xmlAttr` would drop), as
+ * `U+hhhh`, or null when there is none. A lone surrogate is reported as itself.
+ */
+export function findInvalidXmlChar(s: string): string | null {
+  const m = FIRST_INVALID_XML_CHAR.exec(s);
+  return m ? `U+${hex4(m[0].charCodeAt(0))}` : null;
+}
+
+/** Replaces each character XML 1.0 cannot carry with `by`. */
+export function replaceInvalidXmlChars(s: string, by: string): string {
+  return s.replace(INVALID_XML_CHAR, () => by);
 }
 
 /** True when text needs `xml:space="preserve"` to keep its whitespace. */

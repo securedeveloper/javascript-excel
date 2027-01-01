@@ -16,6 +16,7 @@ import { throttleProgress } from "./internal/progress";
 import { createYielder } from "./internal/yield";
 import { writeZip, type ZipWriteEntry } from "./internal/zip/write";
 import { encodeUtf8 } from "./internal/platform";
+import { findInvalidXmlChar } from "./internal/xml";
 import {
   appXml,
   coreXml,
@@ -66,10 +67,20 @@ const SHEET_NAME_PROBLEMS: Record<SheetNameProblem, string> = {
   reserved: "'History' is reserved by Excel",
 };
 
+/** One of the characters `forbidden-char` names in SHEET_NAME_PROBLEMS. */
+const EXCEL_FORBIDDEN = /[\\/?*[\]:]/;
+
+function sheetNameProblemText(name: string, problem: SheetNameProblem): string {
+  // 'forbidden-char' also covers characters XML cannot store (JSE-100); the message says which one.
+  const xmlChar = problem === "forbidden-char" && !EXCEL_FORBIDDEN.test(name) ? findInvalidXmlChar(name) : null;
+  return xmlChar === null ? SHEET_NAME_PROBLEMS[problem] : `contains a character that cannot be stored in the file (${xmlChar})`;
+}
+
 function checkSheetName(name: unknown, index: number): asserts name is string {
   const problem = typeof name === "string" ? validateSheetName(name) : "empty";
   if (problem) {
-    throw new ValidationError("INVALID_SHEET_NAME", `Sheet ${index + 1} name ${JSON.stringify(name)} ${SHEET_NAME_PROBLEMS[problem]}.`, {
+    const text = typeof name === "string" ? sheetNameProblemText(name, problem) : SHEET_NAME_PROBLEMS[problem];
+    throw new ValidationError("INVALID_SHEET_NAME", `Sheet ${index + 1} name ${JSON.stringify(name)} ${text}.`, {
       details: { sheet: name, index, problem },
     });
   }
