@@ -1538,7 +1538,8 @@ The render model provides:
 - **formula text** for a formula bar;
 - **hyperlink checks;**
 - **keyboard movement:** one cell, and Ctrl+arrow data edges;
-- **copy:** TSV and HTML for the clipboard, and a selection summary.
+- **copy:** TSV and HTML for the clipboard, and a selection summary;
+- **view overrides:** column widths, row heights, hidden rows and columns, and the order of the rows in one range, changed on the handle without touching the workbook (since 2.8.0).
 
 It leaves text measurement (overflow into neighbours, `####`, shrink to fit, auto row height), RTL mirroring, zoom, focus and DOM work to the UI.
 
@@ -1580,6 +1581,19 @@ export function isColHidden(s: RenderSheet, col: number): boolean;
 export function hasStoredRowHeight(s: RenderSheet, row: number): boolean;  // the file sets this row's height
 export function setRowHeights(s: RenderSheet, heights: ReadonlyArray<readonly [row: number, px: number]>): boolean; // auto-fit
 
+// View overrides (since 2.8.0): the handle changes, the workbook never does.
+export function setColWidths(s: RenderSheet, widths: ReadonlyArray<readonly [col: number, px: number | null]>): boolean;
+export function setRowHeightOverrides(s: RenderSheet, heights: ReadonlyArray<readonly [row: number, px: number | null]>): boolean;
+export function setHiddenRows(s: RenderSheet, rows: ReadonlyArray<readonly [row: number, hidden: boolean | null]>): boolean;
+export function setHiddenCols(s: RenderSheet, cols: ReadonlyArray<readonly [col: number, hidden: boolean | null]>): boolean;
+export function setRowOrder(s: RenderSheet, order: { start: number; rows: ArrayLike<number> } | null): boolean;
+export function fileRow(s: RenderSheet, viewRow: number): number;   // the file row shown at a view row
+export function viewRow(s: RenderSheet, fileRow: number): number;   // the view row showing a file row
+export function sortedRows(s: RenderSheet, range: { first: number; last: number },
+  by: ReadonlyArray<{ col: number; descending?: boolean }>, options?: { signal?: AbortSignal }): Uint32Array;
+export function hasViewOverrides(s: RenderSheet): boolean;
+export function clearViewOverrides(s: RenderSheet): boolean;
+
 export interface CellRef { row: number; col: number }
 export interface RangeRef { start: CellRef; end: CellRef }       // inclusive, start <= end
 ```
@@ -1604,6 +1618,23 @@ export interface RangeRef { start: CellRef; end: CellRef }       // inclusive, s
   - Heights are clamped to [the default row height, 409 pt], so auto-fit only grows rows.
   - The offsets are rebuilt from the first changed row onwards, so a batch costs O(rows after it). `rowTop`, `rowHeight` and `rowAt` reflect the new heights at once.
   - The model isn't changed, only the handle's geometry. Cells don't depend on row heights, so their cache is kept.
+  - Each entry is compared with the row's height before the call, and of several entries for the same row the last one that differs from that height wins, as in 2.7.
+  - Rows with a height override (below) are skipped; an auto-fitted height comes back when the override is removed.
+- **View overrides** (since 2.8.0). A viewer can resize columns and rows, hide and show them, and sort, without touching the `Workbook`: the overrides live on the handle, and every function of this section and of §5.8.2 to §5.8.4 answers for the changed view at once. Nothing in the workbook is read for writing or changed, so a frozen workbook works.
+  - `setColWidths` sets widths in CSS px at zoom 100 %, clamped to 0..1,790 px (Excel's 255 characters). `setRowHeightOverrides` sets heights in CSS px, clamped to 0..545 px (409 pt); it replaces a stored or auto-fitted height. `null` restores the file's size.
+  - `setHiddenRows` and `setHiddenCols`: `true` hides, `false` shows (also a row or column the file hides), `null` restores the file's flag.
+  - Precedence for a row: hidden (override, else the file) gives 0; else the height override; else the file's stored height; else the auto-fitted height; else the default. A column: hidden, else the width override, else the file's width. A hidden row or column with a size override stays hidden until it is shown.
+  - Entries whose index isn't an integer inside the extent, or whose size isn't a finite number (or `null`), or whose flag isn't `true`, `false` or `null`, are ignored, as `setRowHeights` does; a later entry for the same index wins. Each setter returns true when anything changed.
+  - The offsets are rebuilt from the first changed index, and the rebuild stops once the offsets agree again, so a call costs at most O(size of the extent after its first index). A call that hides or shows a row or column also clears the cell cache, since border edges are resolved against the next visible neighbour.
+  - Overrides are created on first use (typed arrays sized to the extent); a handle without overrides costs nothing more. On a handle on which no override has ever been set, answers are exactly those of 2.7, `setRowHeights` included (its arithmetic is unchanged).
+  - The first override set after `setRowHeights` has changed heights rebuilds the row offsets once from the exact row heights, from the first auto-fitted row, so that offsets equal a fresh prefix sum: that one call costs O(rows after the first auto-fitted row). Every later call costs as above.
+  - After the first override, row offsets are exact sums and stay so when the overrides are cleared or removed one by one, so later auto-fit on that handle can differ from 2.7 in the last bits.
+  - Overrides are lost when the handle is created again: the viewer keeps them and applies them again.
+- **Row order** (since 2.8.0). `setRowOrder(s, { start, rows })` shows, at view rows `start … start + rows.length - 1`, the file rows listed: a permutation of those same rows. There is one order per sheet; a second call replaces the first, and `null` (or an empty or identity list) restores the file's order. Columns are never reordered.
+  - Once an order is set, every row-indexed function takes and returns **view** rows (the list is in §5.8.3 and §5.8.4). A row's height, hidden flag, size overrides, cells, row style, single-row merges and hyperlinks travel with it. `fileRow` and `viewRow` translate; both are the identity without an order and outside its range. The row setters above take view rows too, and the override stays with the file row when the order changes later.
+  - Refused with `RangeError`, changing nothing: a range outside the extent, a list that isn't a permutation of its range, or a range that a merge spanning more than one row touches (Excel refuses to sort those too: "merged cells need to be the same size"). The merge check comes first, so an identity list over such a range throws too.
+  - Cost: one pass over the range (with a bitmap check), one check per merge, and the offsets rebuilt over the range.
+- **`sortedRows`** gives the file rows `first … last` sorted by the cached values of the key columns, for `setRowOrder({ start: first, rows })`. Excel's order: numbers (dates as their serials), then text compared with `Intl.Collator` for the handle's `locale`, ignoring case but not accents (`sensitivity: 'accent'`), then `false` before `true`, then errors (all equal). An empty string is text, not an empty cell. A `locale` that `Intl.Collator` refuses makes `sortedRows` throw its `RangeError`. Empty cells (no cached value, including a formula without one) go last in both directions; `descending` reverses the rest. The sort is stable, so equal rows keep their file order, and later keys break ties. It reads the file's rows whatever order is set and never evaluates a formula. A range outside the extent throws `RangeError`; key columns outside it are ignored. It checks `signal` every 4,096 comparisons (and every 4,096 rows while reading keys) and throws its `reason`, or an `AbortError` when the reason is missing.
 - **Settings.** They come from `sheet.view` and `sheet.tabColor`:
   - zoom defaults to 100, the active cell to A1;
   - grid lines and headers are shown unless the file turns them off;
@@ -1692,7 +1723,8 @@ export function lastUsedCell(s: RenderSheet): CellRef;                          
   - Hidden rows and columns are skipped `[to verify against Excel]`.
   - A cell is empty when it has no value and no formula. Styles don't count.
   - The scan is linear in the rows or columns crossed.
-- **`lastUsedCell`** is the last row and column of the used range, as Excel's Ctrl+End.
+- **`lastUsedCell`** is the last row and column of the used range, as Excel's Ctrl+End. Under a row order, its row is the last view row that shows a row of the used range.
+- **View rows.** Once a row order is set (§5.8.1), these functions take and return view rows: `rowTop`, `rowHeight`, `rowAt`, `isRowHidden`, `hasStoredRowHeight`, `setRowHeights`, `setRowHeightOverrides`, `setHiddenRows`, `mergeAt`, `renderCell`, `step`, `edge`, `lastUsedCell`, and the copy functions of §5.8.4. Only `fileRow` and `sortedRows` speak in file rows (and `viewRow` takes one); `setRowOrder` lists file rows. Hidden rows and merges are those of the view, so navigation follows the rows as shown. Addresses that come from the file stay the file's: `sheetSettings()`'s `activeCell` and `selection`, and the `ref` of an internal hyperlink, are not translated (use `viewRow` to show them).
 
 #### 5.8.4 Copy and selection summary
 
@@ -1717,6 +1749,7 @@ export function rangeStats(s: RenderSheet, range: RangeRef, limit?: number): { c
   - `numericCount`, `sum` and `average`: over the numbers, including date serials;
   - it scans at most `limit` cells (default 1,000,000) and sets `truncated` past that.
   - This is arithmetic on cached values, not formula evaluation.
+- **View rows.** Once a row order is set (§5.8.1), `rangeAsTsv`, `rangeAsHtml` and `rangeStats` take ranges in view rows and read the rows in the order shown, as Excel copies a sorted range.
 
 #### 5.8.5 Measured cost
 
