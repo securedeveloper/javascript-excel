@@ -432,3 +432,84 @@ describe("JSE-98 sortedRows", () => {
     expect(() => sortedRows(s, { first: 0, last: 1 }, [{ col: 0 }], { signal: noReason })).toThrow(expect.objectContaining({ name: "AbortError" }));
   });
 });
+
+describe("JSE-98 file sizes outside Excel's limits", () => {
+  const sheet = (defaultRowHeight: number | undefined, defaultColWidth: number | undefined): SheetIn => ({
+    name: "S",
+    rows: [["a"], ["b"], ["c"], ["d"], ["e"], ["f"]],
+    ...(defaultRowHeight === undefined ? {} : { defaultRowHeight }),
+    ...(defaultColWidth === undefined ? {} : { defaultColWidth }),
+    rowProps: [{ height: Number.NaN }, { height: 1e9 }, { height: -4 }, { height: Number.POSITIVE_INFINITY }, { height: Number.NEGATIVE_INFINITY }, { height: 12.5 }],
+    colProps: [
+      { width: Number.NaN },
+      { width: 1e6 },
+      { width: { wpx: Number.POSITIVE_INFINITY } },
+      { width: { wpx: 1e7 } },
+      { width: { wch: Number.NEGATIVE_INFINITY } },
+      { width: -3 },
+      { width: { wpx: -8 } },
+    ],
+  });
+  const cases: Array<[defaultRowHeight: number | undefined, defaultColWidth: number | undefined, maxDigitWidth: number]> = [
+    [undefined, undefined, 7],
+    [Number.NaN, Number.NaN, 9],
+    [0, 0, 7],
+    [1e9, 1e9, 3],
+  ];
+  const overrides: Array<[string, (s: RenderSheet) => void]> = [
+    ["setColWidths", (s) => setColWidths(s, [[0, 10], [5, 300]])],
+    ["setRowHeightOverrides", (s) => setRowHeightOverrides(s, [[0, 30], [3, 7]])],
+    ["setHiddenRows", (s) => setHiddenRows(s, [[1, true], [2, false]])],
+    ["setHiddenCols", (s) => setHiddenCols(s, [[2, true], [4, false]])],
+    ["setRowOrder", (s) => setRowOrder(s, { start: 0, rows: [5, 4, 3, 2, 1, 0] })],
+  ];
+  const finite = (xs: number[]): boolean => xs.every((x) => Number.isFinite(x));
+
+  it("stay clamped when offsets are rebuilt after each kind of override and after clearViewOverrides", () => {
+    for (const [dr, dc, mdw] of cases) {
+      const fresh = rs(sheet(dr, dc), { maxDigitWidth: mdw });
+      expect(finite(tops(fresh))).toBe(true);
+      expect(finite(lefts(fresh))).toBe(true);
+      for (const [, apply] of overrides) {
+        const s = rs(sheet(dr, dc), { maxDigitWidth: mdw });
+        apply(s);
+        expect(finite(tops(s))).toBe(true);
+        expect(finite(lefts(s))).toBe(true);
+        clearViewOverrides(s);
+        expect(tops(s)).toEqual(tops(fresh));
+        expect(lefts(s)).toEqual(lefts(fresh));
+      }
+      const all = rs(sheet(dr, dc), { maxDigitWidth: mdw });
+      for (const [, apply] of overrides) apply(all);
+      expect(finite(tops(all))).toBe(true);
+      expect(finite(lefts(all))).toBe(true);
+      clearViewOverrides(all);
+      expect(tops(all)).toEqual(tops(fresh));
+      expect(lefts(all)).toEqual(lefts(fresh));
+    }
+  });
+
+  it("an override set after auto-fit rebuilds rows with the clamped file heights", () => {
+    for (const [dr, dc, mdw] of cases) {
+      const fresh = rs(sheet(dr, dc), { maxDigitWidth: mdw });
+      setRowHeights(fresh, [[6, 40]]);
+      const s = rs(sheet(dr, dc), { maxDigitWidth: mdw });
+      setRowHeights(s, [[6, 40]]);
+      setColWidths(s, [[0, 10]]);
+      expect(finite(tops(s))).toBe(true);
+      expect(tops(s)).toEqual(tops(fresh));
+      clearViewOverrides(s);
+      expect(lefts(s)).toEqual(lefts(fresh));
+    }
+  });
+
+  it("a row keeps its clamped height when it moves under a row order", () => {
+    const s = rs(sheet(undefined, undefined));
+    const fresh = rs(sheet(undefined, undefined));
+    setRowOrder(s, { start: 0, rows: [1, 0, 2, 3, 4, 5] });
+    expect(rowHeight(s, 0)).toBe(rowHeight(fresh, 1));
+    expect(rowHeight(s, 0)).toBe(MAX_ROW_PX);
+    expect(rowHeight(s, 1)).toBe(rowHeight(fresh, 0));
+    expect(rowHeight(s, 1)).toBe(20);
+  });
+});
