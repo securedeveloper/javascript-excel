@@ -6,7 +6,7 @@ coverage/
 .idea/
 .vercel/
 
-# local-only agent files
+# local files
 .claude/
 CLAUDE.md
 CLAUDE.local.md
