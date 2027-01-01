@@ -10,6 +10,8 @@
 
 export type {
   Alignment,
+  AutoFilterColumn,
+  AutoFilterState,
   Border,
   BorderSide,
   BorderStyle,

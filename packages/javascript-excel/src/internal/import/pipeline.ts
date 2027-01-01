@@ -335,6 +335,7 @@ export async function importDatasetImpl(input: string | BinaryInput, options: Im
     // The dataset uses cell values. Formulas matter only as "this cell has one" and, in the
     // last row, as SUBTOTAL(...) for skipTotals: 'auto'; both are the same for a shared
     // formula's master text as for its shifted copy, so shared formulas are not shifted (JSE-62).
+    // The dataset does not use autofilter criteria, so they are not read or counted (JSE-99).
     const { workbook } = await readImpl(bytes!, {
       sheets: [info.index],
       styles: false,
@@ -350,7 +351,7 @@ export async function importDatasetImpl(input: string | BinaryInput, options: Im
         if (w.code === "ROWS_TRUNCATED") truncatedRead = true;
         warn(w);
       },
-    }, { sharedFormulaText: "master", text });
+    }, { sharedFormulaText: "master", autoFilterCriteria: false, text });
     sheet = workbook.sheets[info.index] as Sheet<CellInput>;
     meta.sheet = { name: info.name, index: info.index };
     meta.sheets = sheets;

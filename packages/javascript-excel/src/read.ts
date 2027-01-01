@@ -28,6 +28,8 @@ export type { DroppedWarnings, ExcelPartKind, ExcelWarning, ExcelWarningCode } f
 export { isDataLossWarning } from "./warnings";
 export type {
   Alignment,
+  AutoFilterColumn,
+  AutoFilterState,
   Border,
   BorderSide,
   BorderStyle,
